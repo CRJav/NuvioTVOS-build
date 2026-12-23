@@ -1,0 +1,37 @@
+name: build-ipa
+
+# Builds the unsigned tvOS IPA for FlareStore signing. Manual start only:
+# only the repo owner can start a run.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tuist
+        run: |
+          brew install tuist
+          # mise.toml pins 4.207.0; log what brew installed for comparison.
+          tuist version
+
+      - name: Build unsigned IPA
+        run: bash scripts/build-ipa.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NuvioTV-unsigned-ipa
+          path: build-ipa/NuvioTV-*-unsigned-release.ipa
+          if-no-files-found: error
+          retention-days: 1

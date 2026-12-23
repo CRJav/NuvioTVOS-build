@@ -1,0 +1,496 @@
+import SwiftUI
+#if canImport(AetherEngine)
+import AetherEngine
+#endif
+import AetherEngine
+
+enum PlayerSubtitleLayoutMetrics {
+    // Adds a little more clearance above the controls than the InSight tab gap.
+    static let controlsVisibleLiftPoints: CGFloat = 272
+}
+
+/// Host-rendered subtitle layer for Aether sessions.
+/// Placed above the video surface and below transport controls.
+struct PlayerSubtitleOverlay: View {
+    @ObservedObject var playback: AetherSubtitleOverlayState
+    @ObservedObject var translation: AISubtitleTranslationState
+    let subtitleDelaySeconds: Double
+    let videoNaturalSize: CGSize
+    let aspectMode: PlayerAspectMode
+    let style: SubtitleStyle
+    let controlsVisible: Bool
+
+    private var textSize: CGFloat {
+        min(max(CGFloat(style.textSize) / 100 * 55, 2), 125)
+    }
+    private var outlineWidth: CGFloat {
+        guard style.outlineEnabled else { return 0 }
+        let configured = CGFloat(min(max(style.outlineWidth, 1), 8))
+        return min(configured, max(0.5, textSize * 0.3))
+    }
+    private var isTopAligned: Bool { style.verticalAlignment.caseInsensitiveCompare("Top") == .orderedSame }
+    private var controlsVisibleOffset: CGFloat {
+        controlsVisible && !isTopAligned ? -PlayerSubtitleLayoutMetrics.controlsVisibleLiftPoints : 0
+    }
+    private var verticalOffset: CGFloat { CGFloat(style.subMarginY) }
+    private var horizontalMargin: CGFloat { CGFloat(min(max(style.horizontalMargin, 0), 200)) }
+
+    private func textAppearance(alignment: TextAlignment) -> SubtitleTextAppearance {
+        subtitleTextAppearance(style: style, textSize: textSize, outlineWidth: outlineWidth, alignment: alignment)
+    }
+
+    private var evaluationTime: Double {
+        playback.sourceTime - subtitleDelaySeconds
+    }
+
+    private var activeCues: [SubtitleCue] {
+        playback.cues.filter { cue in
+            evaluationTime >= cue.startTime && evaluationTime <= cue.endTime
+        }
+    }
+
+    private var activeTextCues: [SubtitleCue] {
+        activeCues.filter {
+            if case .image = $0.body { return false }
+            return $0.placement == nil
+        }
+    }
+
+    private var placedTextCues: [SubtitleCue] {
+        activeCues.filter {
+            if case .image = $0.body { return false }
+            return $0.placement != nil
+        }
+    }
+
+    private var activeBitmapCues: [SubtitleCue] {
+        activeCues.filter {
+            if case .image = $0.body { return true }
+            return false
+        }
+    }
+
+    /// The file stores its right-to-left punctuation on the wrong side (`PreFlippedSubtitles`).
+    private var cuesArePreFlipped: Bool { PreFlippedSubtitles.detect(in: playback.cues) }
+
+    var body: some View {
+        GeometryReader { geo in
+            let videoRect = playback.nativeVideoRect ?? displayedVideoRect(
+                container: geo.size,
+                video: videoNaturalSize,
+                mode: aspectMode
+            )
+            ZStack {
+                ForEach(activeBitmapCues) { cue in
+                    if case .image(let image) = cue.body {
+                        bitmapCue(image, videoRect: videoRect)
+                    }
+                }
+
+                if let renderer = playback.assRenderer {
+                    ASSRenderedSubtitles(
+                        renderer: renderer,
+                        reloadSignal: playback.assReloadSignal,
+                        onCanvasSizeChanged: playback.onASSCanvasSizeChanged
+                    )
+                    .id(ObjectIdentifier(renderer))
+                    .frame(width: videoRect.width, height: videoRect.height)
+                    .position(x: videoRect.midX, y: videoRect.midY)
+                } else if playback.isASSActive {
+                    VStack(spacing: 10) {
+                        ForEach(activeTextCues) { cue in
+                            if let raw = cue.text,
+                               let plain = ASSPlainTextFallback.text(from: raw) {
+                                outlinedText(plain, alignment: .center)
+                            }
+                        }
+                    }
+                    .frame(
+                        width: max(videoRect.width - horizontalMargin * 2, 1),
+                        height: max(geo.size.height - verticalOffset, 1),
+                        alignment: isTopAligned ? .top : .bottom
+                    )
+                    .position(
+                        x: videoRect.midX,
+                        y: isTopAligned
+                            ? verticalOffset + max(geo.size.height - verticalOffset, 1) / 2
+                            : max(geo.size.height - verticalOffset, 1) / 2
+                    )
+                } else {
+                    ForEach(placedTextCues) { cue in
+                        if let placement = cue.placement {
+                            SubtitleCuePlacementLayout(
+                                placement: placement,
+                                horizontalMargin: horizontalMargin,
+                                verticalMargin: verticalOffset
+                            ) {
+                                textBody(cue, alignment: textAlignment(for: placement))
+                            }
+                            .frame(width: videoRect.width, height: videoRect.height)
+                            .position(x: videoRect.midX, y: videoRect.midY)
+                        }
+                    }
+
+                    // Multiple simultaneous dialogue cues stack above the video
+                    // bottom instead of being painted on the same baseline.
+                    VStack(spacing: 10) {
+                        ForEach(activeTextCues) { cue in
+                            textBody(cue)
+                        }
+                        if translation.isTranslating(cueIDs: (activeTextCues + placedTextCues).map(\.id)) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sparkles")
+                                Text("AI")
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.36), in: Capsule())
+                        }
+                    }
+                    .frame(
+                        width: max(videoRect.width - horizontalMargin * 2, 1),
+                        height: max(geo.size.height - verticalOffset, 1),
+                        alignment: isTopAligned ? .top : .bottom
+                    )
+                    .position(
+                        x: videoRect.midX,
+                        y: isTopAligned
+                            ? verticalOffset + max(geo.size.height - verticalOffset, 1) / 2
+                            : max(geo.size.height - verticalOffset, 1) / 2
+                    )
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .offset(y: controlsVisibleOffset)
+        .animation(.easeInOut(duration: 0.22), value: controlsVisible)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func textBody(_ cue: SubtitleCue, alignment: TextAlignment = .center) -> some View {
+        switch cue.body {
+        case .text(let string):
+            // A translation is written in reading order, so only the file's own text is put back.
+            let translated = translation.translatedText(for: cue)
+            outlinedText(translated ?? string, alignment: alignment,
+                         preFlipped: translated == nil && cuesArePreFlipped)
+        case .richText(let runs):
+            if let translated = translation.translatedText(for: cue) {
+                outlinedText(translated, alignment: alignment)
+            } else {
+                outlinedRichText(runs, alignment: alignment, preFlipped: cuesArePreFlipped)
+            }
+        case .image:
+            EmptyView()
+        }
+    }
+
+    private func outlinedText(_ string: String, alignment: TextAlignment, preFlipped: Bool = false) -> some View {
+        let appearance = textAppearance(alignment: alignment)
+        let text = SubtitleAttributedText.make(plain: string, appearance: appearance, preFlipped: preFlipped)
+        return OutlinedSubtitleText(text, appearance: appearance)
+            .subtitleBackground(style: style)
+    }
+
+    private func outlinedRichText(_ runs: [SubtitleTextRun], alignment: TextAlignment, preFlipped: Bool) -> some View {
+        let appearance = textAppearance(alignment: alignment)
+        let text = SubtitleAttributedText.make(runs: runs, appearance: appearance, preFlipped: preFlipped)
+        return OutlinedSubtitleText(text, appearance: appearance)
+            .subtitleBackground(style: style)
+    }
+
+    private func textAlignment(for placement: SubtitleTextPlacement) -> TextAlignment {
+        let alignment = (1...9).contains(placement.alignment ?? 2) ? (placement.alignment ?? 2) : 2
+        switch alignment % 3 {
+        case 1: return .leading
+        case 0: return .trailing
+        default: return .center
+        }
+    }
+
+    private func bitmapCue(_ image: SubtitleImage, videoRect: CGRect) -> some View {
+        let canvas = image.canvasSize == .zero ? videoRect.size : image.canvasSize
+        // Map composition canvas width-aligned and center-anchored onto the video rect.
+        let scale = videoRect.width / max(canvas.width, 1)
+        let mappedHeight = canvas.height * scale
+        let canvasOriginY = videoRect.midY - mappedHeight / 2
+        let frame = CGRect(
+            x: videoRect.minX + image.position.origin.x * videoRect.width,
+            y: canvasOriginY + image.position.origin.y * mappedHeight,
+            width: image.position.width * videoRect.width,
+            height: image.position.height * mappedHeight
+        )
+        return Image(decorative: image.cgImage, scale: 1, orientation: .up)
+            .resizable()
+            .frame(width: frame.width, height: frame.height)
+            .position(x: frame.midX, y: frame.midY)
+    }
+
+    /// Computes the on-screen video rectangle for the active aspect mode.
+    private func displayedVideoRect(container: CGSize, video: CGSize, mode: PlayerAspectMode) -> CGRect {
+        guard video.width > 1, video.height > 1,
+              container.width > 1, container.height > 1 else {
+            return CGRect(origin: .zero, size: container)
+        }
+        let videoAspect = video.width / video.height
+        let containerAspect = container.width / container.height
+        switch mode {
+        case .stretch:
+            return CGRect(origin: .zero, size: container)
+        case .fit:
+            if videoAspect > containerAspect {
+                let h = container.width / videoAspect
+                return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)
+            } else {
+                let w = container.height * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
+            }
+        case .autoCrop:
+            #if canImport(AetherEngine)
+            if let fillArea = playback.fillPictureArea {
+                return PictureFillGeometry.planeRect(
+                    presentationSize: video,
+                    area: fillArea,
+                    bounds: container
+                )
+            }
+            #endif
+            if videoAspect > containerAspect {
+                let h = container.width / videoAspect
+                return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)
+            } else {
+                let w = container.height * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
+            }
+        case .fill:
+            if videoAspect > containerAspect {
+                let w = container.height * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
+            } else {
+                let h = container.width / videoAspect
+                return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)
+            }
+        case .zoom:
+            if videoAspect > containerAspect {
+                let fitH = container.width / videoAspect
+                let fillH = container.height
+                let h = fitH + (fillH - fitH) * 0.5
+                let w = h * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: (container.height - h) / 2, width: w, height: h)
+            } else {
+                let fitW = container.height * videoAspect
+                let fillW = container.width
+                let w = fitW + (fillW - fitW) * 0.5
+                let h = w / videoAspect
+                return CGRect(x: (container.width - w) / 2, y: (container.height - h) / 2, width: w, height: h)
+            }
+        }
+    }
+}
+
+/// MPV decodes its active text subtitle through `sub-text`. When AI
+/// translation is active MPV's own renderer stays hidden, and this host layer
+/// immediately renders the original text until the translated replacement is
+/// available. Bitmap subtitles remain entirely under MPV's renderer.
+struct MPVSubtitleOverlay: View {
+    @ObservedObject var translation: MPVSubtitleTranslationState
+    let videoNaturalSize: CGSize
+    let aspectMode: PlayerAspectMode
+    let style: SubtitleStyle
+    let controlsVisible: Bool
+
+    private var textSize: CGFloat {
+        min(max(CGFloat(style.textSize) / 100 * 55, 2), 125)
+    }
+    private var outlineWidth: CGFloat {
+        guard style.outlineEnabled else { return 0 }
+        let configured = CGFloat(min(max(style.outlineWidth, 1), 8))
+        return min(configured, max(0.5, textSize * 0.3))
+    }
+    private var isTopAligned: Bool { style.verticalAlignment.caseInsensitiveCompare("Top") == .orderedSame }
+    private var controlsVisibleOffset: CGFloat {
+        controlsVisible && !isTopAligned ? -PlayerSubtitleLayoutMetrics.controlsVisibleLiftPoints : 0
+    }
+    private var verticalOffset: CGFloat { CGFloat(style.subMarginY) }
+    private var horizontalMargin: CGFloat { CGFloat(min(max(style.horizontalMargin, 0), 200)) }
+
+    var body: some View {
+        GeometryReader { geo in
+            if let text = translation.displayText {
+                let videoRect = displayedVideoRect(
+                    container: geo.size,
+                    video: videoNaturalSize,
+                    mode: aspectMode
+                )
+                let appearance = subtitleTextAppearance(
+                    style: style, textSize: textSize, outlineWidth: outlineWidth, alignment: .center
+                )
+                VStack(spacing: 8) {
+                    OutlinedSubtitleText(SubtitleAttributedText.make(plain: text, appearance: appearance), appearance: appearance)
+                        .subtitleBackground(style: style)
+                    if translation.isTranslating {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                            Text("AI")
+                            ProgressView().controlSize(.mini)
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.36), in: Capsule())
+                    }
+                }
+                .frame(
+                    width: max(videoRect.width - horizontalMargin * 2, 1),
+                    height: max(geo.size.height - verticalOffset, 1),
+                    alignment: isTopAligned ? .top : .bottom
+                )
+                .position(
+                    x: videoRect.midX,
+                    y: isTopAligned
+                        ? verticalOffset + max(geo.size.height - verticalOffset, 1) / 2
+                        : max(geo.size.height - verticalOffset, 1) / 2
+                )
+            }
+        }
+        .offset(y: controlsVisibleOffset)
+        .animation(.easeInOut(duration: 0.22), value: controlsVisible)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func displayedVideoRect(container: CGSize, video: CGSize, mode: PlayerAspectMode) -> CGRect {
+        guard video.width > 1, video.height > 1,
+              container.width > 1, container.height > 1 else {
+            return CGRect(origin: .zero, size: container)
+        }
+        let videoAspect = video.width / video.height
+        let containerAspect = container.width / container.height
+        switch mode {
+        case .stretch:
+            return CGRect(origin: .zero, size: container)
+        case .fit, .autoCrop:
+            if videoAspect > containerAspect {
+                let h = container.width / videoAspect
+                return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)
+            } else {
+                let w = container.height * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
+            }
+        case .fill:
+            if videoAspect > containerAspect {
+                let w = container.height * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: 0, width: w, height: container.height)
+            } else {
+                let h = container.width / videoAspect
+                return CGRect(x: 0, y: (container.height - h) / 2, width: container.width, height: h)
+            }
+        case .zoom:
+            if videoAspect > containerAspect {
+                let fitH = container.width / videoAspect
+                let fillH = container.height
+                let h = fitH + (fillH - fitH) * 0.5
+                let w = h * videoAspect
+                return CGRect(x: (container.width - w) / 2, y: (container.height - h) / 2, width: w, height: h)
+            } else {
+                let fitW = container.height * videoAspect
+                let fillW = container.width
+                let w = fitW + (fillW - fitW) * 0.5
+                let h = w / videoAspect
+                return CGRect(x: (container.width - w) / 2, y: (container.height - h) / 2, width: w, height: h)
+            }
+        }
+    }
+}
+
+/// Place ASS text at its authored alignment or explicit \pos anchor inside the video frame.
+private struct SubtitleCuePlacementLayout: Layout {
+    let placement: SubtitleTextPlacement
+    let horizontalMargin: CGFloat
+    let verticalMargin: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        let alignment = (1...9).contains(placement.alignment ?? 2) ? (placement.alignment ?? 2) : 2
+        let anchorX = CGFloat((alignment - 1) % 3) / 2
+        let anchorY = 1 - CGFloat((alignment - 1) / 3) / 2
+        let point: CGPoint
+        if let position = placement.position {
+            point = CGPoint(
+                x: bounds.minX + position.x * bounds.width,
+                y: bounds.minY + position.y * bounds.height
+            )
+        } else {
+            point = CGPoint(
+                x: bounds.minX + horizontalMargin + anchorX * max(bounds.width - 2 * horizontalMargin, 0),
+                y: bounds.minY + verticalMargin + anchorY * max(bounds.height - 2 * verticalMargin, 0)
+            )
+        }
+        let maxWidth = max(bounds.width - 2 * horizontalMargin, 1)
+        let width = min(subview.sizeThatFits(.unspecified).width, maxWidth)
+        subview.place(
+            at: point,
+            anchor: UnitPoint(x: anchorX, y: anchorY),
+            proposal: ProposedViewSize(width: width, height: nil)
+        )
+    }
+}
+
+private struct SubtitleBackgroundModifier: ViewModifier {
+    let style: SubtitleStyle
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if style.backgroundEnabled {
+            content
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    Color(hex: style.backgroundColorHex)
+                        .opacity(Double(min(max(style.backgroundOpacity, 0), 100)) / 100),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func subtitleBackground(style: SubtitleStyle) -> some View {
+        modifier(SubtitleBackgroundModifier(style: style))
+    }
+}
+
+/// The host-drawn subtitle look from the user's subtitle style.
+func subtitleTextAppearance(style: SubtitleStyle, textSize: CGFloat, outlineWidth: CGFloat,
+                            alignment: TextAlignment) -> SubtitleTextAppearance {
+    SubtitleTextAppearance(
+        fontSize: textSize,
+        fontFamily: SubtitleFontFamily(styleFontName: style.fontName),
+        bold: style.bold,
+        color: UIColor(Color(hex: style.textColorHex)),
+        opacity: CGFloat(min(max(style.textOpacity, 0), 100)) / 100,
+        outlineColor: UIColor(Color(hex: style.outlineColorHex)),
+        outlineWidth: outlineWidth,
+        kerning: CGFloat(style.subSpacing),
+        alignment: {
+            switch alignment {
+            case .leading: return .left
+            case .trailing: return .right
+            default: return .center
+            }
+        }()
+    )
+}

@@ -1,0 +1,8222 @@
+import Foundation
+import Combine
+import XCTest
+import AetherEngine
+import SwiftAssRenderer
+@testable import NuvioTV
+
+private func erasePlaybackTestProfileSettings(_ profileID: String) {
+    UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profileID)")
+}
+
+final class PlaybackBackendPolicyTests: XCTestCase {
+    func testPlaybackToggleDirectionUsesBackendTransportTruth() {
+        XCTAssertEqual(PlaybackToggleDirection(isTransportPlaying: true), .pause)
+        XCTAssertEqual(PlaybackToggleDirection(isTransportPlaying: false), .play)
+    }
+
+    @MainActor
+    func testHybridDiskCacheEligibilitySkipsLiveAndSportsRequests() {
+        let vod = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.mp4")!)
+        let live = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/channel.ts")!,
+            isLiveStream: true
+        )
+        let sports = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/event.ts")!,
+            isSports: true
+        )
+        let hls = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.m3u8")!)
+
+        XCTAssertTrue(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: vod))
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: live))
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: sports))
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: hls))
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: false, request: vod))
+        let isoRequest = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: isoRequest))
+        let tokenRequestWithISOSuffix = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/stream?token=abc")!,
+            filename: "Backup.iso"
+        )
+        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: tokenRequestWithISOSuffix))
+    }
+
+    func testDiscImageRoutesToAetherEngineWithoutFallback() {
+        let isoAuto = PlaybackBackendPolicy.resolve(.init(
+            urlString: "https://example.test/movie.iso",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off
+        ))
+        XCTAssertEqual(isoAuto.backend, .aether)
+        XCTAssertFalse(isoAuto.allowAutomaticFallback)
+        XCTAssertTrue(isoAuto.reason.contains("Disc image (.iso) detected"))
+
+        let isoMpvForced = PlaybackBackendPolicy.resolve(.init(
+            urlString: "https://example.test/movie.iso",
+            engineSetting: .mpv,
+            requiresMPVAudioControls: false,
+            assMode: .off
+        ))
+        XCTAssertEqual(isoMpvForced.backend, .aether)
+        XCTAssertFalse(isoMpvForced.allowAutomaticFallback)
+        XCTAssertTrue(isoMpvForced.reason.contains("Disc image (.iso) requires AetherEngine"))
+        XCTAssertEqual(isoMpvForced.statusMessage, "AetherEngine (MPV lacks disc support)")
+
+        let isoWithFilename = PlaybackBackendPolicy.resolve(.init(
+            urlString: "https://example.test/stream?id=123",
+            filename: "Movie.1080p.BluRay.ISO",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off
+        ))
+        XCTAssertEqual(isoWithFilename.backend, .aether)
+        XCTAssertFalse(isoWithFilename.allowAutomaticFallback)
+
+        XCTAssertFalse(PlaybackBackendPolicy.mpvSupportsURL("https://example.test/movie.iso"))
+        XCTAssertFalse(PlaybackBackendPolicy.mpvSupportsURL("file:///movies/feature.img"))
+        XCTAssertFalse(PlaybackBackendPolicy.mpvSupportsURL("smb://nas/movies/feature.mkv"))
+    }
+
+    func testRemoteDiscStartupWatchdogGraceAcceptsCurrentOpenedAetherLoadWithoutBenchmarkToken() {
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
+        XCTAssertNil(request.startupBenchmarkToken)
+        let progress = AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 8,
+            engineGenerationFloor: 14,
+            progressGeneration: 14,
+            checkpoint: .sourceOpened
+        )
+
+        XCTAssertTrue(AetherDiscStartupWatchdogGracePolicy.shouldGrantGrace(
+            request: request,
+            backend: .aether,
+            loadGeneration: 8,
+            dispatchedLoadGeneration: 8,
+            progress: progress,
+            graceAlreadyGranted: false
+        ), "A current engine startup witness is sufficient even when no benchmark token was supplied")
+
+        let opaqueURLRequest = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/stream?id=123")!,
+            filename: "Movie.BluRay.iso"
+        )
+        XCTAssertTrue(AetherDiscStartupWatchdogGracePolicy.shouldGrantGrace(
+            request: opaqueURLRequest,
+            backend: .aether,
+            loadGeneration: 8,
+            dispatchedLoadGeneration: 8,
+            progress: AetherStartupLoadCheckpointWitness(
+                ownerLoadGeneration: 8,
+                engineGenerationFloor: 14,
+                progressGeneration: 15,
+                checkpoint: .streamsProbed
+            ),
+            graceAlreadyGranted: false
+        ), "A remote filename hint with an opaque URL remains eligible after sourceOpened")
+    }
+
+    func testRemoteDiscStartupWatchdogGraceRequiresCurrentDispatchAndSourceOpenedProgress() {
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
+        let currentProgress = AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 8,
+            engineGenerationFloor: 14,
+            progressGeneration: 14,
+            checkpoint: .sourceOpened
+        )
+        let shouldGrant: (PlaybackLoadRequest?, PlayerBackendKind, UInt64, UInt64?, AetherStartupLoadCheckpointWitness?) -> Bool = {
+            request, backend, generation, dispatchedGeneration, progress in
+            AetherDiscStartupWatchdogGracePolicy.shouldGrantGrace(
+                request: request,
+                backend: backend,
+                loadGeneration: generation,
+                dispatchedLoadGeneration: dispatchedGeneration,
+                progress: progress,
+                graceAlreadyGranted: false
+            )
+        }
+
+        XCTAssertFalse(shouldGrant(request, .aether, 8, nil, currentProgress), "A coordinator load waiting for dispatch has no grace")
+        XCTAssertFalse(shouldGrant(request, .aether, 8, 7, currentProgress), "A dispatch from an older generation has no grace")
+        XCTAssertFalse(shouldGrant(request, .aether, 8, 8, nil), "No startup progress cannot claim the checkpoint")
+        XCTAssertFalse(shouldGrant(request, .aether, 8, 8, AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 8,
+            engineGenerationFloor: 14,
+            progressGeneration: 14,
+            checkpoint: .dispatched
+        )), "The dispatched checkpoint alone is not enough")
+        XCTAssertFalse(shouldGrant(request, .aether, 8, 8, AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 7,
+            engineGenerationFloor: 14,
+            progressGeneration: 14,
+            checkpoint: .sourceOpened
+        )), "A stale load owner cannot claim current progress")
+        XCTAssertFalse(shouldGrant(request, .aether, 8, 8, AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 8,
+            engineGenerationFloor: 15,
+            progressGeneration: 14,
+            checkpoint: .sourceOpened
+        )), "Progress below the engine generation floor is stale")
+    }
+
+    func testRemoteDiscStartupWatchdogGraceIsLimitedToDispatchedAetherVODDiscHintsOnce() {
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
+        let progress = AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 8,
+            engineGenerationFloor: 14,
+            progressGeneration: 14,
+            checkpoint: .sourceOpened
+        )
+        let shouldGrant: (PlaybackLoadRequest?, PlayerBackendKind, Bool) -> Bool = { candidate, backend, graceAlreadyGranted in
+            AetherDiscStartupWatchdogGracePolicy.shouldGrantGrace(
+                request: candidate,
+                backend: backend,
+                loadGeneration: 8,
+                dispatchedLoadGeneration: 8,
+                progress: progress,
+                graceAlreadyGranted: graceAlreadyGranted
+            )
+        }
+
+        XCTAssertFalse(shouldGrant(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/movie.mkv")!
+        ), .aether, false), "An ordinary remote URL keeps the 30-second timeout")
+        XCTAssertFalse(shouldGrant(PlaybackLoadRequest(
+            videoURL: URL(fileURLWithPath: "/movies/movie.iso")
+        ), .aether, false), "A local disc image keeps the 30-second timeout")
+        XCTAssertFalse(shouldGrant(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/movie.iso")!,
+            isLiveStream: true
+        ), .aether, false), "Live requests keep the 30-second timeout")
+        XCTAssertFalse(shouldGrant(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/movie.iso")!,
+            isSports: true
+        ), .aether, false), "Sports requests keep the 30-second timeout")
+        XCTAssertFalse(shouldGrant(request, .mpv, false), "MPV requests keep the 30-second timeout")
+        XCTAssertFalse(shouldGrant(request, .aether, true), "One load can receive only one additional window")
+    }
+
+    @MainActor
+    func testMPVStartupWatchdogGraceTracksCurrentOpeningEntryRatherThanUILoading() {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        defer { coordinator.stopAll() }
+
+        let remoteVOD = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.mp4")!)
+        coordinator.load(remoteVOD)
+        let firstGeneration = coordinator.loadGeneration
+        let witness = coordinator.mpvController.loadfileOpenWitness
+        coordinator.mpvController.isPlayerLoading = false
+
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A dispatched request waiting for loadfile submission has no grace")
+
+        witness.arm(entryID: nil)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A failed or unidentified loadfile submission cannot claim grace")
+
+        witness.arm(entryID: 41)
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A paused MPV loadfile entry still opening on a remote VOD receives grace")
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: true
+        ), "One load can receive only one additional window")
+
+        witness.finishOpening(entryID: 40)
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A stale terminal event cannot clear the current MPV entry")
+        witness.finishOpening(entryID: 41, redirectTo: 45)
+        XCTAssertEqual(witness.openingEntryID, 45, "REDIRECT moves the witness to its inserted playlist entry")
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A redirected entry remains eligible while it is still opening")
+        witness.finishOpening(entryID: 41)
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "A stale source-entry terminal event cannot clear its redirect target")
+        witness.finishOpening(entryID: 45)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: firstGeneration,
+            graceAlreadyGranted: false
+        ), "FILE_LOADED clears grace for the redirected entry")
+
+        coordinator.load(remoteVOD)
+        let replacementGeneration = coordinator.loadGeneration
+        witness.reset()
+        witness.arm(entryID: 42)
+        witness.finishOpening(entryID: 41)
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: replacementGeneration,
+            graceAlreadyGranted: false
+        ), "A stale prior-entry terminal event cannot clear a replacement load")
+
+        witness.finishOpening(entryID: 42)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: replacementGeneration,
+            graceAlreadyGranted: false
+        ), "A matching terminal event clears the replacement load")
+
+        for request in [
+            PlaybackLoadRequest(
+                videoURL: URL(string: "https://example.test/channel.ts")!,
+                isLiveStream: true
+            ),
+            PlaybackLoadRequest(
+                videoURL: URL(string: "https://example.test/event.mp4")!,
+                isSports: true
+            )
+        ] {
+            coordinator.load(request)
+            let generation = coordinator.loadGeneration
+            witness.reset()
+            witness.arm(entryID: 43)
+            XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+                generation: generation,
+                graceAlreadyGranted: false
+            ), "Live and sports requests keep the existing no-grace scope")
+        }
+
+        coordinator.load(remoteVOD)
+        let stoppingGeneration = coordinator.loadGeneration
+        witness.arm(entryID: 44)
+        coordinator.stopAll()
+        XCTAssertFalse(witness.isOpening, "Destroying MPV clears the open-entry witness")
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: stoppingGeneration,
+            graceAlreadyGranted: false
+        ), "A stopped coordinator load cannot receive grace")
+    }
+
+    @MainActor
+    func testLoopbackStreamSourceURLReceivesStartupWatchdogGraceOnlyWhenOwnedBySession() {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        defer { coordinator.stopAll() }
+
+        let localStreamURL = URL(string: "http://127.0.0.1:8888/stream/session-1")!
+        let unrelatedLoopbackURL = URL(string: "http://127.0.0.1:8888/stream/other-session")!
+        let witness = coordinator.mpvController.loadfileOpenWitness
+
+        // Unowned loopback URL keeps the no-grace policy.
+        coordinator.load(PlaybackLoadRequest(videoURL: unrelatedLoopbackURL))
+        witness.reset()
+        witness.arm(entryID: 50)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: coordinator.loadGeneration,
+            graceAlreadyGranted: false
+        ), "Unrelated 127.0.0.1 URLs without local stream ownership must not receive startup grace")
+
+        // Owned local torrent/Usenet loopback URL gets startup grace like remote HTTP.
+        coordinator.torrentStreamSourceURL = localStreamURL
+        coordinator.load(PlaybackLoadRequest(videoURL: localStreamURL))
+        witness.reset()
+        witness.arm(entryID: 51)
+        XCTAssertTrue(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: coordinator.loadGeneration,
+            graceAlreadyGranted: false
+        ), "Owned local torrent/Usenet loopback stream must receive startup watchdog grace")
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: coordinator.loadGeneration,
+            graceAlreadyGranted: true
+        ), "One load can receive only one coordinator grace window")
+    }
+
+    func testDebridAndTorrentAcceptISOExtensions() {
+        XCTAssertTrue(DebridVideo.isPlayable("Movie.1080p.BluRay.iso"))
+        XCTAssertTrue(DebridVideo.isPlayable("Disc.IMG"))
+        XCTAssertEqual(TorrentStreamServer.mimeType(for: "disc.iso"), "application/x-iso9660-image")
+    }
+
+    @MainActor
+    func testAutomaticLiveStartupFallbackHandsOffOnceWithoutResumeSeek() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        var dispatched: [(PlaybackLoadRequest, PlayerBackendKind)] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { request, backend, _ in dispatched.append((request, backend)) }
+        )
+        defer { coordinator.stopAll() }
+
+        coordinator.load(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/channel.ts")!,
+            resumePositionSeconds: 180,
+            isLiveStream: true
+        ))
+        let initialGeneration = coordinator.loadGeneration
+
+        XCTAssertTrue(coordinator.requestLiveStartupFallback(generation: initialGeneration))
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertEqual(dispatched.map { $0.1 }, [.aether, .mpv])
+        XCTAssertNil(dispatched.last?.0.resumePositionSeconds)
+        XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: coordinator.loadGeneration))
+    }
+
+    @MainActor
+    func testLiveStartupFallbackRespectsManualBackendAndStaleGeneration() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { _, _, _ in }
+        )
+        defer { coordinator.stopAll() }
+
+        coordinator.load(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/channel.ts")!,
+            isLiveStream: true
+        ))
+        let firstGeneration = coordinator.loadGeneration
+        XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: firstGeneration))
+
+        coordinator.load(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/another-channel.ts")!,
+            isSports: true
+        ))
+        XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: firstGeneration))
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+    }
+
+    func testAetherLifecycleRetriesOneActiveCancellationOnly() {
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldReloadAfterBackground(state: .loading))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldReloadAfterBackground(state: .seeking))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldResumeAfterBackground(
+            state: .seeking,
+            isPlayerPlaying: false,
+            isTransportPlaying: true,
+            previousIntent: false
+        ))
+        XCTAssertEqual(
+            AetherPlaybackLifecyclePolicy.reloadFailureDisposition(
+                isCancellation: true,
+                tokenIsCurrent: true,
+                applicationIsActive: true,
+                activeCancellationRetryCount: 0
+            ),
+            .retryAfterTaskClears
+        )
+        XCTAssertEqual(
+            AetherPlaybackLifecyclePolicy.reloadFailureDisposition(
+                isCancellation: true,
+                tokenIsCurrent: true,
+                applicationIsActive: true,
+                activeCancellationRetryCount: AetherPlaybackLifecyclePolicy.maximumActiveCancellationRetries
+            ),
+            .report
+        )
+        XCTAssertEqual(
+            AetherPlaybackLifecyclePolicy.reloadFailureDisposition(
+                isCancellation: false,
+                tokenIsCurrent: true,
+                applicationIsActive: true,
+                activeCancellationRetryCount: 0
+            ),
+            .report
+        )
+        XCTAssertEqual(
+            AetherPlaybackLifecyclePolicy.reloadFailureDisposition(
+                isCancellation: true,
+                tokenIsCurrent: true,
+                applicationIsActive: false,
+                activeCancellationRetryCount: 0
+            ),
+            .keepPending
+        )
+        XCTAssertEqual(
+            AetherPlaybackLifecyclePolicy.reloadFailureDisposition(
+                isCancellation: false,
+                tokenIsCurrent: false,
+                applicationIsActive: true,
+                activeCancellationRetryCount: 0
+            ),
+            .ignore
+        )
+    }
+
+    @MainActor
+    func testAetherWillResignActiveDoesNotSuspendPlayback() throws {
+        guard let controller = AetherPlaybackController() else {
+            throw XCTSkip("AetherPlaybackController unavailable in test environment")
+        }
+        controller.loadViewIfNeeded()
+        var didSuspend = false
+        var didWillSuspend = false
+        controller.onPlaybackSuspended = { _, _ in didSuspend = true }
+        controller.onWillSuspendPlayback = { didWillSuspend = true }
+
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+
+        XCTAssertFalse(didSuspend, "Control Center or Siri dictation making the app inactive must not suspend playback")
+        XCTAssertFalse(didWillSuspend, "willResignActive must not trigger willSuspendPlayback")
+
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+        XCTAssertTrue(didWillSuspend, "Entering background must trigger willSuspendPlayback")
+    }
+
+    func testAetherScreensaverAndMediaResetRecoveryPolicy() {
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.isPausedForInactiveTracking(
+            state: .paused,
+            isPlayerPlaying: false,
+            isTransportPlaying: false,
+            isEnded: false
+        ))
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.isPausedForInactiveTracking(
+            state: .playing,
+            isPlayerPlaying: true,
+            isTransportPlaying: true,
+            isEnded: false
+        ))
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.isPausedForInactiveTracking(
+            state: .paused,
+            isPlayerPlaying: false,
+            isTransportPlaying: false,
+            isEnded: true
+        ))
+
+        // Control Center / Siri while playing or brief pause (< 15s) must not trigger reload.
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            wasPausedAtResign: false,
+            inactiveDuration: 300
+        ))
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            wasPausedAtResign: true,
+            inactiveDuration: 4
+        ))
+
+        // Prolonged paused inactivity (Apple TV Aerial screensaver) or dead/reset engine must reload.
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            wasPausedAtResign: true,
+            inactiveDuration: AetherPlaybackLifecyclePolicy.pausedInactiveReloadThreshold
+        ))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: true,
+            sawMediaServicesReset: false,
+            wasPausedAtResign: true,
+            inactiveDuration: 2
+        ))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: true,
+            wasPausedAtResign: false,
+            inactiveDuration: 2
+        ))
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.shouldReloadOnBecomeActive(
+            hasReloadableSession: false,
+            needsForegroundReload: true,
+            engineNeedsSessionRecovery: true,
+            sawMediaServicesReset: true,
+            wasPausedAtResign: true,
+            inactiveDuration: 300
+        ))
+
+        // Transport commands (play / seek) recover torn-down, errored, or reset sessions instead of no-oping.
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldRecoverOnTransportCommand(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: true,
+            sawMediaServicesReset: false,
+            engineState: .paused
+        ))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldRecoverOnTransportCommand(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            engineState: .idle
+        ))
+        XCTAssertTrue(AetherPlaybackLifecyclePolicy.shouldRecoverOnTransportCommand(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            engineState: .error("Failed")
+        ))
+        XCTAssertFalse(AetherPlaybackLifecyclePolicy.shouldRecoverOnTransportCommand(
+            hasReloadableSession: true,
+            needsForegroundReload: false,
+            engineNeedsSessionRecovery: false,
+            sawMediaServicesReset: false,
+            engineState: .paused
+        ))
+    }
+
+    func testMPVScreensaverAndMediaResetRecoveryPolicy() {
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.isPausedWhenResigningActive(
+            hasMPV: true,
+            isPlayerPlaying: false,
+            mpvIsPaused: true,
+            isPlayerEnded: false
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.isPausedWhenResigningActive(
+            hasMPV: true,
+            isPlayerPlaying: true,
+            mpvIsPaused: false,
+            isPlayerEnded: false
+        ))
+
+        // Active Control Center / Siri or short paused interruption does not restore.
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+            hasMPV: true,
+            isApplicationBackgrounded: false,
+            lifecycleRestorePending: false,
+            sawMediaServicesReset: false,
+            sawInactivePlaybackFailure: false,
+            isPlayerEnded: false,
+            wasPausedAtResign: false,
+            inactiveDuration: 180
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+            hasMPV: true,
+            isApplicationBackgrounded: false,
+            lifecycleRestorePending: false,
+            sawMediaServicesReset: false,
+            sawInactivePlaybackFailure: false,
+            isPlayerEnded: false,
+            wasPausedAtResign: true,
+            inactiveDuration: 3
+        ))
+
+        // Paused through tvOS screensaver (>= 15s), media reset, or inactive failure restores cleanly.
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+            hasMPV: true,
+            isApplicationBackgrounded: false,
+            lifecycleRestorePending: false,
+            sawMediaServicesReset: false,
+            sawInactivePlaybackFailure: false,
+            isPlayerEnded: false,
+            wasPausedAtResign: true,
+            inactiveDuration: MPVPlaybackLifecyclePolicy.pausedInactiveRestoreThreshold
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+            hasMPV: true,
+            isApplicationBackgrounded: false,
+            lifecycleRestorePending: false,
+            sawMediaServicesReset: true,
+            sawInactivePlaybackFailure: false,
+            isPlayerEnded: false,
+            wasPausedAtResign: true,
+            inactiveDuration: 1
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+            hasMPV: true,
+            isApplicationBackgrounded: false,
+            lifecycleRestorePending: false,
+            sawMediaServicesReset: false,
+            sawInactivePlaybackFailure: true,
+            isPlayerEnded: false,
+            wasPausedAtResign: true,
+            inactiveDuration: 1
+        ))
+
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: true,
+            hasError: false,
+            reachedUnexpectedEOF: false
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: false,
+            hasError: true,
+            reachedUnexpectedEOF: false
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: false,
+            hasError: false,
+            reachedUnexpectedEOF: true
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: false,
+            hasError: false,
+            reachedUnexpectedEOF: false,
+            isLiveStream: true
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: false,
+            hasError: false,
+            reachedUnexpectedEOF: false
+        ))
+    }
+
+    func testMPVImplausibleEndJumpStillCaughtForFiles() {
+        // A film reporting its final-frame time from 20:00 into a 2 h runtime.
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.isImplausibleEndJump(
+            positionMs: 7_195_000,
+            previousPositionMs: 1_200_000,
+            referenceDurationMs: 7_200_000,
+            isLiveStream: false
+        ))
+        // An ordinary 10 s skip near the end is not one.
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.isImplausibleEndJump(
+            positionMs: 7_196_000,
+            previousPositionMs: 7_186_000,
+            referenceDurationMs: 7_200_000,
+            isLiveStream: false
+        ))
+    }
+
+    func testMPVImplausibleEndJumpNeverAppliesToLiveStreams() {
+        // A live MPEG-TS channel whose clock wrapped: 194 s -> 95,243 s.
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.isImplausibleEndJump(
+            positionMs: 95_243_530,
+            previousPositionMs: 194_133,
+            referenceDurationMs: 95_243_600,
+            isLiveStream: true
+        ))
+        // The same numbers on a file would still count as a jump.
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.isImplausibleEndJump(
+            positionMs: 95_243_530,
+            previousPositionMs: 194_133,
+            referenceDurationMs: 95_243_600,
+            isLiveStream: false
+        ))
+    }
+
+    func testMPVBufferedBarEndsWhereTheCacheReaches() {
+        // 16:01 played, cache up to 16:05: the bar ends at 16:05, not at 32:06.
+        XCTAssertEqual(MPVBufferedPosition.endMs(positionMs: 961_000, cacheEndMs: 965_500), 965_500)
+        // During a seek mpv has no cache end yet, or still the old one: the playhead.
+        XCTAssertEqual(MPVBufferedPosition.endMs(positionMs: 993_000, cacheEndMs: nil), 993_000)
+        XCTAssertEqual(MPVBufferedPosition.endMs(positionMs: 993_000, cacheEndMs: 965_500), 993_000)
+    }
+
+    func testMPVLifecycleRestoreWaitsForActiveAppAndSettledDisplay() {
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.canIssueRestore(
+            pending: true,
+            applicationIsActive: false,
+            displayIsSafe: true
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.canIssueRestore(
+            pending: true,
+            applicationIsActive: true,
+            displayIsSafe: false
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.canIssueRestore(
+            pending: true,
+            applicationIsActive: true,
+            displayIsSafe: true
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.canIssueRestore(
+            pending: false,
+            applicationIsActive: true,
+            displayIsSafe: true
+        ))
+    }
+
+    func testMPVLifecycleRestorePlansTargetSeekAndPreservesPauseIntent() {
+        let plan = MPVPlaybackLifecyclePolicy.restorePlan(
+            targetPositionMs: 80_000,
+            currentPositionMs: 130_000,
+            watchPartyControlled: false,
+            reachedEOF: false,
+            shouldResume: false
+        )
+        XCTAssertEqual(plan.seekTargetMs, 80_000)
+        XCTAssertFalse(plan.shouldResume)
+
+        let alreadyAtTarget = MPVPlaybackLifecyclePolicy.restorePlan(
+            targetPositionMs: 80_000,
+            currentPositionMs: 80_500,
+            watchPartyControlled: false,
+            reachedEOF: false,
+            shouldResume: true
+        )
+        XCTAssertNil(alreadyAtTarget.seekTargetMs)
+        XCTAssertTrue(alreadyAtTarget.shouldResume)
+
+        let watchPartyRestore = MPVPlaybackLifecyclePolicy.restorePlan(
+            targetPositionMs: 80_000,
+            currentPositionMs: 80_500,
+            watchPartyControlled: true,
+            reachedEOF: false,
+            shouldResume: true
+        )
+        XCTAssertEqual(watchPartyRestore.seekTargetMs, 80_000)
+        XCTAssertFalse(watchPartyRestore.shouldResume)
+    }
+
+    func testMPVExplicitTransportInputUpdatesIntentWhileRestoreWaitsForDisplay() {
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.updatingSavedPlayIntent(
+            currentIntent: true,
+            restoreIsPending: true,
+            playWasRequested: false
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.updatingSavedPlayIntent(
+            currentIntent: false,
+            restoreIsPending: true,
+            playWasRequested: true
+        ))
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.updatingSavedPlayIntent(
+            currentIntent: true,
+            restoreIsPending: false,
+            playWasRequested: false
+        ))
+    }
+
+    func testMPVLateLifecycleRecoveryClearsOnlyItsRestoreFailure() {
+        XCTAssertTrue(MPVPlaybackLifecyclePolicy.hasRecovered(
+            targetPositionMs: 80_000,
+            durationIsAvailable: true,
+            currentPositionMs: 84_000,
+            reachedEOF: false
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.hasRecovered(
+            targetPositionMs: 80_000,
+            durationIsAvailable: true,
+            currentPositionMs: 86_000,
+            reachedEOF: false
+        ))
+        XCTAssertFalse(MPVPlaybackLifecyclePolicy.hasRecovered(
+            targetPositionMs: 80_000,
+            durationIsAvailable: true,
+            currentPositionMs: 80_000,
+            reachedEOF: true
+        ))
+
+        let combinedError = "Decoder warning\n\(MPVPlaybackLifecyclePolicy.restoreFailureMessage)"
+        XCTAssertEqual(
+            MPVPlaybackLifecyclePolicy.removingRestoreFailure(from: combinedError),
+            "Decoder warning"
+        )
+        XCTAssertNil(MPVPlaybackLifecyclePolicy.removingRestoreFailure(
+            from: MPVPlaybackLifecyclePolicy.restoreFailureMessage
+        ))
+    }
+
+    @MainActor
+    func testFailedStartupRetryPublishesErrorWithoutSourceWatchdog() {
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil }, engineSettingProvider: { "AetherEngine" }, loadDispatcher: { _, _, _ in XCTFail("Failed startup must not dispatch a load") })
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        model.reloadCurrentStream = { _, _ in XCTFail("Initialization error must not switch sources"); return nil }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie")!))
+        XCTAssertEqual(model.playbackStartupError, coordinator.lastLoadError)
+        model.retryPlaybackStartup()
+        XCTAssertNotNil(model.playbackStartupError)
+        XCTAssertNil(model.loadWatchdogTask)
+        XCTAssertEqual(model.status, .error("AetherEngine is unavailable on this device."))
+        model.shutdown()
+    }
+
+    @MainActor
+    func testCoordinatorFallsBackToMPVWhenAetherCannotInitialize() {
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil }, engineSettingProvider: { "Auto" }, loadDispatcher: { _, _, _ in })
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "file:///local/movie.mkv")!))
+
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertNil(coordinator.aetherController)
+        XCTAssertTrue(coordinator.lastPolicyReason.contains("Using MPVKit"))
+    }
+
+    @MainActor
+    func testCoordinatorFallsBackToMPVWhenAetherCannotInitializeOnRemoteHTTPS() {
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil }, engineSettingProvider: { "Auto" }, loadDispatcher: { _, _, _ in })
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.com/movie.mkv")!))
+
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertNil(coordinator.aetherController)
+        XCTAssertNil(coordinator.lastLoadError)
+    }
+
+    @MainActor
+    func testCoordinatorDoesNotConstructAetherForForcedMPV() {
+        var constructionCount = 0
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: {
+            constructionCount += 1
+            return nil
+        }, engineSettingProvider: { "MPVKit" }, loadDispatcher: { _, _, _ in })
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "file:///local/movie.mkv")!))
+
+        XCTAssertEqual(constructionCount, 0)
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertNil(coordinator.aetherController)
+    }
+
+    @MainActor
+    func testCoordinatorUsesMPVWhenForcedMPVOnRemoteHTTPS() {
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { AetherPlaybackController() }, engineSettingProvider: { "MPVKit" }, loadDispatcher: { _, _, _ in })
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.com/movie.mkv")!))
+
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertNil(coordinator.aetherController)
+    }
+
+    @MainActor
+    func testExplicitAetherFailureIsRecoverable() {
+
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil }, engineSettingProvider: { "AetherEngine" }, loadDispatcher: { _, _, _ in })
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.com/movie.mkv")!))
+
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertEqual(coordinator.lastLoadError, "AetherEngine is unavailable on this device.")
+        XCTAssertFalse(coordinator.activeEngine === coordinator.mpvController)
+        coordinator.activeEngine.playPlayback()
+        XCTAssertFalse(coordinator.activeEngine.isPlayerPlaying)
+    }
+
+    @MainActor
+    func testRetryReconnectsReplacementAndRejectsOldTerminalCallback() throws {
+        let first = try XCTUnwrap(AetherPlaybackController())
+        let second = try XCTUnwrap(AetherPlaybackController())
+        var creations = 0
+        var loaded: [PlayerBackendKind] = []
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: {
+            creations += 1
+            return creations == 1 ? first : second
+        }, engineSettingProvider: { "Auto" }, loadDispatcher: { _, backend, _ in loaded.append(backend) })
+        var latestHost: AetherPlaybackController?
+        coordinator.onAetherControllerChanged = { latestHost = $0 }
+        defer { coordinator.stopAll() }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie")!))
+        let oldFailure = first.onTerminalError
+        coordinator.retryLastLoad()
+        XCTAssertTrue(latestHost === second)
+        oldFailure?("stale failure")
+        XCTAssertEqual(loaded, [.aether, .aether])
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+    }
+
+    @MainActor
+    func testLoadErrorClearAndDelayedAetherCallbackAreGenerationScoped() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { coordinator.stopAll() }
+
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/first")!))
+        let firstGeneration = coordinator.loadGeneration
+        let delayedTerminalError = aether.onTerminalError
+
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/second")!))
+        let currentGeneration = coordinator.loadGeneration
+        XCTAssertGreaterThan(currentGeneration, firstGeneration)
+
+        delayedTerminalError?("stale terminal error")
+        XCTAssertNil(coordinator.lastLoadError)
+
+        aether.onTerminalError?("current terminal error")
+        XCTAssertEqual(coordinator.lastLoadError, "current terminal error")
+        XCTAssertEqual(model.status, .error("current terminal error"))
+        XCTAssertFalse(coordinator.clearLoadErrorAfterVerifiedRecovery(generation: firstGeneration))
+        XCTAssertEqual(coordinator.lastLoadError, "current terminal error")
+
+        XCTAssertTrue(coordinator.clearLoadErrorAfterVerifiedRecovery(generation: currentGeneration))
+        XCTAssertNil(coordinator.lastLoadError)
+        XCTAssertEqual(model.status, .buffering)
+    }
+
+    @MainActor
+    func testInitialLoadWatchdogArmsWhenReloadCallbackIsInstalledFirst() {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        model.reloadCurrentStream = { _, _ in nil }
+
+        model.load(
+            url: URL(fileURLWithPath: "/tmp/startup-watchdog.mkv"),
+            meta: NuvioMeta(id: "tt1234567", name: "Startup test", type: "movie"),
+            subtitle: "",
+            resumeFrom: nil
+        )
+
+        XCTAssertNotNil(model.loadWatchdogTask)
+        model.shutdown()
+    }
+
+    @MainActor
+    func testUnstartedVODWatchdogRearmsAfterAetherToMPVHandoff() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { model.shutdown() }
+        model.reloadCurrentStream = { _, _ in nil }
+        model.load(
+            url: URL(fileURLWithPath: "/tmp/vod-handoff-watchdog.mkv"),
+            meta: NuvioMeta(id: "tt7654321", name: "Handoff test", type: "movie"),
+            subtitle: "",
+            resumeFrom: nil
+        )
+        let oldWatchdog = try XCTUnwrap(model.loadWatchdogTask)
+        let initialGeneration = coordinator.loadGeneration
+
+        coordinator.handoffToMPV(reason: "startup test", resumeSeconds: 0)
+
+        let currentWatchdog = try XCTUnwrap(model.loadWatchdogTask)
+        XCTAssertGreaterThan(coordinator.loadGeneration, initialGeneration)
+        XCTAssertTrue(oldWatchdog.isCancelled)
+        XCTAssertFalse(currentWatchdog.isCancelled)
+    }
+
+    @MainActor
+    func testActionPlaybackDoesNotArmSourceWatchdog() {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { model.shutdown() }
+        model.reloadCurrentStream = { _, _ in
+            XCTFail("Action playback must never request another source")
+            return nil
+        }
+        model.load(
+            url: URL(fileURLWithPath: "/tmp/action-confirmation.mp4"),
+            meta: NuvioMeta(id: "tt-action-watchdog", name: "Episode", type: "series"),
+            subtitle: "S1 · E1",
+            resumeFrom: 600,
+            isActionPlaybackSession: true
+        )
+
+        XCTAssertNil(model.loadWatchdogTask)
+        XCTAssertNil(coordinator.playbackCompletionTracker)
+    }
+
+    func testVMErrorRecoveryNeedsMultipleAdvancingSamplesAndHalfSecond() {
+        var progress = PlayerErrorRecoveryProgress(position: 40, uptime: 100)
+        XCTAssertFalse(progress.observe(position: 40, uptime: 100.25))
+        XCTAssertFalse(progress.observe(position: 40.25, uptime: 100.25))
+        XCTAssertTrue(progress.observe(position: 40.5, uptime: 100.5))
+
+        var singleJump = PlayerErrorRecoveryProgress(position: 40, uptime: 100)
+        XCTAssertFalse(singleJump.observe(position: 40.75, uptime: 100.75))
+    }
+
+    @MainActor
+    func testRetryConstructsAetherOnceAndStopPreventsRestart() {
+        var constructionCount = 0
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: {
+                constructionCount += 1
+                return nil
+            },
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.com/movie.mkv")!)
+
+        coordinator.load(request)
+        XCTAssertEqual(constructionCount, 1)
+        coordinator.retryLastLoad()
+        XCTAssertEqual(constructionCount, 2)
+        coordinator.stopAll()
+        coordinator.retryLastLoad()
+        XCTAssertEqual(constructionCount, 2)
+    }
+
+    @MainActor
+    func testRetryForForcedMPVNeverConstructsAether() {
+        var constructionCount = 0
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: {
+                constructionCount += 1
+                return nil
+            },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "file:///local/movie.mkv")!))
+        coordinator.retryLastLoad()
+        XCTAssertEqual(constructionCount, 0)
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+    }
+
+    @MainActor
+    func testMPVControllerSupportsScrubThumbnailsAndTrickplay() async {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let request = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.com/anime.mkv")!,
+            canonicalMediaKey: "canon_anime_s1e1"
+        )
+        coordinator.load(request)
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+
+        let mpvVC = coordinator.mpvController
+        XCTAssertTrue(mpvVC.supportsScrubThumbnails)
+
+        final class MockTrickplayProvider: TrickplayProviding, @unchecked Sendable {
+            func thumbnail(at seconds: Double) async -> CGImage? {
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                var pixel: UInt32 = 0xFF0000FF
+                let context = CGContext(
+                    data: &pixel,
+                    width: 1,
+                    height: 1,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+                return context?.makeImage()
+            }
+        }
+
+        let provider = MockTrickplayProvider()
+        coordinator.setExternalTrickplayProvider(provider)
+
+        let thumb = await mpvVC.cachedScrubThumbnail(atSeconds: 42.0, duration: 1200.0)
+        XCTAssertNotNil(thumb, "MPV controller should look up external trickplay thumbnail")
+
+        let viewModel = PlayerViewModel(sessionCoordinator: coordinator)
+        XCTAssertEqual(viewModel.activeEngineKind, .mpv)
+    }
+
+    @MainActor
+    func testAetherControllerSupportsScrubThumbnailsWhenHybridDiskCacheActive() throws {
+        guard let aetherVC = AetherPlaybackController() else {
+            throw XCTSkip("AetherPlaybackController unavailable in current test environment")
+        }
+        let localCacheRequest = PlaybackLoadRequest(
+            videoURL: URL(string: "http://127.0.0.1:54321/stream/test-session-id")!,
+            canonicalMediaKey: "canon_test_movie"
+        )
+        aetherVC.load(localCacheRequest, generation: 1)
+        XCTAssertTrue(
+            aetherVC.supportsScrubThumbnails,
+            "Aether controller must report supportsScrubThumbnails = true when stream is backed by local hybrid disk cache"
+        )
+    }
+
+    func testLiveStreamFailoverRetriesCurrentURLOnceBeforeExcludingIt() {
+        let url = "https://sports.example/live.m3u8"
+        let first = LiveStreamFailoverPolicy.decide(
+            isLive: true,
+            currentURL: url,
+            retriedURLs: [],
+            failedURLs: []
+        )
+        XCTAssertTrue(first.retryCurrent)
+        XCTAssertEqual(first.exclusions, [])
+        XCTAssertEqual(first.retriedURLs, [url])
+        XCTAssertEqual(first.failedURLs, [])
+
+        let second = LiveStreamFailoverPolicy.decide(
+            isLive: true,
+            currentURL: url,
+            retriedURLs: first.retriedURLs,
+            failedURLs: first.failedURLs
+        )
+        XCTAssertFalse(second.retryCurrent)
+        XCTAssertEqual(Set(second.exclusions), [url])
+        XCTAssertEqual(second.failedURLs, [url])
+
+        // A brief successful start must not erase the one-retry decision. If
+        // the same URL fails again in this playback session, it stays excluded.
+        let afterBriefStart = LiveStreamFailoverPolicy.decide(
+            isLive: true,
+            currentURL: url,
+            retriedURLs: second.retriedURLs,
+            failedURLs: second.failedURLs
+        )
+        XCTAssertFalse(afterBriefStart.retryCurrent)
+        XCTAssertEqual(Set(afterBriefStart.exclusions), [url])
+    }
+
+    func testNonLiveFailoverExcludesCurrentURLImmediately() {
+        let url = "https://movies.example/title.mkv"
+        let decision = LiveStreamFailoverPolicy.decide(
+            isLive: false,
+            currentURL: url,
+            retriedURLs: [],
+            failedURLs: []
+        )
+        XCTAssertFalse(decision.retryCurrent)
+        XCTAssertEqual(Set(decision.exclusions), [url])
+        XCTAssertEqual(decision.retriedURLs, [])
+        XCTAssertEqual(decision.failedURLs, [url])
+    }
+
+    func testPlaybackBackendPolicyRoutesHLSToAether() {
+        let input = PlaybackBackendPolicy.Input(
+            urlString: "https://live.stream.test/master.m3u8",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off,
+            isLiveStream: true
+        )
+        let result = PlaybackBackendPolicy.resolve(input)
+        XCTAssertEqual(result.backend, .aether)
+        XCTAssertFalse(result.allowAutomaticFallback)
+    }
+
+    func testRemoteHLSCannotBeForcedThroughMPVOnlyFeatures() {
+        for setting in [PlayerEngineSetting.auto, .mpv, .aether] {
+            let result = PlaybackBackendPolicy.resolve(.init(
+                urlString: "https://example.test/hls/channel/index.m3u8?token=abc",
+                separateAudioURL: "https://example.test/audio.aac",
+                engineSetting: setting,
+                requiresMPVAudioControls: true,
+                assMode: .scale,
+                isAnime: true,
+                isLiveStream: true
+            ))
+            XCTAssertEqual(result.backend, .aether)
+            XCTAssertFalse(result.allowAutomaticFallback)
+        }
+        XCTAssertTrue(PlaybackBackendPolicy.mpvSupportsURL("https://example.test/movie.mp4"))
+        XCTAssertTrue(PlaybackBackendPolicy.mpvSupportsURL("https://example.test/channel.ts"))
+        for url in ["https://example.test/hls/channel.ts", "https://example.test/m3u/movie.mp4?name=x.m3u8"] {
+            XCTAssertTrue(PlaybackBackendPolicy.mpvSupportsURL(url))
+            let result = PlaybackBackendPolicy.resolve(.init(
+                urlString: url, engineSetting: .mpv,
+                requiresMPVAudioControls: false, assMode: .off
+            ))
+            XCTAssertEqual(result.backend, .mpv)
+        }
+        XCTAssertFalse(PlaybackBackendPolicy.mpvSupportsURL("https://example.test/CHANNEL.M3U8"))
+    }
+
+    @MainActor
+    func testRemoteHLSRejectsStartupAndExplicitMPVHandoffs() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        var dispatched: [PlayerBackendKind] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, backend, _ in dispatched.append(backend) }
+        )
+        defer { coordinator.stopAll() }
+        coordinator.load(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/channel.m3u8")!,
+            isLiveStream: true
+        ))
+        XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: coordinator.loadGeneration))
+        coordinator.handoffToMPV(reason: "Audio amplification", resumeSeconds: nil)
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertEqual(dispatched, [.aether])
+        aether.onTerminalError?("Live reconnect attempts exhausted")
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertEqual(coordinator.lastLoadError, "Live reconnect attempts exhausted")
+    }
+
+    @MainActor
+    func testProxiedHLSOriginPreventsMPVHandoff() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        defer { coordinator.stopAll() }
+        var request = PlaybackLoadRequest(videoURL: URL(string: "http://127.0.0.1:8080/stream")!)
+        request.httpHeaderSourceURL = URL(string: "https://example.test/channel.m3u8")!
+        coordinator.load(request)
+        aether.onTerminalError?("Playlist unavailable")
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertEqual(coordinator.lastLoadError, "Playlist unavailable")
+    }
+
+    func testPlaybackBackendPolicyRoutesDirectTSToAether() {
+        let input = PlaybackBackendPolicy.Input(
+            urlString: "http://live.iptv.test/stream.ts",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off,
+            isLiveStream: true
+        )
+        let result = PlaybackBackendPolicy.resolve(input)
+        XCTAssertEqual(result.backend, .aether)
+        XCTAssertTrue(result.allowAutomaticFallback)
+    }
+
+    func testPlaybackBackendPolicyRoutesSportsStreamToAether() {
+        let input = PlaybackBackendPolicy.Input(
+            urlString: "http://streamed.pk/api/live/stream",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off,
+            isSports: true
+        )
+        let result = PlaybackBackendPolicy.resolve(input)
+        XCTAssertEqual(result.backend, .aether)
+    }
+
+    func testPlaybackBackendPolicyRoutesSegmentHeadersToAether() {
+        let input = PlaybackBackendPolicy.Input(
+            urlString: "http://127.0.0.1/stream",
+            engineSetting: .auto,
+            requiresMPVAudioControls: false,
+            assMode: .off,
+            httpHeaders: ["Referer": "https://streamed.pk"]
+        )
+        let result = PlaybackBackendPolicy.resolve(input)
+        XCTAssertEqual(result.backend, .aether)
+    }
+
+    func testMPVHTTPHeaderOptionsExtractAndEscapeHeaders() {
+        let options = MPVHTTPHeaderOptions(headers: [
+            "uSeR-aGeNt": "TrailerClient/1.0",
+            "ReFeReR": "https://example.test/embed",
+            "X-Trailer": "one,two\\three",
+            "Empty": ""
+        ])
+
+        XCTAssertEqual(options.userAgent, "TrailerClient/1.0")
+        XCTAssertEqual(options.referrer, "https://example.test/embed")
+        XCTAssertEqual(options.headerFields, "X-Trailer: one\\,two\\three")
+    }
+
+    func testMPVHTTPHeaderOptionsResetMissingValues() {
+        let options = MPVHTTPHeaderOptions(headers: [
+            "Referer": "",
+            "User-Agent": "",
+            "Authorization": "Bearer token"
+        ])
+
+        XCTAssertEqual(options.userAgent, "libmpv")
+        XCTAssertEqual(options.referrer, "")
+        XCTAssertEqual(options.headerFields, "Authorization: Bearer token")
+    }
+
+    func testAISubtitleSettingsMigratesRetiredModelToSupportedDefault() {
+        XCTAssertEqual(
+            AISubtitleTranslationSettings.normalizedModel("gemini-2.0-flash"),
+            AISubtitleTranslationSettings.defaultModel
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationSettings.normalizedModel("gemini-3.5-flash-lite"),
+            "gemini-3.5-flash-lite"
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationSettings.normalizedModel("gemma-4-26b-a4b-it"),
+            "gemma-4-26b-a4b-it"
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationSettings.normalizedModel("gemma-3-27b-it"),
+            AISubtitleTranslationSettings.defaultModel
+        )
+    }
+
+    func testGeminiTranslatorSendsKeyInHeaderRatherThanURL() async throws {
+        GeminiURLProtocolStub.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "test-api-key")
+            let components = try XCTUnwrap(URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+            XCTAssertTrue(components.queryItems?.isEmpty ?? true)
+            XCTAssertEqual(request.httpMethod, "POST")
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let generationConfig = try XCTUnwrap(requestJSON["generationConfig"] as? [String: Any])
+            let thinkingConfig = try XCTUnwrap(generationConfig["thinkingConfig"] as? [String: Any])
+            XCTAssertEqual(thinkingConfig["thinkingLevel"] as? String, "minimal")
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(#"{"candidates":[{"content":{"parts":[{"text":"Hei"}]}}]}"#.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        let translated = try await GeminiSubtitleTranslator.translate(
+            "Hello",
+            to: "Norwegian",
+            model: AISubtitleTranslationSettings.defaultModel,
+            apiKey: "test-api-key",
+            session: URLSession(configuration: configuration)
+        )
+
+        XCTAssertEqual(translated, "Hei")
+    }
+
+    func testGeminiBatchTranslatorPreservesCueIDs() async throws {
+        GeminiURLProtocolStub.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "test-api-key")
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let generationConfig = try XCTUnwrap(requestJSON["generationConfig"] as? [String: Any])
+            let thinkingConfig = try XCTUnwrap(generationConfig["thinkingConfig"] as? [String: Any])
+            XCTAssertEqual(thinkingConfig["thinkingLevel"] as? String, "minimal")
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let payload = #"{"candidates":[{"content":{"parts":[{"text":"[{\"id\":7,\"text\":\"Hei\"},{\"id\":9,\"text\":\"Ha det\"}]"}]}}]}"#
+            return (response, Data(payload.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        let translated = try await GeminiSubtitleTranslator.translateBatch(
+            [
+                .init(id: 7, text: "Hello"),
+                .init(id: 9, text: "Goodbye"),
+            ],
+            to: "Norwegian",
+            model: AISubtitleTranslationSettings.defaultModel,
+            apiKey: "test-api-key",
+            session: URLSession(configuration: configuration)
+        )
+
+        XCTAssertEqual(translated, [7: "Hei", 9: "Ha det"])
+    }
+
+    func testGemma4BatchAvoidsUnsupportedStructuredOutputAndFiltersThoughts() async throws {
+        GeminiURLProtocolStub.handler = { request in
+            XCTAssertTrue(request.url?.absoluteString.contains("gemma-4-26b-a4b-it:generateContent") == true)
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let generationConfig = try XCTUnwrap(requestJSON["generationConfig"] as? [String: Any])
+            XCTAssertNil(generationConfig["responseMimeType"])
+            XCTAssertEqual(generationConfig["temperature"] as? Double, 1.0)
+            XCTAssertEqual(generationConfig["topP"] as? Double, 0.95)
+            XCTAssertEqual(generationConfig["topK"] as? Int, 64)
+            let thinkingConfig = try XCTUnwrap(generationConfig["thinkingConfig"] as? [String: Any])
+            XCTAssertEqual(thinkingConfig["thinkingLevel"] as? String, "minimal")
+
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let payload = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"},{"text":"```json\n[{\"id\":7,\"text\":\"Hei\"}]\n```"}]}}]}"#
+            return (response, Data(payload.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        let translated = try await GeminiSubtitleTranslator.translateBatch(
+            [.init(id: 7, text: "Hello")],
+            to: "Norwegian",
+            model: "gemma-4-26b-a4b-it",
+            apiKey: "test-api-key",
+            session: URLSession(configuration: configuration)
+        )
+
+        XCTAssertEqual(translated, [7: "Hei"])
+    }
+
+    func testOpenRouterBatchTranslatorDisablesReasoningForOptionalModelsAndPreservesCueIDs() async throws {
+        GeminiURLProtocolStub.handler = { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://openrouter.ai/api/v1/chat/completions")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-api-key")
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-goog-api-key"))
+            XCTAssertEqual(request.httpMethod, "POST")
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let reasoning = try XCTUnwrap(requestJSON["reasoning"] as? [String: Any])
+            XCTAssertEqual(reasoning["enabled"] as? Bool, false)
+            XCTAssertNil(reasoning["effort"])
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let payload = #"{"choices":[{"message":{"content":"```json\n[{\"id\":7,\"text\":\"Hei\"},{\"id\":9,\"text\":\"Ha det\"}]\n```"}}]}"#
+            return (response, Data(payload.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        XCTAssertEqual(
+            OpenRouterSubtitleTranslator.batchOutputTokenLimit(
+                for: [.init(id: 7, text: "Hello"), .init(id: 9, text: "Goodbye")]
+            ),
+            512
+        )
+        for model in [
+            "qwen/qwen3.7-flash",
+            "google/gemini-2.5-flash",
+            "anthropic/claude-haiku-4.5",
+        ] {
+            let translated = try await OpenRouterSubtitleTranslator.translateBatch(
+                [
+                    .init(id: 7, text: "Hello"),
+                    .init(id: 9, text: "Goodbye"),
+                ],
+                to: "Norwegian",
+                model: model,
+                apiKey: "test-api-key",
+                session: URLSession(configuration: configuration)
+            )
+
+            XCTAssertEqual(translated, [7: "Hei", 9: "Ha det"])
+        }
+    }
+
+    func testOpenRouterBatchTranslatorUsesMinimalReasoningForModelsWithMandatoryReasoning() async throws {
+        GeminiURLProtocolStub.handler = { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://openrouter.ai/api/v1/chat/completions")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-api-key")
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-goog-api-key"))
+            XCTAssertEqual(request.httpMethod, "POST")
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let reasoning = try XCTUnwrap(requestJSON["reasoning"] as? [String: Any])
+            XCTAssertEqual(reasoning["effort"] as? String, "minimal")
+            XCTAssertNil(reasoning["enabled"])
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let payload = #"{"choices":[{"message":{"content":"```json\n[{\"id\":7,\"text\":\"Hei\"},{\"id\":9,\"text\":\"Ha det\"}]\n```"}}]}"#
+            return (response, Data(payload.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+
+        for model in [
+            "google/gemini-3.8-flash",
+            "google/gemini-3.7-flash",
+            "google/gemini-3.5-flash",
+            "google/gemini-2.5-pro",
+            "google/gemini-4-carbon",
+            "google/gemini-omni-1.2-flash",
+            "openai/o3-mini",
+            "deepseek/deepseek-r1",
+        ] {
+            let translated = try await OpenRouterSubtitleTranslator.translateBatch(
+                [
+                    .init(id: 7, text: "Hello"),
+                    .init(id: 9, text: "Goodbye"),
+                ],
+                to: "Norwegian",
+                model: model,
+                apiKey: "test-api-key",
+                session: URLSession(configuration: configuration)
+            )
+
+            XCTAssertEqual(translated, [7: "Hei", 9: "Ha det"])
+        }
+    }
+
+    func testOpenRouterSubtitleTranslatorRetriesWithMinimalReasoningWhenReasoningIsMandatory() async throws {
+        var attempts = 0
+        GeminiURLProtocolStub.handler = { request in
+            attempts += 1
+            let requestBody = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let requestJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: requestBody) as? [String: Any]
+            )
+            let reasoning = try XCTUnwrap(requestJSON["reasoning"] as? [String: Any])
+
+            if attempts == 1 {
+                XCTAssertEqual(reasoning["enabled"] as? Bool, false)
+                XCTAssertNil(reasoning["effort"])
+                let response = HTTPURLResponse(
+                    url: try XCTUnwrap(request.url),
+                    statusCode: 400,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let errorPayload = #"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#
+                return (response, Data(errorPayload.utf8))
+            } else {
+                XCTAssertEqual(reasoning["effort"] as? String, "minimal")
+                XCTAssertNil(reasoning["enabled"])
+                let response = HTTPURLResponse(
+                    url: try XCTUnwrap(request.url),
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let payload = #"{"choices":[{"message":{"content":"```json\n[{\"id\":12,\"text\":\"Hallo verden\"}]\n```"}}]}"#
+                return (response, Data(payload.utf8))
+            }
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+
+        let translated = try await OpenRouterSubtitleTranslator.translateBatch(
+            [.init(id: 12, text: "Hello world")],
+            to: "Norwegian",
+            model: "custom-unlisted-reasoning-model",
+            apiKey: "test-api-key",
+            session: URLSession(configuration: configuration)
+        )
+
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(translated, [12: "Hallo verden"])
+    }
+
+    func testOpenRouterMandatoryReasoningDetection() {
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-3.8-flash"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-3.5-flash-lite"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("gemini-3.0-pro"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-2.5-pro"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-2.5-pro-preview"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-4-carbon"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-omni-1.2-flash"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-pro-latest"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-flash-latest"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("openai/o3-mini"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("deepseek/deepseek-r1"))
+        XCTAssertTrue(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("moonshotai/kimi-k2-thinking"))
+
+        XCTAssertFalse(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-2.5-flash"))
+        XCTAssertFalse(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-2.5-flash-lite"))
+        XCTAssertFalse(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("google/gemini-2.0-flash"))
+        XCTAssertFalse(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("qwen/qwen3.7-flash"))
+        XCTAssertFalse(OpenRouterSubtitleTranslator.requiresMandatoryReasoning("anthropic/claude-haiku-4.5"))
+    }
+
+    func testAISubtitleCachePersistsAndSeparatesTranslationSettings() async {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-subtitle-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let writer = AISubtitleTranslationCache(directory: directory)
+        await writer.store(
+            "Hei",
+            for: "Hello",
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+
+        let reader = AISubtitleTranslationCache(directory: directory)
+        let cached = await reader.translation(
+            for: "Hello",
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+        let otherLanguage = await reader.translation(
+            for: "Hello",
+            targetLanguage: "German",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+        let otherProfile = await reader.translation(
+            for: "Hello",
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-b"
+        )
+        let otherProvider = await reader.translation(
+            for: "Hello",
+            targetLanguage: "Norwegian",
+            model: "OpenRouter:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+
+        XCTAssertEqual(cached, "Hei")
+        XCTAssertNil(otherLanguage)
+        XCTAssertNil(otherProfile)
+        XCTAssertNil(otherProvider)
+    }
+
+    func testAISubtitleCachePersistsACompletedBatch() async {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-subtitle-batch-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let writer = AISubtitleTranslationCache(directory: directory)
+        await writer.store(
+            [
+                .init(translatedText: "Hei", source: "Hello"),
+                .init(translatedText: "Ha det", source: "Goodbye"),
+            ],
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+
+        let reader = AISubtitleTranslationCache(directory: directory)
+        let hello = await reader.translation(
+            for: "Hello",
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+        let goodbye = await reader.translation(
+            for: "Goodbye",
+            targetLanguage: "Norwegian",
+            model: "Gemini:gemini-3.6-flash",
+            stripHearingImpaired: true,
+            profileScope: "profile-a"
+        )
+
+        XCTAssertEqual(hello, "Hei")
+        XCTAssertEqual(goodbye, "Ha det")
+    }
+
+    @MainActor
+    func testAISubtitleCleaningPreservesDialogue() {
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                "[MUSIC] Hello (door closes) ♪",
+                stripHearingImpaired: true
+            ),
+            "Hello"
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                #"{\an8}{\pos(640,480)}{\fnArial}{\c&H00FF00&}Hello {literal} world"#,
+                stripHearingImpaired: false
+            ),
+            "Hello {literal} world"
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                #"Visible {not an override} text {\i1}italic{\i0}."#,
+                stripHearingImpaired: false
+            ),
+            "Visible {not an override} text italic."
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                #"{\fnArial\rAltStyle\fad(100,200)}Styled text"#,
+                stripHearingImpaired: false
+            ),
+            "Styled text"
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                #"Unclosed {\fnArial and {unknown} remain"#,
+                stripHearingImpaired: false
+            ),
+            #"Unclosed {\fnArial and {unknown} remain"#
+        )
+        XCTAssertEqual(
+            AISubtitleTranslationState.cleaned(
+                #"Keep {\caution} and {\bold text} visible"#,
+                stripHearingImpaired: false
+            ),
+            #"Keep {\caution} and {\bold text} visible"#
+        )
+    }
+
+    @MainActor
+    func testAISubtitleNormalizedSourceIgnoresCueLayoutChangesAfterSeek() {
+        XCTAssertEqual(
+            AISubtitleTranslationState.normalizedSource("Welcome,\n  home!"),
+            AISubtitleTranslationState.normalizedSource("Welcome, home!")
+        )
+    }
+
+    func testAISubtitleBatchesRespectCueCountBudgetAndCueOrder() {
+        let countLimited = (1...41).map { AISubtitleTranslationItem(id: $0, text: "Hi") }
+        let byteLimited = [
+            AISubtitleTranslationItem(id: 101, text: String(repeating: "a", count: 5_000)),
+            AISubtitleTranslationItem(id: 102, text: String(repeating: "b", count: 5_000)),
+            AISubtitleTranslationItem(id: 103, text: "After long cues"),
+        ]
+
+        let countBatches = AISubtitleBatching.batches(countLimited)
+        let byteBatches = AISubtitleBatching.batches(byteLimited)
+
+        XCTAssertEqual(countBatches.map(\.count), [40, 1])
+        XCTAssertEqual(countBatches.flatMap { $0.map(\.id) }, countLimited.map(\.id))
+        XCTAssertEqual(byteBatches.map { $0.map(\.id) }, [[101], [102, 103]])
+        XCTAssertTrue(AISubtitleBatching.estimatedRequestBytes(for: byteLimited) > AISubtitleBatching.maximumEstimatedRequestBytes)
+    }
+
+    func testAISubtitleAdaptiveBufferRefillsAtLowWatermarkAndStopsAtHighWatermark() {
+        XCTAssertFalse(
+            AISubtitleAdaptiveBuffer.shouldRefill(
+                nextUntranslatedStart: 121,
+                sourceTime: 100
+            )
+        )
+        XCTAssertTrue(
+            AISubtitleAdaptiveBuffer.shouldRefill(
+                nextUntranslatedStart: 120,
+                sourceTime: 100
+            )
+        )
+        XCTAssertTrue(
+            AISubtitleAdaptiveBuffer.shouldRefill(
+                nextUntranslatedStart: 95,
+                sourceTime: 100
+            )
+        )
+        XCTAssertTrue(
+            AISubtitleAdaptiveBuffer.isInsideRefillWindow(
+                cueStart: 160,
+                sourceTime: 100
+            )
+        )
+        XCTAssertFalse(
+            AISubtitleAdaptiveBuffer.isInsideRefillWindow(
+                cueStart: 160.01,
+                sourceTime: 100
+            )
+        )
+    }
+
+    func testBatchResponseValidationRejectsMissingDuplicateAndMalformedIDs() async {
+        let invalidResponses = [
+            #"[{"id":7,"text":"Hei"}]"#,
+            #"[{"id":7,"text":"Hei"},{"id":7,"text":"Hei igjen"}]"#,
+            #"[{"id":99,"text":"Hei"},{"id":9,"text":"Ha det"}]"#,
+            "not JSON",
+        ]
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        for responseText in invalidResponses {
+            GeminiURLProtocolStub.handler = { request in
+                let response = HTTPURLResponse(
+                    url: try XCTUnwrap(request.url),
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let payload: [String: Any] = [
+                    "candidates": [["content": ["parts": [["text": responseText]]]]]
+                ]
+                return (response, try JSONSerialization.data(withJSONObject: payload))
+            }
+
+            do {
+                _ = try await GeminiSubtitleTranslator.translateBatch(
+                    [.init(id: 7, text: "Hello"), .init(id: 9, text: "Goodbye")],
+                    to: "Norwegian",
+                    model: AISubtitleTranslationSettings.defaultModel,
+                    apiKey: "test-api-key",
+                    session: URLSession(configuration: configuration)
+                )
+                XCTFail("Expected invalid batch response to be rejected")
+            } catch let error as AISubtitleTranslationError {
+                guard case .invalidResponse = error else {
+                    return XCTFail("Unexpected translation error: \(error)")
+                }
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testRetryPolicyHonorsRetryAfterAndStopsAfterFiveAttempts() {
+        let throttled = AISubtitleTranslationError.service(
+            statusCode: 429,
+            message: "Too many requests",
+            retryAfter: 17
+        )
+        let temporary = AISubtitleTranslationError.service(
+            statusCode: 503,
+            message: "Service unavailable",
+            retryAfter: nil
+        )
+
+        XCTAssertEqual(AISubtitleRetryPolicy.retryAfter(from: "17"), 17)
+        XCTAssertEqual(AISubtitleRetryPolicy.delay(for: throttled, completedAttempts: 1), 17)
+        XCTAssertEqual(
+            AISubtitleRetryPolicy.delay(
+                for: temporary,
+                completedAttempts: 1,
+                jitterMultiplier: 1
+            ),
+            4
+        )
+        XCTAssertEqual(
+            AISubtitleRetryPolicy.delay(
+                for: temporary,
+                completedAttempts: 1,
+                jitterMultiplier: 0.85
+            ),
+            3.4
+        )
+        XCTAssertNotNil(AISubtitleRetryPolicy.delay(for: temporary, completedAttempts: 4))
+        XCTAssertNil(AISubtitleRetryPolicy.delay(for: temporary, completedAttempts: 5))
+    }
+
+    func testTranslatorHonorsRetryAfterAndStopsAfterFiveTemporaryFailures() async {
+        let attempts = RequestCounter()
+        GeminiURLProtocolStub.handler = { request in
+            attempts.increment()
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 503,
+                httpVersion: nil,
+                headerFields: ["Retry-After": "0"]
+            )!
+            return (response, Data(#"{"error":{"message":"temporary outage"}}"#.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        do {
+            _ = try await AISubtitleTranslator.translate(
+                "Hello",
+                settings: aiSettings(model: "retry-test"),
+                session: URLSession(configuration: configuration),
+                pacer: AISubtitleRequestPacer(minimumSpacing: 0)
+            )
+            XCTFail("Expected retry exhaustion")
+        } catch let error as AISubtitleTranslationError {
+            guard case .service(let statusCode, _, _) = error else {
+                return XCTFail("Unexpected translation error: \(error)")
+            }
+            XCTAssertEqual(statusCode, 503)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(attempts.value, AISubtitleRetryPolicy.maximumAttempts)
+    }
+
+    func testRetryPolicyDoesNotRetryQuotaBillingOrDailyLimitErrors() {
+        for message in ["quota exhausted", "billing account inactive", "daily limit reached"] {
+            let error = AISubtitleTranslationError.service(
+                statusCode: 429,
+                message: message,
+                retryAfter: nil
+            )
+            XCTAssertFalse(error.isRetryable)
+            XCTAssertNil(AISubtitleRetryPolicy.delay(for: error, completedAttempts: 1))
+            XCTAssertTrue(error.localizedDescription.contains("Original subtitles will remain visible"))
+        }
+    }
+
+    func testTemporaryQuotaThrottleWithRetryAfterRemainsRetryable() {
+        let error = AISubtitleTranslationError.service(
+            statusCode: 429,
+            message: "Quota exceeded for requests per minute",
+            retryAfter: 12
+        )
+
+        XCTAssertTrue(error.isRetryable)
+        XCTAssertFalse(error.isPermanentLimitError)
+        XCTAssertEqual(AISubtitleRetryPolicy.delay(for: error, completedAttempts: 1), 12)
+    }
+
+    func testTranslatorDoesNotRetryPermanentQuotaErrors() async {
+        let attempts = RequestCounter()
+        GeminiURLProtocolStub.handler = { request in
+            attempts.increment()
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: [:]
+            )!
+            return (response, Data(#"{"error":{"message":"daily quota exceeded"}}"#.utf8))
+        }
+        defer { GeminiURLProtocolStub.handler = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GeminiURLProtocolStub.self]
+        do {
+            _ = try await AISubtitleTranslator.translate(
+                "Hello",
+                settings: aiSettings(model: "quota-test"),
+                session: URLSession(configuration: configuration),
+                pacer: AISubtitleRequestPacer(minimumSpacing: 0)
+            )
+            XCTFail("Expected quota failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Original subtitles will remain visible"))
+        }
+        XCTAssertEqual(attempts.value, 1)
+    }
+
+    func testOversizedBatchSplitsAtCueBoundariesAndRecovers() async throws {
+        let items = (1...4).map { AISubtitleTranslationItem(id: $0, text: "Cue \($0)") }
+        let recorder = BatchAttemptRecorder()
+
+        let translations = try await AISubtitleBatchRecovery.translate(items) { batch in
+            await recorder.record(batch.map(\.id))
+            if batch.count > 1 {
+                throw AISubtitleTranslationError.service(
+                    statusCode: 413,
+                    message: "Request too large",
+                    retryAfter: nil
+                )
+            }
+            return Dictionary(uniqueKeysWithValues: batch.map { ($0.id, "T\($0.id)") })
+        }
+
+        XCTAssertEqual(translations, [1: "T1", 2: "T2", 3: "T3", 4: "T4"])
+        let attempts = await recorder.calls()
+        XCTAssertEqual(attempts, [[1, 2, 3, 4], [1, 2], [1], [2], [3, 4], [3], [4]])
+    }
+
+    func testMalformedBatchResponseSplittingIsBounded() async {
+        let items = (1...8).map { AISubtitleTranslationItem(id: $0, text: "Cue \($0)") }
+        let recorder = BatchAttemptRecorder()
+
+        do {
+            _ = try await AISubtitleBatchRecovery.translate(items) { batch in
+                await recorder.record(batch.map(\.id))
+                throw AISubtitleTranslationError.invalidResponse
+            }
+            XCTFail("Expected malformed responses to exhaust the split budget")
+        } catch let error as AISubtitleTranslationError {
+            guard case .invalidResponse = error else {
+                return XCTFail("Unexpected translation error: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        let attempts = await recorder.calls()
+        XCTAssertEqual(attempts, [[1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 3, 4], [1, 2]])
+    }
+
+    @MainActor
+    func testMPVCancellationAndSettingsChangesRejectStaleResults() async throws {
+        let pacer = AISubtitleRequestPacer(minimumSpacing: 0)
+        let state = MPVSubtitleTranslationState(requestPacer: pacer) { source, _, _ in
+            if source == "Old" || source == "Before settings" {
+                try await Task.sleep(nanoseconds: 40_000_000)
+                return "stale"
+            }
+            return "fresh"
+        }
+        let initial = aiSettings(model: "test-model-a")
+        let changed = aiSettings(model: "test-model-b")
+
+        state.update(sourceText: "Old", settings: initial)
+        state.cancelPendingTranslations()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(state.translatedText)
+        XCTAssertEqual(state.sourceText, "Old")
+
+        state.update(sourceText: "Before settings", settings: initial)
+        let translated = expectation(description: "Current settings translation is published")
+        let observation = state.$translatedText.filter { $0 == "fresh" }.first().sink { _ in
+            translated.fulfill()
+        }
+        defer { observation.cancel(); state.cancelPendingTranslations() }
+        state.update(sourceText: "New", settings: changed)
+        await fulfillment(of: [translated], timeout: 5)
+        XCTAssertEqual(state.sourceText, "New")
+        XCTAssertEqual(state.translatedText, "fresh")
+    }
+
+    @MainActor
+    func testMPVRequestsUseTheSharedProviderModelLimiter() async throws {
+        let model = "mpv-limiter-\(UUID().uuidString)"
+        let settings = aiSettings(model: model)
+        let before = await AISubtitleRequestPacer.shared.acquisitionCount(
+            provider: settings.provider.rawValue,
+            model: model
+        )
+        let state = MPVSubtitleTranslationState { _, requestSettings, pacer in
+            try await pacer.acquire(
+                provider: requestSettings.provider.rawValue,
+                model: requestSettings.model
+            )
+            return "translated"
+        }
+        XCTAssertTrue(state.requestPacer === AISubtitleRequestPacer.shared)
+
+        state.update(sourceText: "Limiter \(UUID().uuidString)", settings: settings)
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        let after = await AISubtitleRequestPacer.shared.acquisitionCount(
+            provider: settings.provider.rawValue,
+            model: model
+        )
+        XCTAssertEqual(after, before + 1)
+    }
+
+    @MainActor
+    func testMPVReportsFirstSuccessAndFirstLaterFailure() async throws {
+        let uniqueModel = "outcome-test-\(UUID().uuidString)"
+        let state = MPVSubtitleTranslationState(
+            requestPacer: AISubtitleRequestPacer(minimumSpacing: 0)
+        ) { source, _, _ in
+            if source == "First" { return "Første" }
+            throw AISubtitleTranslationError.service(
+                statusCode: 429,
+                message: "daily quota exceeded",
+                retryAfter: nil
+            )
+        }
+        var outcomes: [String] = []
+        state.onFirstOutcome = { outcome in
+            switch outcome {
+            case .success: outcomes.append("success")
+            case .failure: outcomes.append("failure")
+            }
+        }
+
+        state.update(sourceText: "First", settings: aiSettings(model: uniqueModel))
+        await waitForWhile { outcomes.count >= 1 }
+        state.update(sourceText: "Second", settings: aiSettings(model: uniqueModel))
+        await waitForWhile { outcomes.count >= 2 }
+
+        XCTAssertEqual(outcomes, ["success", "failure"])
+    }
+
+    @MainActor
+    func testMPVEmptySubtitleDoesNotReportMissingAPIKey() {
+        let state = MPVSubtitleTranslationState()
+        var outcomeCount = 0
+        state.onFirstOutcome = { _ in outcomeCount += 1 }
+        let settings = AISubtitleTranslationSettings(
+            isEnabled: true,
+            provider: .gemini,
+            apiKey: "",
+            model: "empty-cue-test",
+            targetLanguage: "Norwegian",
+            autoSelect: true,
+            stripHearingImpaired: true
+        )
+
+        state.update(sourceText: "", settings: settings)
+
+        XCTAssertEqual(outcomeCount, 0)
+        XCTAssertFalse(state.shouldDisplayOverlay)
+    }
+
+    @MainActor
+    func testAISubtitleOutcomeToastIsSuppressedForTrailersAndLiveStreams() {
+        XCTAssertFalse(
+            PlayerViewModel.shouldShowAISubtitleOutcome(
+                subtitle: PlaybackMarkers.trailerSubtitle,
+                isLiveStream: false
+            )
+        )
+        XCTAssertFalse(
+            PlayerViewModel.shouldShowAISubtitleOutcome(
+                subtitle: "Live channel",
+                isLiveStream: true
+            )
+        )
+        XCTAssertTrue(
+            PlayerViewModel.shouldShowAISubtitleOutcome(
+                subtitle: "Episode 1",
+                isLiveStream: false
+            )
+        )
+    }
+
+    @MainActor
+    func testTrailerPlaybackNeverEntersWatchTrackingEvenWithMovieMetadata() {
+        XCTAssertFalse(
+            PlayerViewModel.shouldTrackPlayback(
+                subtitle: "Movie",
+                isTrailerSession: true
+            )
+        )
+        XCTAssertFalse(
+            PlayerViewModel.shouldTrackPlayback(
+                subtitle: PlaybackMarkers.trailerSubtitle,
+                isTrailerSession: false
+            )
+        )
+        XCTAssertTrue(
+            PlayerViewModel.shouldTrackPlayback(
+                subtitle: "Movie",
+                isTrailerSession: false
+            )
+        )
+    }
+
+    private func aiSettings(model: String) -> AISubtitleTranslationSettings {
+        AISubtitleTranslationSettings(
+            isEnabled: true,
+            provider: .gemini,
+            apiKey: "test-api-key",
+            model: model,
+            targetLanguage: "Norwegian",
+            autoSelect: true,
+            stripHearingImpaired: true
+        )
+    }
+
+    func testAutoSelectsAetherWithFallback() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "file:///local/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .aether)
+        XCTAssertTrue(result.allowAutomaticFallback)
+    }
+
+    func testAutoSelectsAetherWithMPVFallbackForRemoteHTTPS() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .aether)
+        XCTAssertTrue(result.allowAutomaticFallback)
+    }
+
+    func testForcedMPV() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "file:///local/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .mpv,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+        XCTAssertFalse(result.allowAutomaticFallback)
+    }
+
+    func testForcedMPVOnRemoteHTTPSRoutesToMPV() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .mpv,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+        XCTAssertFalse(result.allowAutomaticFallback)
+        XCTAssertNil(result.statusMessage)
+    }
+
+    func testForcedAetherDisablesOrdinaryFallback() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .aether,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .aether)
+        XCTAssertFalse(result.allowAutomaticFallback)
+    }
+
+    func testSeparateAudioURLForcesMPV() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/video.mp4",
+                separateAudioURL: "https://cdn.example/audio.m4a",
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+        XCTAssertFalse(result.allowAutomaticFallback)
+    }
+
+    func testAudioControlsForceMPVOnLocalFiles() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "file:///local/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .auto,
+                requiresMPVAudioControls: true,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+    }
+
+    func testAudioControlsOnRemoteHTTPSUsesMPV() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/movie.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .auto,
+                requiresMPVAudioControls: true,
+                assMode: .strip
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+    }
+
+    func testAetherCapabilitiesIncludeAudioDelayAndHTTPS() {
+        XCTAssertTrue(PlaybackEngineCapabilities.aether.supportsAudioDelay)
+        XCTAssertFalse(PlaybackEngineCapabilities.aether.supportsAudioAmplification)
+        XCTAssertTrue(PlaybackEngineCapabilities.aether.supportsDirectHTTPS)
+        XCTAssertTrue(PlaybackEngineCapabilities.mpv.supportsDirectHTTPS)
+    }
+
+    func testAutoEngineSelectsAetherForNormalMoviesAndShows() {
+        let movieResult = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/The.Batman.2022.2160p.mkv",
+                separateAudioURL: nil,
+                streamName: "The Batman",
+                streamDescription: "2022 4K HDR",
+                filename: "The.Batman.2022.2160p.mkv",
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .off,
+                isAnime: false
+            )
+        )
+        XCTAssertEqual(movieResult.backend, .aether)
+        XCTAssertTrue(movieResult.allowAutomaticFallback)
+
+        let showResult = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/Breaking.Bad.S01E01.1080p.mkv",
+                separateAudioURL: nil,
+                streamName: "Breaking Bad S01E01",
+                streamDescription: "Pilot",
+                filename: "Breaking.Bad.S01E01.1080p.mkv",
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .off,
+                isAnime: false
+            )
+        )
+        XCTAssertEqual(showResult.backend, .aether)
+        XCTAssertTrue(showResult.allowAutomaticFallback)
+    }
+
+    func testAutoEngineSelectsMPVForAnimeMetadata() {
+        let animeResult = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/stream/12345.mkv",
+                separateAudioURL: nil,
+                streamName: "Jujutsu Kaisen",
+                streamDescription: "Episode 1",
+                filename: "Jujutsu.Kaisen.E01.mkv",
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .off,
+                isAnime: true
+            )
+        )
+        XCTAssertEqual(animeResult.backend, .mpv)
+        XCTAssertTrue(animeResult.reason.contains("Anime content detected"))
+    }
+
+    func testAutoEngineSelectsMPVForAnimeReleaseGroups() {
+        let subsPleaseResult = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/stream/play",
+                separateAudioURL: nil,
+                streamName: "[SubsPlease] Frieren - 01 (1080p) [ABCD1234].mkv",
+                streamDescription: nil,
+                filename: "[SubsPlease] Frieren - 01.mkv",
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .off,
+                isAnime: false
+            )
+        )
+        XCTAssertEqual(subsPleaseResult.backend, .mpv)
+        XCTAssertTrue(subsPleaseResult.reason.contains("Anime content detected"))
+
+        let eraiRawsResult = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "https://cdn.example/stream/play",
+                separateAudioURL: nil,
+                streamName: "[Erai-raws] Demon Slayer - 01 [1080p].mkv",
+                streamDescription: nil,
+                filename: "[Erai-raws] Demon Slayer - 01.mkv",
+                engineSetting: .auto,
+                requiresMPVAudioControls: false,
+                assMode: .off,
+                isAnime: false
+            )
+        )
+        XCTAssertEqual(eraiRawsResult.backend, .mpv)
+        XCTAssertTrue(eraiRawsResult.reason.contains("Anime content detected"))
+    }
+
+    func testNuvioMetaAnimeDetection() {
+        let kitsuMeta = NuvioMeta(
+            id: "kitsu:1234",
+            name: "Anime Show",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: nil,
+            tmdbId: nil,
+            type: "series",
+            year: 2023,
+            genres: ["Action", "Fantasy"],
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            language: nil,
+            released: nil,
+            status: nil,
+            videos: nil,
+            trailerYtIds: nil,
+            externalRatings: nil
+        )
+        XCTAssertTrue(kitsuMeta.isAnime)
+
+        let animeTypeMeta = NuvioMeta(
+            id: "tt9999999",
+            name: "Anime Movie",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt9999999",
+            tmdbId: nil,
+            type: "anime",
+            year: 2023,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            language: nil,
+            released: nil,
+            status: nil,
+            videos: nil,
+            trailerYtIds: nil,
+            externalRatings: nil
+        )
+        XCTAssertTrue(animeTypeMeta.isAnime)
+
+        let movieMeta = NuvioMeta(
+            id: "tt1877830",
+            name: "The Batman",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt1877830",
+            tmdbId: 414906,
+            type: "movie",
+            year: 2022,
+            genres: ["Action", "Crime", "Drama"],
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: "USA",
+            language: "en",
+            released: nil,
+            status: nil,
+            videos: nil,
+            trailerYtIds: nil,
+            externalRatings: nil
+        )
+        XCTAssertFalse(movieMeta.isAnime)
+    }
+
+    @MainActor
+    func testAetherTerminalErrorOnRemoteHTTPSHandoffsToMPV() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        var loadedBackends: [PlayerBackendKind] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, backend, _ in loadedBackends.append(backend) }
+        )
+        defer { coordinator.stopAll() }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/stream.mkv")!))
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+
+        aether.onTerminalError?("HTTP 403 Forbidden")
+
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+        XCTAssertNil(coordinator.lastLoadError)
+    }
+
+    func testPlaybackASSModeMapping() {
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Off"), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("off"), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Native"), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Authored"), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Disabled"), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings(nil), .off)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Strip"), .strip)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("strip"), .strip)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Scale"), .scale)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("scale"), .scale)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("Force"), .force)
+        XCTAssertEqual(PlaybackASSMode.fromSettings("force"), .force)
+    }
+
+    func testIsRemoteHTTPLocalLoopback() {
+        XCTAssertFalse(PlaybackBackendPolicy.isRemoteHTTP("http://127.0.0.1:8080/stream.mkv"))
+        XCTAssertFalse(PlaybackBackendPolicy.isRemoteHTTP("http://localhost:8080/stream.mkv"))
+        XCTAssertTrue(PlaybackBackendPolicy.isRemoteHTTP("https://cdn.example.com/stream.mkv"))
+        XCTAssertTrue(PlaybackBackendPolicy.isRemoteHTTP("http://cdn.example.com/stream.mkv"))
+        XCTAssertFalse(PlaybackBackendPolicy.isRemoteHTTP("file:///local/stream.mkv"))
+    }
+
+    func testForcedMPVOnLocalLoopbackUsesMPV() {
+        let result = PlaybackBackendPolicy.resolve(
+            .init(
+                urlString: "http://127.0.0.1:8080/stream.mkv",
+                separateAudioURL: nil,
+                streamName: nil,
+                streamDescription: nil,
+                filename: nil,
+                engineSetting: .mpv,
+                requiresMPVAudioControls: false,
+                assMode: .off
+            )
+        )
+        XCTAssertEqual(result.backend, .mpv)
+        XCTAssertFalse(result.allowAutomaticFallback)
+    }
+
+    func testSettingsMigration() {
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "Auto"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "AVPlayer"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "MPVKit"), .mpv)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "mpv"), .mpv)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "AetherEngine"), .aether)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "KSPlayer"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "ksplayer"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "ks"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "unknown"), .auto)
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "AVPlayer").settingsRawValue, "Auto")
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "AetherEngine").settingsRawValue, "AetherEngine")
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "MPVKit").settingsRawValue, "MPVKit")
+        XCTAssertEqual(PlayerEngineSetting.migrated(from: "KSPlayer").settingsRawValue, "Auto")
+    }
+
+    func testMPVFallbackConfigurationPreservesSessionState() throws {
+        let videoURL = try XCTUnwrap(URL(string: "https://cdn.example/movie.mkv"))
+        let subtitle = NuvioSubtitle(
+            url: "https://cdn.example/en.srt",
+            language: "eng",
+            label: "English"
+        )
+        let request = PlaybackLoadRequest(
+            videoURL: videoURL,
+            resumePositionSeconds: 123.456,
+            externalSubtitles: [subtitle],
+            autoplay: false,
+            playbackRate: 1.5,
+            subtitleDelaySeconds: -0.25,
+            audioDelaySeconds: 0.175,
+            audioGainDB: 4
+        )
+
+        let configuration = MPVLoadConfiguration(request: request)
+
+        XCTAssertEqual(configuration.resumePositionMs, 123_456)
+        XCTAssertEqual(configuration.externalSubtitles, [subtitle])
+        XCTAssertEqual(configuration.playbackRate, 1.5)
+        XCTAssertEqual(configuration.subtitleDelaySeconds, -0.25)
+        XCTAssertEqual(configuration.audioDelaySeconds, 0.175)
+        XCTAssertEqual(configuration.audioGainDB, 4)
+        XCTAssertFalse(configuration.autoplay)
+    }
+
+    func testCacheSegmentMapping() {
+        XCTAssertEqual(PlaybackCacheProfile.conservative.aetherForwardBufferSegments, 4)
+        XCTAssertEqual(PlaybackCacheProfile.medium.aetherForwardBufferSegments, 10)
+        XCTAssertTrue([4, 10, 18, 25].contains(PlaybackCacheProfile.auto.aetherForwardBufferSegments))
+        XCTAssertEqual(PlaybackCacheProfile.large.aetherForwardBufferSegments, 18)
+        XCTAssertEqual(PlaybackCacheProfile.max.aetherForwardBufferSegments, 25)
+        XCTAssertEqual(PlaybackCacheProfile.ultra.aetherForwardBufferSegments, 25)
+    }
+
+    func testDynamicAutoBufferScaling() {
+        let fourGB: UInt64 = 4 * 1024 * 1024 * 1024
+        let threeGB: UInt64 = 3 * 1024 * 1024 * 1024
+        let twoGB: UInt64 = 2 * 1024 * 1024 * 1024
+
+        let mb1900: size_t = 1900 * 1024 * 1024
+        let mb1500: size_t = 1500 * 1024 * 1024
+        let mb1100: size_t = 1100 * 1024 * 1024
+        let mb900: size_t = 900 * 1024 * 1024
+        let mb500: size_t = 500 * 1024 * 1024
+        let mb300: size_t = 300 * 1024 * 1024
+        let mb100: size_t = 100 * 1024 * 1024
+
+        // High-RAM tier (Apple TV 4K Gen 3 with 4GB RAM + >=350MB headroom) -> 256MiB / 25 segments
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: fourGB, availableMemoryBytes: mb1500),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: fourGB, availableMemoryBytes: mb1500),
+            25
+        )
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: fourGB, availableMemoryBytes: mb1100),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: fourGB, availableMemoryBytes: mb1100),
+            25
+        )
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: fourGB, availableMemoryBytes: mb900),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: fourGB, availableMemoryBytes: mb900),
+            25
+        )
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: fourGB, availableMemoryBytes: mb500),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: fourGB, availableMemoryBytes: mb500),
+            25
+        )
+
+        // Mid-RAM tier (Apple TV 4K Gen 1/2 with 3GB RAM + >=250MB headroom) -> 256MiB / 25 segments
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: threeGB, availableMemoryBytes: mb1900),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: threeGB, availableMemoryBytes: mb1900),
+            25
+        )
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: threeGB, availableMemoryBytes: mb500),
+            PlaybackCacheSettings(forwardBuffer: "256MiB", backBuffer: "64MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: threeGB, availableMemoryBytes: mb500),
+            25
+        )
+
+        // Constrained memory tier (>=180MB headroom) -> 128MiB / 10 segments
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: twoGB, availableMemoryBytes: mb300),
+            PlaybackCacheSettings(forwardBuffer: "128MiB", backBuffer: "32MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: twoGB, availableMemoryBytes: mb300),
+            10
+        )
+
+        // Low memory / emergency tier (<180MB headroom) -> 64MiB / 4 segments
+        XCTAssertEqual(
+            PlaybackCacheSettings.resolveAuto(physicalMemoryBytes: twoGB, availableMemoryBytes: mb100),
+            PlaybackCacheSettings(forwardBuffer: "64MiB", backBuffer: "16MiB")
+        )
+        XCTAssertEqual(
+            PlaybackCacheProfile.resolveAutoSegments(physicalMemoryBytes: twoGB, availableMemoryBytes: mb100),
+            4
+        )
+    }
+
+    @MainActor
+    func testAetherExternalSubtitleIdentityKeepsOrderWhenOneIsRejected() {
+        let english = NuvioSubtitle(
+            url: "https://cdn.example/en.srt", language: "en", label: "English"
+        )
+        let norwegian = NuvioSubtitle(
+            url: "https://cdn.example/no.srt", language: "no", label: "Norsk"
+        )
+
+        let accepted = AetherExternalSubtitleIdentity.accepted(
+            [NuvioSubtitle(url: "", language: "", label: nil), english, norwegian]
+        )
+
+        XCTAssertEqual(accepted.map(\.subtitle.url), [english.url, norwegian.url])
+        XCTAssertEqual(accepted.map(\.url.absoluteString), [english.url, norwegian.url])
+    }
+
+    @MainActor
+    func testAutomaticSubtitlePreferenceKeepsBackendSelectedPreferredTrack() {
+        let full = SubtitleTrack(
+            id: "2",
+            name: "ENG (Full)",
+            language: "eng",
+            isSelected: true
+        )
+
+        XCTAssertTrue(
+            PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+                full,
+                preferredLanguages: ["English"]
+            )
+        )
+        XCTAssertFalse(
+            PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+                SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true),
+                preferredLanguages: ["English"]
+            )
+        )
+    }
+
+    @MainActor
+    func testAutomaticSubtitlePreferenceDoesNotPreserveForcedTrackWhenDisabled() {
+        let forced = SubtitleTrack(
+            id: "3", name: "English (Forced)", language: "eng", isSelected: true
+        )
+        XCTAssertFalse(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            forced, preferredLanguages: ["English"], allowForcedSubtitles: false
+        ))
+        XCTAssertTrue(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            forced, preferredLanguages: ["English"], allowForcedSubtitles: true
+        ))
+        XCTAssertTrue(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            SubtitleTrack(id: "4", name: "English Full", language: "eng", isSelected: true),
+            preferredLanguages: ["English"], allowForcedSubtitles: false
+        ))
+        XCTAssertFalse(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            forced, preferredLanguages: ["Spanish"], allowForcedSubtitles: true
+        ))
+        XCTAssertFalse(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            SubtitleTrack(id: "4", name: "English Full", language: "eng", isSelected: true),
+            preferredLanguages: ["English"], requireForcedSubtitle: true
+        ))
+        XCTAssertTrue(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            SubtitleTrack(id: "5", name: "English", language: "eng", isSelected: true, isForced: true),
+            preferredLanguages: ["English"], requireForcedSubtitle: true
+        ))
+    }
+
+    @MainActor
+    func testPreferredFullSubtitleOutranksForcedAndHasNoForcedOnlyFallback() {
+        let forced = SubtitleTrack(
+            id: "1", name: "English Forced", language: "eng", isSelected: true, isForced: true
+        )
+        let full = SubtitleTrack(
+            id: "2", name: "English Full", language: "eng", isSelected: false
+        )
+
+        XCTAssertFalse(PlayerViewModel.shouldPreserveBackendSubtitleSelection(
+            forced, preferredLanguages: ["English"], allowForcedSubtitles: false
+        ))
+        XCTAssertEqual(
+            PlayerViewModel.matchingPreferredFullSubtitle(in: [forced, full], language: "English")?.id,
+            "2"
+        )
+        XCTAssertNil(PlayerViewModel.matchingPreferredFullSubtitle(in: [forced], language: "English"))
+    }
+
+    @MainActor
+    func testAddonSubtitleOfAHigherRankedLanguageReplacesAnAutomaticChoice() {
+        let languages = ["Czech", "English"]
+        let fileEnglish = SubtitleTrack(id: "2", name: "English", language: "eng", isSelected: true)
+        let fileCzech = SubtitleTrack(id: "3", name: "Czech", language: "cze", isSelected: true)
+        let english = NuvioSubtitle(url: "https://example.test/en.srt", language: "eng", label: "English")
+        let czech = NuvioSubtitle(url: "https://example.test/cs.srt", language: "cze", label: "Czech")
+        let czechToo = NuvioSubtitle(url: "https://example.test/cs-2.srt", language: "ces", label: "Czech")
+        let forcedCzech = NuvioSubtitle(url: "https://example.test/cs-forced.srt", language: "cze", label: "Czech Forced")
+        let addonEnglish = SubtitleTrack(
+            id: "4", name: "English", language: "eng", isSelected: true, externalFilename: english.url
+        )
+
+        XCTAssertEqual(PlayerViewModel.preferredSubtitleRank(of: fileEnglish, in: languages), 1)
+        XCTAssertEqual(PlayerViewModel.preferredSubtitleRank(of: czech, in: languages), 0)
+        XCTAssertNil(PlayerViewModel.preferredSubtitleRank(of: forcedCzech, in: languages))
+        XCTAssertNil(PlayerViewModel.preferredSubtitleRank(
+            of: SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true), in: languages
+        ))
+
+        // The file's English, picked at load, gives way to Czech from an add-on; so does an
+        // add-on's English that came first.
+        for selected in [fileEnglish, addonEnglish] {
+            XCTAssertEqual(PlayerViewModel.betterRankedAddonSubtitle(
+                selected: selected, available: [english, czech, czechToo], onTheirWay: [], preferredLanguages: languages
+            )?.url, czech.url)
+        }
+        // Nothing preferred selected: the best one there is.
+        XCTAssertEqual(PlayerViewModel.betterRankedAddonSubtitle(
+            selected: nil, available: [english], onTheirWay: [], preferredLanguages: languages
+        )?.url, english.url)
+        // Czech stays; English, a forced Czech or a Czech already on its way don't replace anything.
+        XCTAssertNil(PlayerViewModel.betterRankedAddonSubtitle(
+            selected: fileCzech, available: [english, czech], onTheirWay: [], preferredLanguages: languages
+        ))
+        XCTAssertNil(PlayerViewModel.betterRankedAddonSubtitle(
+            selected: fileEnglish, available: [english, forcedCzech], onTheirWay: [], preferredLanguages: languages
+        ))
+        XCTAssertNil(PlayerViewModel.betterRankedAddonSubtitle(
+            selected: fileEnglish, available: [czech, czechToo], onTheirWay: [czechToo], preferredLanguages: languages
+        ))
+    }
+
+    @MainActor
+    func testLateAddonCzechReplacesTheFilesEnglishButNotAManualChoice() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+        }
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["Czech", "English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(true, forKey: SettingsKey.forcedSubtitles)
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/late-addon-subtitles.mkv")!))
+        model.activeMeta = NuvioMeta(id: "tt-late-addon-subtitles", name: "Late add-on subtitles", type: "series")
+        model.audioTracks = [AudioTrack(id: "1", name: "Japanese", language: "jpn", isSelected: true)]
+        let fileEnglish = SubtitleTrack(id: "2", name: "English", language: "eng", isSelected: true)
+        model.subtitles = [SubtitleTrack(id: "off", name: "Off", language: "", isSelected: false), fileEnglish]
+
+        let english = NuvioSubtitle(url: "https://example.test/late-en.srt", language: "eng", label: "English")
+        model.mergeExternalSubtitles([english])
+        XCTAssertFalse(model.hasSelectedExternalSubtitle, "an add-on's English leaves the file's English")
+
+        let czech = NuvioSubtitle(url: "https://example.test/late-cs.srt", language: "cze", label: "Czech")
+        model.mergeExternalSubtitles([czech])
+        XCTAssertTrue(model.isExternalSubtitleSelected(czech), "Czech, ranked first, replaces the file's English")
+        XCTAssertTrue(model.pendingExternalSubtitles.contains { $0.url == czech.url })
+
+        model.selectSubtitle(fileEnglish)
+        let laterCzech = NuvioSubtitle(url: "https://example.test/late-cs-2.srt", language: "cze", label: "Czech")
+        model.mergeExternalSubtitles([laterCzech])
+        XCTAssertFalse(model.isExternalSubtitleSelected(laterCzech), "a manual choice stays")
+    }
+
+    @MainActor
+    func testAutomaticSubtitlePolicyFollowsPreferredAudioLanguage() {
+        let englishAudio = AudioTrack(id: "1", name: "English", language: "eng", isSelected: true)
+        let japaneseAudio = AudioTrack(id: "2", name: "Japanese", language: "jpn", isSelected: true)
+
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["Spanish"],
+                allowForcedSubtitles: true
+            ),
+            .preferredLanguages(["Spanish"])
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["Spanish"],
+                allowForcedSubtitles: false
+            ),
+            .preferredLanguages(["Spanish"])
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["English", "Arabic"],
+                allowForcedSubtitles: true
+            ),
+            .forced(language: "English")
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["English", "Arabic"],
+                allowForcedSubtitles: false
+            ),
+            .preferredLanguages(["English", "Arabic"])
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["Dutch", "English"],
+                allowForcedSubtitles: true
+            ),
+            .preferredLanguages(["Dutch", "English"])
+        )
+        XCTAssertTrue(MPVPlayerViewController.isLavfiFilterSupported("dialoguenhance"))
+        XCTAssertTrue(MPVPlayerViewController.isLavfiFilterSupported("acompressor"))
+        XCTAssertTrue(MPVPlayerViewController.isLavfiFilterSupported("alimiter"))
+        XCTAssertTrue(MPVPlayerViewController.isLavfiFilterSupported("pan"))
+        XCTAssertFalse(MPVPlayerViewController.isLavfiFilterSupported("dynaudnorm"))
+        let enhanceFilter = MPVPlayerViewController.audioFilterString(dialogue: .enhance, reduceLoud: true)
+        XCTAssertTrue(enhanceFilter.contains("dialoguenhance"))
+        XCTAssertTrue(enhanceFilter.contains("acompressor"))
+        XCTAssertEqual(
+            MPVPlayerViewController.audioFilterString(dialogue: .boost, reduceLoud: false) { _ in false },
+            ""
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: [],
+                allowForcedSubtitles: true
+            ),
+            .forced(language: "English")
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: englishAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: [],
+                allowForcedSubtitles: false
+            ),
+            .off
+        )
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: japaneseAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["Spanish"],
+                allowForcedSubtitles: true
+            ),
+            .preferredLanguages(["Spanish"])
+        )
+    }
+
+    @MainActor
+    func testPersistedAudioSwitchReappliesAutomaticSubtitlePolicyAndKeepsManualSubtitle() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedAudioLanguage = ProfileSettings.current.string(forKey: SettingsKey.audioLanguage)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        let savedShowAudioLanguages = ProfileSettings.current.string(forKey: SettingsKey.showAudioLanguages)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedAudioLanguage {
+                ProfileSettings.current.set(savedAudioLanguage, forKey: SettingsKey.audioLanguage)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.audioLanguage)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+            if let savedShowAudioLanguages {
+                ProfileSettings.current.set(savedShowAudioLanguages, forKey: SettingsKey.showAudioLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.showAudioLanguages)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("English", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(true, forKey: SettingsKey.forcedSubtitles)
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/audio-switch.mkv")!))
+        let meta = NuvioMeta(id: "tt-subtitle-audio-switch", name: "Audio switch", type: "movie")
+        model.activeMeta = meta
+        let englishAudio = AudioTrack(id: "1", name: "English", language: "eng", isSelected: true)
+        let japaneseAudio = AudioTrack(id: "2", name: "Japanese", language: "jpn", isSelected: false)
+        model.audioTracks = [englishAudio, japaneseAudio]
+        model.subtitles = [
+            SubtitleTrack(id: "off", name: "Off", language: "", isSelected: false),
+            SubtitleTrack(id: "3", name: "English Forced", language: "eng", isSelected: true, isForced: true),
+            SubtitleTrack(id: "4", name: "Japanese Forced", language: "jpn", isSelected: false, isForced: true),
+            SubtitleTrack(id: "5", name: "English Full", language: "eng", isSelected: false)
+        ]
+        model.didApplySubtitlePreference = true
+
+        model.selectAudio(japaneseAudio)
+
+        XCTAssertEqual(ShowAudioLanguageStore.getLanguage(for: meta.id), "Japanese")
+        // Preferred subtitle language is English; foreign Japanese audio automatically receives full English subtitles.
+        XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, "5")
+
+        let manualFullSubtitle = model.subtitles.first(where: { $0.id == "5" })!
+        model.selectSubtitle(manualFullSubtitle)
+        model.selectAudio(englishAudio)
+
+        XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, "5")
+    }
+
+    @MainActor
+    func testForcedSubtitleMatchingUsesBackendMetadataAndExternalTitleFallback() {
+        let full = SubtitleTrack(id: "1", name: "English Full", language: "eng", isSelected: false)
+        let forcedByMetadata = SubtitleTrack(
+            id: "2", name: "English", language: "eng", isSelected: false, isForced: true
+        )
+        let forcedByExternalTitle = SubtitleTrack(
+            id: "3", name: "English (Forced)", language: "eng", isSelected: false
+        )
+
+        XCTAssertTrue(PlayerViewModel.isForcedSubtitle(forcedByMetadata))
+        XCTAssertTrue(PlayerViewModel.isForcedSubtitle(forcedByExternalTitle))
+        XCTAssertEqual(
+            PlayerViewModel.matchingForcedSubtitle(in: [full, forcedByMetadata], language: "English")?.id,
+            "2"
+        )
+        XCTAssertEqual(
+            PlayerViewModel.matchingForcedSubtitle(in: [full, forcedByExternalTitle], language: "English")?.id,
+            "3"
+        )
+    }
+
+    @MainActor
+    func testForcedSubtitleLabelsMatchWholeWords() {
+        for label in ["English (Forced)", "FORCED", "Español - Forzado", "Español [Forzados]"] {
+            XCTAssertTrue(PlayerViewModel.isForcedSubtitleLabel(label), label)
+        }
+        for label in ["English Full", "Unforced", "Reinforced", "Forcedly", "", "ForzadosExtra"] {
+            XCTAssertFalse(PlayerViewModel.isForcedSubtitleLabel(label), label)
+        }
+        XCTAssertFalse(PlayerViewModel.isForcedSubtitleLabel(nil))
+    }
+
+    @MainActor
+    func testPreferredSubtitleFormatPicksSRTAheadOfPGSAndRespectsLanguageAndForcedPolicies() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedAudioLanguage = ProfileSettings.current.string(forKey: SettingsKey.audioLanguage)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        let savedPreferExternal = ProfileSettings.current.object(forKey: SettingsKey.preferExternalSubtitles)
+        let savedFormat = ProfileSettings.current.string(forKey: SettingsKey.preferredSubtitleFormat)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedAudioLanguage {
+                ProfileSettings.current.set(savedAudioLanguage, forKey: SettingsKey.audioLanguage)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.audioLanguage)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+            if let savedPreferExternal {
+                ProfileSettings.current.set(savedPreferExternal, forKey: SettingsKey.preferExternalSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.preferExternalSubtitles)
+            }
+            if let savedFormat {
+                ProfileSettings.current.set(savedFormat, forKey: SettingsKey.preferredSubtitleFormat)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.preferredSubtitleFormat)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("Japanese", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(false, forKey: SettingsKey.forcedSubtitles)
+        ProfileSettings.current.set(false, forKey: SettingsKey.preferExternalSubtitles)
+        ProfileSettings.current.set(SubtitleFormatPreference.srt.rawValue, forKey: SettingsKey.preferredSubtitleFormat)
+
+        let pgsTrack = SubtitleTrack(id: "2", name: "English", language: "eng", isSelected: false, codec: "hdmv_pgs_subtitle")
+        let srtTrack = SubtitleTrack(id: "3", name: "English", language: "eng", isSelected: false, codec: "subrip")
+        let assTrack = SubtitleTrack(id: "4", name: "English", language: "eng", isSelected: false, codec: "ass")
+
+        // Format classifier coverage
+        XCTAssertTrue(SubtitleFormatPreference.srt.matches(srtTrack))
+        XCTAssertFalse(SubtitleFormatPreference.srt.matches(pgsTrack))
+        XCTAssertTrue(SubtitleFormatPreference.text.matches(srtTrack))
+        XCTAssertTrue(SubtitleFormatPreference.text.matches(assTrack))
+        XCTAssertFalse(SubtitleFormatPreference.text.matches(pgsTrack))
+        XCTAssertTrue(SubtitleFormatPreference.pgs.matches(pgsTrack))
+
+        // SRT is picked ahead of PGS even if backend auto-selected PGS first (exercising syncTracks + PlaybackTrackInfo.detail -> SubtitleTrack.codec).
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/format-srt-over-pgs.mkv")!))
+        coordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "Japanese", lang: "jpn", selected: true, externalFilename: "")
+        ]
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "English", lang: "eng", selected: true, externalFilename: "", detail: "hdmv_pgs_subtitle"),
+            PlaybackTrackInfo(index: 1, id: 3, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "", detail: "subrip")
+        ]
+        model.syncTracks()
+        XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, "3")
+
+        // Falls back normally when SRT is unavailable.
+        let fallbackCoordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let fallbackModel = PlayerViewModel(sessionCoordinator: fallbackCoordinator)
+        defer {
+            fallbackModel.shutdown()
+            fallbackCoordinator.stopAll()
+        }
+        fallbackCoordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/format-fallback.mkv")!))
+        fallbackCoordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "Japanese", lang: "jpn", selected: true, externalFilename: "")
+        ]
+        fallbackCoordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "", detail: "hdmv_pgs_subtitle")
+        ]
+        fallbackModel.syncTracks()
+        XCTAssertEqual(fallbackModel.subtitles.first(where: { $0.isSelected })?.id, "2")
+
+        // Respects language priority over format preference (Czech PGS beats English SRT).
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["Czech", "English"]), forKey: SettingsKey.subtitleLanguages)
+        let langPriorityCoordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let langPriorityModel = PlayerViewModel(sessionCoordinator: langPriorityCoordinator)
+        defer {
+            langPriorityModel.shutdown()
+            langPriorityCoordinator.stopAll()
+        }
+        langPriorityCoordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/format-lang-priority.mkv")!))
+        langPriorityCoordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "Japanese", lang: "jpn", selected: true, externalFilename: "")
+        ]
+        langPriorityCoordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 3, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "", detail: "subrip"),
+            PlaybackTrackInfo(index: 1, id: 5, type: "sub", title: "Czech", lang: "cze", selected: false, externalFilename: "", detail: "pgssub")
+        ]
+        langPriorityModel.syncTracks()
+        XCTAssertEqual(langPriorityModel.subtitles.first(where: { $0.isSelected })?.id, "5")
+
+        // Respects forced-subtitle policy (forced SRT beats forced PGS; never picks full SRT).
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("English", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.forcedSubtitles)
+        let forcedCoordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let forcedModel = PlayerViewModel(sessionCoordinator: forcedCoordinator)
+        defer {
+            forcedModel.shutdown()
+            forcedCoordinator.stopAll()
+        }
+        forcedCoordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/format-forced.mkv")!))
+        forcedCoordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "English", lang: "eng", selected: true, externalFilename: "")
+        ]
+        forcedCoordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 3, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "", isForced: false, detail: "subrip"),
+            PlaybackTrackInfo(index: 1, id: 6, type: "sub", title: "English Forced", lang: "eng", selected: false, externalFilename: "", isForced: true, detail: "hdmv_pgs_subtitle"),
+            PlaybackTrackInfo(index: 2, id: 7, type: "sub", title: "English Forced", lang: "eng", selected: false, externalFilename: "", isForced: true, detail: "subrip")
+        ]
+        forcedModel.syncTracks()
+        XCTAssertEqual(forcedModel.subtitles.first(where: { $0.isSelected })?.id, "7")
+
+        // Preloading external subtitles also honors preferred format.
+        let extVTT = NuvioSubtitle(url: "https://example.test/en.vtt", language: "eng", label: "English")
+        let extSRT = NuvioSubtitle(url: "https://example.test/en.srt", language: "eng", label: "English")
+        XCTAssertEqual(
+            PlayerViewModel.smartMatchedSubtitles(in: [extVTT, extSRT], preferredFormat: .srt).map(\.url),
+            [extSRT.url]
+        )
+    }
+
+    @MainActor
+    func testForcedSubtitlePolicyAppliesWithUntaggedAudioAndEarlyExternalSubtitles() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedAudioLanguage = ProfileSettings.current.string(forKey: SettingsKey.audioLanguage)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        let savedPreferExternal = ProfileSettings.current.object(forKey: SettingsKey.preferExternalSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedAudioLanguage {
+                ProfileSettings.current.set(savedAudioLanguage, forKey: SettingsKey.audioLanguage)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.audioLanguage)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+            if let savedPreferExternal {
+                ProfileSettings.current.set(savedPreferExternal, forKey: SettingsKey.preferExternalSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.preferExternalSubtitles)
+            }
+        }
+
+        // 1. Untagged ("und") audio track uses content metadata language so preferred-language films get forced subs instead of full.
+        let untaggedAudio = AudioTrack(id: "1", name: "AAC 5.1", language: "und", isSelected: true)
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: untaggedAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["English"],
+                allowForcedSubtitles: true,
+                contentLanguage: "en"
+            ),
+            .forced(language: "English")
+        )
+        // Foreign content language still receives full subtitles when audio is untagged.
+        XCTAssertEqual(
+            PlayerViewModel.automaticSubtitlePolicy(
+                selectedAudio: untaggedAudio,
+                preferredAudioLanguage: "English",
+                preferredSubtitleLanguages: ["English"],
+                allowForcedSubtitles: true,
+                contentLanguage: "ja"
+            ),
+            .preferredLanguages(["English"])
+        )
+
+        // 2. Even if an add-on full subtitle queued before audioTracks with Original audio, once English audio + forced subtitle arrive, forced wins over full.
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("Original", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(true, forKey: SettingsKey.forcedSubtitles)
+        ProfileSettings.current.set(false, forKey: SettingsKey.preferExternalSubtitles)
+
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/forced-early-ext.mkv")!))
+        model.activeMeta = NuvioMeta(id: "tt-forced-early-ext", name: "English Movie", type: "movie")
+
+        let fullAddon = NuvioSubtitle(url: "https://example.test/en-full.srt", language: "eng", label: "English")
+        model.mergeExternalSubtitles([fullAddon])
+
+        coordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "English", lang: "eng", selected: true, externalFilename: "")
+        ]
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "English", lang: "eng", selected: true, externalFilename: "", isForced: false),
+            PlaybackTrackInfo(index: 1, id: 3, type: "sub", title: "English Forced", lang: "eng", selected: false, externalFilename: "", isForced: true)
+        ]
+        model.syncTracks()
+
+        XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, "3")
+        XCTAssertFalse(model.isExternalSubtitleSelected(fullAddon))
+
+        // 3. If no forced track exists while an early external full subtitle is still pending (or off already appears selected mid-load), forced policy clears pending external selection, locks preference, and keeps subtitles off instead of falling back to full.
+        let noForcedCoordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let noForcedModel = PlayerViewModel(sessionCoordinator: noForcedCoordinator)
+        defer {
+            noForcedModel.shutdown()
+            noForcedCoordinator.stopAll()
+        }
+        noForcedCoordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/forced-no-forced-track.mkv")!))
+        noForcedModel.activeMeta = NuvioMeta(id: "tt-forced-no-track", name: "English Movie", type: "movie")
+        noForcedModel.mergeExternalSubtitles([fullAddon])
+
+        noForcedCoordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "English", lang: "eng", selected: true, externalFilename: "")
+        ]
+        noForcedModel.syncTracks()
+        XCTAssertFalse(noForcedModel.didApplySubtitlePreference)
+
+        noForcedCoordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "", isForced: false)
+        ]
+        noForcedModel.syncTracks()
+
+        XCTAssertTrue(noForcedModel.didApplySubtitlePreference)
+        XCTAssertEqual(noForcedModel.subtitles.first(where: { $0.isSelected })?.id, "off")
+        XCTAssertFalse(noForcedModel.hasSelectedExternalSubtitle)
+    }
+
+    @MainActor
+    func testAetherOverlayStatePublishesClockIndependently() {
+        let state = AetherSubtitleOverlayState()
+        state.updateSourceTime(12.5)
+
+        XCTAssertEqual(state.sourceTime, 12.5)
+    }
+
+    @MainActor
+    func testAetherDisplaySizeAppliesAnamorphicPixelAspectRatio() {
+        let size = AetherPlaybackController.displayVideoSize(
+            codedWidth: 720,
+            codedHeight: 576,
+            pixelAspectRatio: 64.0 / 45.0
+        )
+
+        XCTAssertEqual(size.width, 1024, accuracy: 0.001)
+        XCTAssertEqual(size.height, 576, accuracy: 0.001)
+    }
+
+    @MainActor
+    private func makeASSFrameTestRenderer() -> (renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder) {
+        let renderer = AssSubtitlesRenderer(fontConfig: FontConfig(
+            fontsPath: URL(fileURLWithPath: NSTemporaryDirectory()), fontProvider: .coreText))
+        let header = """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 1920
+        PlayResY: 1080
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+        Style: AltStyle,Arial,24,&H00FFFF00,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+        """
+        let builder = ASSScriptBuilder(header: header)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Same line", start: 1, end: 2))
+        XCTAssertTrue(builder.add(rawEventText: "1,0,AltStyle,,0,0,0,,Same line", start: 3, end: 5))
+        renderer.setCanvasSize(CGSize(width: 1920, height: 1080), scale: 1)
+        renderer.loadTrack(content: builder.script())
+        let loadedExpectation = expectation(description: "track loaded")
+        renderer.loadFrame(offset: 0) { _ in
+            loadedExpectation.fulfill()
+        }
+        wait(for: [loadedExpectation], timeout: 2.0)
+        return (renderer, builder)
+    }
+
+    @MainActor
+    private func eventIdentity(_ builder: ASSScriptBuilder, at offset: TimeInterval) -> [String] {
+        ASSRenderCoordinator.activeDialogueIdentity(in: builder.eventIdentitySnapshot(), at: offset)
+    }
+
+    @MainActor
+    private func renderedASSnapshot(_ renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder,
+                                    at offset: TimeInterval) -> ASSRenderSnapshot {
+        var image: ProcessedImage?
+        let loadedExpectation = expectation(description: "loadFrame_\(offset)")
+        renderer.loadFrame(offset: offset) { rendered in
+            image = rendered
+            loadedExpectation.fulfill()
+        }
+        wait(for: [loadedExpectation], timeout: 2.0)
+        return ASSRenderSnapshot(
+            offset: offset,
+            image: image,
+            dialogueIdentity: eventIdentity(builder, at: offset),
+            rendererGeneration: 1,
+            rendererID: ObjectIdentifier(renderer))
+    }
+
+    @MainActor
+    private func nilASSnapshot(_ renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder,
+                               at offset: TimeInterval) -> ASSRenderSnapshot {
+        ASSRenderSnapshot(
+            offset: offset,
+            image: nil,
+            dialogueIdentity: eventIdentity(builder, at: offset),
+            rendererGeneration: 1,
+            rendererID: ObjectIdentifier(renderer))
+    }
+
+    @MainActor
+    func testASSFrameHostFollowsRenderedOffsetsAcrossClockLagSeekAndExpiry() {
+        let (renderer, builder) = makeASSFrameTestRenderer()
+        let reloadSignal = PassthroughSubject<ASSRenderCoordinator.ReloadEvent, Never>()
+        let hostView = ASSFrameHostView(
+            renderer: renderer,
+            reloadSignal: reloadSignal,
+            onCanvasSizeChanged: nil
+        )
+
+        let subview = hostView.subviews.first(where: { $0 is UIImageView }) as? UIImageView
+        XCTAssertNotNil(subview)
+        let lineB = renderedASSnapshot(renderer, builder: builder, at: 3.05)
+        XCTAssertNotNil(lineB.image)
+        XCTAssertTrue(lineB.dialogueIdentity.contains { $0.contains("AltStyle") })
+        reloadSignal.send(.frameRendered(lineB))
+        XCTAssertNotNil(subview?.image)
+        XCTAssertFalse(subview?.isHidden ?? true)
+
+        // A lagging SwiftUI clock sample (2.95) has no visibility input to apply;
+        // the frame rendered at 3.05 remains on screen until another render event.
+        let displayedBImage = subview?.image
+        XCTAssertNotNil(displayedBImage)
+        XCTAssertFalse(subview?.isHidden ?? true)
+
+        // Re-rendering the same active line keeps the UIImage instance when its
+        // CGImage and rect are unchanged.
+        reloadSignal.send(.frameRendered(renderedASSnapshot(renderer, builder: builder, at: 4.5)))
+        XCTAssertTrue(subview?.image === displayedBImage)
+        XCTAssertFalse(subview?.isHidden ?? true)
+
+        // Seeking into A/B's gap authoritatively clears the old B frame.
+        let gap = renderedASSnapshot(renderer, builder: builder, at: 2.5)
+        XCTAssertNil(gap.image)
+        XCTAssertTrue(gap.dialogueIdentity.isEmpty)
+        reloadSignal.send(.frameRendered(gap))
+        XCTAssertNil(subview?.image)
+        XCTAssertTrue(subview?.isHidden ?? false)
+
+        // A seek back to A draws only A, and the exact rendered end clears it
+        // even when no periodic observer sample has caught up yet.
+        let lineA = renderedASSnapshot(renderer, builder: builder, at: 1.5)
+        XCTAssertNotNil(lineA.image)
+        XCTAssertTrue(lineA.dialogueIdentity.contains { $0.contains("Default") })
+        reloadSignal.send(.frameRendered(lineA))
+        XCTAssertNotNil(subview?.image)
+        XCTAssertFalse(subview?.isHidden ?? true)
+
+        let expired = renderedASSnapshot(renderer, builder: builder, at: 5.1)
+        XCTAssertNil(expired.image)
+        reloadSignal.send(.frameRendered(expired))
+        XCTAssertNil(subview?.image)
+        XCTAssertTrue(subview?.isHidden ?? false)
+    }
+
+    @MainActor
+    func testASSReloadNilPreservesOnlyTheSameActiveDialogueIdentity() {
+        let (renderer, builder) = makeASSFrameTestRenderer()
+        let timeline = builder.eventIdentitySnapshot()
+        let lineBState = ASSRenderCoordinator.dialogueIdentityState(in: timeline, at: 4.5)
+        XCTAssertEqual(lineBState.validity, 3.0..<5.0)
+        XCTAssertFalse(lineBState.validity.contains(1.5))
+        let reloadSignal = PassthroughSubject<ASSRenderCoordinator.ReloadEvent, Never>()
+        let hostView = ASSFrameHostView(renderer: renderer, reloadSignal: reloadSignal,
+                                        onCanvasSizeChanged: nil)
+        let subview = hostView.subviews.first(where: { $0 is UIImageView }) as? UIImageView
+
+        // The renderer's convenience lookup only returns text, so these two
+        // same-text lines appear equal there despite their distinct style/times.
+        XCTAssertEqual(renderer.dialogues(at: 4.5), renderer.dialogues(at: 1.5))
+        XCTAssertNotEqual(eventIdentity(builder, at: 4.5), eventIdentity(builder, at: 1.5))
+
+        reloadSignal.send(.frameRendered(renderedASSnapshot(renderer, builder: builder, at: 3.05)))
+        let visibleB = subview?.image
+        XCTAssertNotNil(visibleB)
+
+        reloadSignal.send(.began)
+        reloadSignal.send(.finished(nilASSnapshot(renderer, builder: builder, at: 4.5)))
+        XCTAssertTrue(subview?.image === visibleB)
+        XCTAssertFalse(subview?.isHidden ?? true)
+
+        // A nil completion at A's exact rendered offset cannot revive B.
+        reloadSignal.send(.began)
+        reloadSignal.send(.finished(nilASSnapshot(renderer, builder: builder, at: 1.5)))
+        XCTAssertNil(subview?.image)
+        XCTAssertTrue(subview?.isHidden ?? false)
+
+        // Nor can a nil completion with no active dialogue preserve a stale frame.
+        reloadSignal.send(.frameRendered(renderedASSnapshot(renderer, builder: builder, at: 3.05)))
+        XCTAssertNotNil(subview?.image)
+        reloadSignal.send(.began)
+        reloadSignal.send(.finished(nilASSnapshot(renderer, builder: builder, at: 2.5)))
+        XCTAssertNil(subview?.image)
+        XCTAssertTrue(subview?.isHidden ?? false)
+    }
+
+    @MainActor
+    func testASSRenderCoordinatorPresentationPipelineLeadIs150ms() {
+        XCTAssertEqual(ASSRenderCoordinator.presentationPipelineLeadSeconds, 0.150, accuracy: 0.001)
+    }
+}
+
+private final class GeminiURLProtocolStub: URLProtocol {
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    static func body(from request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4_096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count >= 0 else { return nil }
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data.isEmpty ? nil : data
+    }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private struct TraktStubReply {
+    let statusCode: Int
+    let headers: [String: String]
+    let data: Data
+}
+
+private final class TraktHistoryURLProtocolStub: URLProtocol {
+    static var handler: ((URLRequest) throws -> TraktStubReply)?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let reply = try handler(request)
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: reply.statusCode,
+                httpVersion: nil,
+                headerFields: reply.headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !reply.data.isEmpty { client?.urlProtocol(self, didLoad: reply.data) }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+/// Trakt for a drain of the history queue: the movie history is empty until a play is
+/// posted, then holds each posted play at `watchedAt`. Records the IMDb id of every post.
+private final class TraktQueueDrainMock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let watchedAt: String
+    private var _postedIMDbIDs: [String] = []
+
+    init(watchedAt: String) {
+        self.watchedAt = watchedAt
+    }
+
+    var postedIMDbIDs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _postedIMDbIDs
+    }
+
+    func handle(_ request: URLRequest) throws -> TraktStubReply {
+        lock.lock(); defer { lock.unlock() }
+        let path = request.url?.path ?? ""
+        let method = request.httpMethod ?? "GET"
+
+        if method == "GET", path == "/users/me/history/movies" {
+            let rows: [[String: Any]] = _postedIMDbIDs.enumerated().map { index, imdb in
+                [
+                    "id": 700 + index,
+                    "watched_at": watchedAt,
+                    "movie": ["title": "Posted", "year": 2026, "ids": ["imdb": imdb]]
+                ]
+            }
+            return TraktStubReply(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "x-pagination-page-count": "1"],
+                data: try JSONSerialization.data(withJSONObject: rows)
+            )
+        }
+
+        if method == "POST", path == "/sync/history" {
+            let data = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let items = (object["movies"] as? [[String: Any]]) ?? (object["shows"] as? [[String: Any]]) ?? []
+            let ids = try XCTUnwrap(items.first?["ids"] as? [String: Any])
+            _postedIMDbIDs.append(try XCTUnwrap(ids["imdb"] as? String))
+            let added: [String: Any] = ["added": ["movies": 1, "episodes": 1], "not_found": ["movies": [], "shows": []]]
+            return TraktStubReply(
+                statusCode: 201,
+                headers: ["Content-Type": "application/json"],
+                data: try JSONSerialization.data(withJSONObject: added)
+            )
+        }
+
+        throw URLError(.unsupportedURL)
+    }
+}
+
+private final class TraktCompletionHistoryMock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let expectedWatchedAt: String
+    private let matchingMovieID: String
+    private var historyContainsCompletion = false
+    private var completionPostCount = 0
+    private var _postedWatchedAt: [String] = []
+    private var _paths: [String] = []
+    private var _historyQueryURL: URL?
+    var pauseResponseID: Int64? = 501
+    var playbackRowID: Int64? = 501
+    private let pauseAt = "2026-10-11T12:34:00Z"
+
+    init(expectedWatchedAt: String, matchingMovieID: String) {
+        self.expectedWatchedAt = expectedWatchedAt
+        self.matchingMovieID = matchingMovieID
+    }
+
+    var postedWatchedAt: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _postedWatchedAt
+    }
+
+    var paths: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _paths
+    }
+
+    var historyQueryURL: URL? {
+        lock.lock(); defer { lock.unlock() }
+        return _historyQueryURL
+    }
+
+    func resetPlaybackPaths() {
+        lock.lock(); defer { lock.unlock() }
+        _paths.removeAll()
+    }
+
+    func handle(_ request: URLRequest) throws -> TraktStubReply {
+        lock.lock(); defer { lock.unlock() }
+        let path = request.url?.path ?? ""
+        let method = request.httpMethod ?? "GET"
+        _paths.append("\(method) \(path)")
+
+        if method == "GET", path == "/users/me/history/movies" {
+            _historyQueryURL = request.url
+            let watchedAt = historyContainsCompletion ? expectedWatchedAt : "2001-01-01T12:34:00Z"
+            return jsonReply([
+                [
+                    "id": 900,
+                    "watched_at": watchedAt,
+                    "movie": [
+                        "title": "Completion Retry",
+                        "year": 2026,
+                        "ids": ["imdb": matchingMovieID, "tmdb": 42]
+                    ]
+                ]
+            ], headers: ["x-pagination-page-count": "1"])
+        }
+
+        if method == "POST", path == "/sync/history" {
+            let data = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let movies = try XCTUnwrap(object["movies"] as? [[String: Any]])
+            let watchedAt = try XCTUnwrap(movies.first?["watched_at"] as? String)
+            _postedWatchedAt.append(watchedAt)
+            completionPostCount += 1
+            if completionPostCount == 2 {
+                historyContainsCompletion = true
+                throw URLError(.timedOut) // Trakt accepted the retry but its acknowledgment was lost.
+            }
+            return TraktStubReply(statusCode: 200, headers: [:], data: Data())
+        }
+
+        if method == "POST", path == "/scrobble/start" {
+            return TraktStubReply(statusCode: 204, headers: [:], data: Data())
+        }
+
+        if method == "POST", path == "/scrobble/pause" {
+            guard let pauseResponseID else {
+                return TraktStubReply(statusCode: 204, headers: [:], data: Data())
+            }
+            return jsonReply(["id": pauseResponseID, "paused_at": pauseAt])
+        }
+
+        if method == "GET", path == "/sync/playback/movies" {
+            let rowID = playbackRowID ?? 0
+            return jsonReply([
+                [
+                    "id": rowID,
+                    "progress": 75.0,
+                    "paused_at": pauseAt,
+                    "movie": [
+                        "title": "Pause Cleanup",
+                        "ids": ["imdb": matchingMovieID]
+                    ]
+                ]
+            ])
+        }
+
+        if method == "DELETE", path.hasPrefix("/sync/playback/") {
+            return TraktStubReply(statusCode: 204, headers: [:], data: Data())
+        }
+
+        throw URLError(.unsupportedURL)
+    }
+
+    private func jsonReply(_ object: Any, headers: [String: String] = [:]) -> TraktStubReply {
+        TraktStubReply(
+            statusCode: 200,
+            headers: ["Content-Type": "application/json"].merging(headers) { _, new in new },
+            data: (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+        )
+    }
+}
+
+private actor BatchAttemptRecorder {
+    private var attempts: [[Int]] = []
+
+    func record(_ ids: [Int]) {
+        attempts.append(ids)
+    }
+
+    func calls() -> [[Int]] {
+        attempts
+    }
+}
+
+private final class RequestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+/// Waits up to 10 seconds for `condition`, yielding to the main actor so the
+/// async work under test can complete. The outcome tests used fixed sleeps,
+/// which flaked under full-suite load; polling until a condition is
+/// deterministic instead.
+@MainActor
+private func waitForWhile(_ condition: () -> Bool) async {
+    let deadline = Date().addingTimeInterval(10)
+    while !condition() && Date() < deadline {
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        await Task.yield()
+    }
+}
+
+final class PlaybackCompletionTrackerTests: XCTestCase {
+    private let testProgressProfileID = "playback-completion-test-\(UUID().uuidString)"
+    private var previousWatchedProfileID: String?
+    private var previousWatchProgressProfileID: String?
+    private var previousContinueWatchingProfileID: String?
+    private var previousDismissalProfileID: String?
+
+    override func setUp() {
+        super.setUp()
+        previousWatchedProfileID = WatchedStore.activeProfileId
+        previousWatchProgressProfileID = WatchProgressLedger.activeProfileId
+        previousContinueWatchingProfileID = ContinueWatchingStore.activeProfileId
+        previousDismissalProfileID = ContinueWatchingDismissStore.activeProfileId
+        WatchedStore.setActiveProfile(testProgressProfileID)
+        ContinueWatchingStore.setActiveProfile(testProgressProfileID)
+        ContinueWatchingStore.eraseProfile(testProgressProfileID)
+        WatchedStore.eraseProfile(testProgressProfileID)
+    }
+
+    override func tearDown() {
+        ContinueWatchingStore.eraseProfile(testProgressProfileID)
+        WatchedStore.eraseProfile(testProgressProfileID)
+        WatchedStore.setActiveProfile(previousWatchedProfileID)
+        ContinueWatchingStore.setActiveProfile(previousContinueWatchingProfileID)
+        WatchProgressLedger.setActiveProfile(previousWatchProgressProfileID)
+        ContinueWatchingDismissStore.setActiveProfile(previousDismissalProfileID)
+        super.tearDown()
+    }
+
+    func testTrackerSupportsTheUnscopedDefaultProfile() {
+        let identity = PlaybackCompletionIdentity(
+            titleID: "tt-default-profile-completion",
+            contentType: "movie",
+            season: nil,
+            episode: nil,
+            episodeID: nil
+        )
+        let tracker = PlaybackCompletionTracker(profileID: nil, identity: identity)
+
+        XCTAssertEqual(
+            tracker.completionIDForRecording(
+                identity: identity,
+                currentProfileID: nil,
+                isAlreadyWatched: false
+            ),
+            tracker.completionID
+        )
+        XCTAssertNil(tracker.completionIDForRecording(
+            identity: identity,
+            currentProfileID: "another-profile",
+            isAlreadyWatched: false
+        ))
+    }
+
+    func testRewatchNeedsCoherentPlayingSampleBelowCompletionBoundary() {
+        let identity = PlaybackCompletionIdentity(
+            titleID: "tt-rewatch-test",
+            contentType: "movie",
+            season: nil,
+            episode: nil,
+            episodeID: nil
+        )
+        var tracker = PlaybackCompletionTracker(profileID: "profile-a", identity: identity)
+        let completionID = tracker.completionID
+
+        XCTAssertEqual(
+            tracker.completionIDForRecording(
+                identity: identity,
+                currentProfileID: "profile-a",
+                isAlreadyWatched: false
+            ),
+            completionID,
+            "The first completion keeps its existing behavior"
+        )
+        XCTAssertNil(tracker.completionIDForRecording(
+            identity: identity,
+            currentProfileID: "profile-a",
+            isAlreadyWatched: true
+        ))
+
+        tracker.observePlayingSample(
+            isCoherent: false,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true
+        )
+        tracker.observePlayingSample(
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: false
+        )
+        XCTAssertFalse(tracker.hasEligiblePlayingSample, "A startup clock or credits-only resume must not arm a rewatch")
+        XCTAssertNil(tracker.completionIDForRecording(
+            identity: identity,
+            currentProfileID: "profile-a",
+            isAlreadyWatched: true
+        ))
+
+        tracker.observePlayingSample(
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true
+        )
+        XCTAssertTrue(tracker.hasEligiblePlayingSample)
+        XCTAssertEqual(tracker.completionIDForRecording(
+            identity: identity,
+            currentProfileID: "profile-a",
+            isAlreadyWatched: true
+        ), completionID)
+        XCTAssertNil(tracker.completionIDForRecording(
+            identity: identity,
+            currentProfileID: "profile-b",
+            isAlreadyWatched: true
+        ), "A play started under another profile must not be recorded here")
+    }
+
+    @MainActor
+    func testCoordinatorPreservesCompletionGuardAcrossReloadAndPiPAdoptionButResetsForNewEpisode() throws {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let episodeOne = PlaybackCompletionIdentity(
+            titleID: "series-1",
+            contentType: "series",
+            season: 1,
+            episode: 1,
+            episodeID: "s1e1"
+        )
+        coordinator.beginNewPlaybackCompletionSession(
+            identity: episodeOne,
+            profileID: "profile-a",
+            resumeTargetSeconds: 900
+        )
+        let firstID = try XCTUnwrap(coordinator.playbackCompletionTracker?.completionID)
+        XCTAssertFalse(coordinator.playbackCompletionTracker?.hasConfirmedResumeTarget == true)
+        coordinator.updatePlaybackCompletionTarget(
+            episodeOne,
+            fallbackProfileID: "profile-b",
+            resumeTargetSeconds: 900
+        )
+        coordinator.preservePlaybackCompletionTargetIdentity(episodeOne, fallbackProfileID: "profile-b")
+        XCTAssertFalse(coordinator.playbackCompletionTracker?.hasConfirmedResumeTarget == true)
+        coordinator.observePlaybackCompletionSample(
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true,
+            hasReachedResumeTarget: true
+        )
+        coordinator.markPlaybackCompletionRecorded(completionID: firstID)
+
+        // Source reload and PiP restoration both update the same target on the
+        // retained coordinator; neither can make another mark for this play.
+        coordinator.updatePlaybackCompletionTarget(episodeOne, fallbackProfileID: "profile-b")
+        coordinator.updatePlaybackCompletionTarget(episodeOne, fallbackProfileID: "profile-b")
+        XCTAssertEqual(coordinator.playbackCompletionTracker?.completionID, firstID)
+        XCTAssertTrue(coordinator.playbackCompletionTracker?.wasRecorded == true)
+        XCTAssertEqual(coordinator.playbackCompletionTracker?.profileID, "profile-a")
+
+        let episodeTwo = PlaybackCompletionIdentity(
+            titleID: "series-1",
+            contentType: "series",
+            season: 1,
+            episode: 2,
+            episodeID: "s1e2"
+        )
+        coordinator.updatePlaybackCompletionTarget(episodeTwo, fallbackProfileID: "profile-b")
+        let secondID = try XCTUnwrap(coordinator.playbackCompletionTracker?.completionID)
+        XCTAssertNotEqual(secondID, firstID)
+        XCTAssertFalse(coordinator.playbackCompletionTracker?.hasEligiblePlayingSample == true)
+        XCTAssertFalse(coordinator.playbackCompletionTracker?.wasRecorded == true)
+        XCTAssertNil(coordinator.playbackCompletionIDForRecording(
+            identity: episodeTwo,
+            currentProfileID: "profile-a",
+            isAlreadyWatched: true
+        ))
+
+        coordinator.beginNewPlaybackCompletionSession(identity: episodeTwo, profileID: "profile-a")
+        XCTAssertNotEqual(coordinator.playbackCompletionTracker?.completionID, secondID)
+        XCTAssertEqual(coordinator.playbackCompletionTracker?.profileID, "profile-a")
+    }
+
+    @MainActor
+    func testSaveProgressRecordsFirstCompletionOnceAndRequiresEligibleRewatch() {
+        let profileID = "playback-completion-save-progress-\(UUID().uuidString)"
+        let profileState = activateProfile(profileID)
+        WatchedStore.eraseProfile(profileID)
+        defer {
+            restore(profileState)
+        }
+
+        let movie = NuvioMeta(id: "tt-playback-completion", name: "Completion", type: "movie")
+        var sessions: [(PlayerViewModel, PlaybackSessionCoordinator)] = []
+        defer {
+            for (model, coordinator) in sessions {
+                model.shutdown()
+                coordinator.stopAll()
+            }
+        }
+
+        func makeModel(resumeFrom: Double?) -> (PlayerViewModel, PlaybackSessionCoordinator) {
+            let coordinator = PlaybackSessionCoordinator(
+                engineSettingProvider: { "MPVKit" },
+                loadDispatcher: { _, _, _ in }
+            )
+            let model = PlayerViewModel(sessionCoordinator: coordinator)
+            model.load(
+                url: URL(fileURLWithPath: "/tmp/playback-completion-test.mkv"),
+                meta: movie,
+                subtitle: "",
+                resumeFrom: resumeFrom
+            )
+            model.status = .playing
+            model.time = PlayerTime(current: 1_100, duration: 1_200)
+            let session = (model, coordinator)
+            sessions.append(session)
+            return session
+        }
+
+        let (firstPlay, firstCoordinator) = makeModel(resumeFrom: 6)
+        firstPlay.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 1)
+        firstPlay.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 1, "Repeated completion paths share one playback ID")
+        let completedPlayID = firstCoordinator.playbackCompletionTracker?.completionID
+        firstPlay.status = .ended
+        firstPlay.play()
+        XCTAssertNotEqual(firstCoordinator.playbackCompletionTracker?.completionID, completedPlayID)
+
+        let (rewatch, _) = makeModel(resumeFrom: 100)
+        rewatch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 1, "A resumed play at the completion boundary is not a rewatch")
+        rewatch.observePlaybackCompletionEligibility(
+            at: PlayerTime(current: 100, duration: 1_200),
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true
+        )
+        rewatch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 2)
+        rewatch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 2, "Repeated save paths must not count one rewatch twice")
+
+        let (creditsResume, _) = makeModel(resumeFrom: 1_100)
+        creditsResume.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 2, "Credits-only resume must not increment an existing count")
+
+        let (profileSwitch, _) = makeModel(resumeFrom: 100)
+        let otherProfileID = "playback-completion-other-profile-\(UUID().uuidString)"
+        defer { WatchedStore.eraseProfile(otherProfileID) }
+        WatchedStore.eraseProfile(otherProfileID)
+        WatchedStore.setActiveProfile(otherProfileID)
+        profileSwitch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 0, "A play captured under another profile must not be written here")
+        WatchedStore.setActiveProfile(profileID)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 2)
+        WatchedStore.eraseProfile(otherProfileID)
+    }
+
+    @MainActor
+    func testEligibilityHelperAllowsRewindAfterResumeTargetConfirmation() {
+        let profileID = "playback-completion-resume-rewind-\(UUID().uuidString)"
+        let profileState = activateProfile(profileID)
+        WatchedStore.eraseProfile(profileID)
+        let movie = NuvioMeta(id: "tt-resume-rewind", name: "Resume rewind", type: "movie")
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(movie, completionID: "previous-play"))
+
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        model.load(
+            url: URL(fileURLWithPath: "/tmp/playback-resume-rewind-test.mkv"),
+            meta: movie,
+            subtitle: "",
+            resumeFrom: 1_100
+        )
+        model.status = .playing
+        model.time = PlayerTime(current: 1_100, duration: 1_200)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+            restore(profileState)
+        }
+
+        model.observePlaybackCompletionEligibility(
+            at: PlayerTime(current: 1_100, duration: 1_200),
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: false
+        )
+        XCTAssertTrue(coordinator.playbackCompletionTracker?.hasConfirmedResumeTarget == true)
+        XCTAssertFalse(coordinator.playbackCompletionTracker?.hasEligiblePlayingSample == true)
+
+        // The retained request position is still 1,100 after resume settles.
+        // A later coherent sample after an intentional rewind must still arm.
+        model.observePlaybackCompletionEligibility(
+            at: PlayerTime(current: 40, duration: 1_200),
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true
+        )
+        XCTAssertTrue(coordinator.playbackCompletionTracker?.hasEligiblePlayingSample == true)
+
+        model.time = PlayerTime(current: 1_100, duration: 1_200)
+        model.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: movie), 2)
+    }
+
+    @MainActor
+    func testSaveProgressCountsCompletionsPerEpisode() {
+        let profileID = "playback-completion-episode-\(UUID().uuidString)"
+        let profileState = activateProfile(profileID)
+        WatchedStore.eraseProfile(profileID)
+        defer {
+            restore(profileState)
+        }
+
+        let series = NuvioMeta(id: "series-completion", name: "Episode completion", type: "series")
+        var sessions: [(PlayerViewModel, PlaybackSessionCoordinator)] = []
+        defer {
+            for (model, coordinator) in sessions {
+                model.shutdown()
+                coordinator.stopAll()
+            }
+        }
+
+        func makeEpisode(season: Int, episode: Int, resumeFrom: Double?) -> (PlayerViewModel, PlaybackSessionCoordinator) {
+            let coordinator = PlaybackSessionCoordinator(
+                aetherControllerFactory: { nil },
+                engineSettingProvider: { "MPVKit" },
+                loadDispatcher: { _, _, _ in }
+            )
+            let model = PlayerViewModel(sessionCoordinator: coordinator)
+            model.load(
+                url: URL(fileURLWithPath: "/tmp/playback-episode-completion-test.mkv"),
+                meta: series,
+                subtitle: "S\(season) · E\(episode)",
+                resumeFrom: resumeFrom
+            )
+            model.status = .playing
+            model.time = PlayerTime(current: 1_100, duration: 1_200)
+            let session = (model, coordinator)
+            sessions.append(session)
+            return session
+        }
+
+        let (firstEpisode, _) = makeEpisode(season: 1, episode: 1, resumeFrom: 6)
+        firstEpisode.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 1)
+        firstEpisode.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 1)
+
+        let (episodeRewatch, _) = makeEpisode(season: 1, episode: 1, resumeFrom: 100)
+        episodeRewatch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 1)
+        episodeRewatch.observePlaybackCompletionEligibility(
+            at: PlayerTime(current: 100, duration: 1_200),
+            isCoherent: true,
+            isGenuinelyPlaying: true,
+            isBelowCompletionBoundary: true
+        )
+        episodeRewatch.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 2)
+
+        let (nextEpisode, _) = makeEpisode(season: 1, episode: 2, resumeFrom: 6)
+        nextEpisode.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 2)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 2), 1)
+    }
+
+    @MainActor
+    func testInferredEpisodeIdentitySurvivesMissingCurrentEpisodeConfiguration() {
+        let profileID = "playback-completion-inferred-episode-\(UUID().uuidString)"
+        let profileState = activateProfile(profileID)
+        WatchedStore.eraseProfile(profileID)
+        defer {
+            restore(profileState)
+        }
+
+        let episode = NuvioVideo(id: "series-inferred:1:1", title: "Episode 1", season: 1, episode: 1)
+        let series = NuvioMeta(
+            id: "series-inferred",
+            name: "Inferred episode",
+            type: "series",
+            videos: [episode]
+        )
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        model.load(
+            url: URL(fileURLWithPath: "/tmp/playback-inferred-episode-test.mkv"),
+            meta: series,
+            subtitle: "S1 · E1",
+            resumeFrom: 6
+        )
+        model.configureNextEpisode(
+            episodes: [episode],
+            current: nil,
+            autoPlayEnabled: false,
+            autoPlayCountdownSeconds: 10,
+            resolver: { _, _ in nil }
+        )
+        model.status = .playing
+        model.time = PlayerTime(current: 1_100, duration: 1_200)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        model.saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.episodeWatchCount(meta: series, season: 1, episode: 1), 1)
+    }
+
+    @MainActor
+    func testSaveProgressRetainsTrailerLiveAndReplacementExclusions() {
+        let profileID = "playback-completion-exclusion-\(UUID().uuidString)"
+        let profileState = activateProfile(profileID)
+        WatchedStore.eraseProfile(profileID)
+        defer {
+            restore(profileState)
+        }
+
+        var sessions: [(PlayerViewModel, PlaybackSessionCoordinator)] = []
+        defer {
+            for (model, coordinator) in sessions {
+                model.shutdown()
+                coordinator.stopAll()
+            }
+        }
+
+        func makeModel(meta: NuvioMeta, subtitle: String, duration: Double) -> PlayerViewModel {
+            let coordinator = PlaybackSessionCoordinator(
+                engineSettingProvider: { "MPVKit" },
+                loadDispatcher: { _, _, _ in }
+            )
+            let model = PlayerViewModel(sessionCoordinator: coordinator)
+            model.load(
+                url: URL(fileURLWithPath: "/tmp/playback-completion-exclusion.mkv"),
+                meta: meta,
+                subtitle: subtitle,
+                resumeFrom: 6
+            )
+            model.status = .playing
+            model.time = PlayerTime(current: duration - 10, duration: duration)
+            sessions.append((model, coordinator))
+            return model
+        }
+
+        let trailer = NuvioMeta(id: "trailer-only", name: "Trailer", type: "movie")
+        makeModel(meta: trailer, subtitle: PlaybackMarkers.trailerSubtitle, duration: 1_200)
+            .saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: trailer), 0)
+
+        let live = NuvioMeta(id: "channel:completion-live", name: "Live", type: "channel")
+        makeModel(meta: live, subtitle: "", duration: 1_200).saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: live), 0)
+
+        let replacement = NuvioMeta(id: "replacement-slate", name: "Slate", type: "movie", runtime: "120 min")
+        makeModel(meta: replacement, subtitle: "", duration: 120).saveProgress(force: true)
+        XCTAssertEqual(WatchedStore.watchCount(meta: replacement), 0)
+    }
+
+    @MainActor
+    private func activateProfile(_ profileID: String) -> PlaybackTestProfile {
+        let previousSettingsProfileID = ProfileSettings.activeProfileID
+        let previousSettingsProfileIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        let previousWatchedProfileID = WatchedStore.activeProfileId
+        erasePlaybackTestProfileSettings(profileID)
+        ProfileSettings.setActiveProfile(profileID, isPrimary: false)
+        WatchedStore.setActiveProfile(profileID)
+        return PlaybackTestProfile(
+            id: profileID,
+            previousSettingsProfileID: previousSettingsProfileID,
+            previousSettingsProfileIsPrimary: previousSettingsProfileIsPrimary,
+            previousWatchedProfileID: previousWatchedProfileID
+        )
+    }
+
+    @MainActor
+    private func restore(_ profile: PlaybackTestProfile) {
+        WatchedStore.eraseProfile(profile.id)
+        WatchedStore.setActiveProfile(profile.previousWatchedProfileID)
+        if let previous = profile.previousSettingsProfileID {
+            ProfileSettings.setActiveProfile(previous, isPrimary: profile.previousSettingsProfileIsPrimary)
+        } else {
+            ProfileSettings.clearActiveProfile()
+        }
+        erasePlaybackTestProfileSettings(profile.id)
+    }
+
+    private struct PlaybackTestProfile {
+        let id: String
+        let previousSettingsProfileID: String?
+        let previousSettingsProfileIsPrimary: Bool
+        let previousWatchedProfileID: String?
+    }
+}
+
+final class TraktCompletionHistoryTests: XCTestCase {
+    @MainActor
+    func testCompletedTraktOrWeTrakrPlayDoesNotReportAnotherProgressHeartbeat() {
+        for source in [TraktWatchProgressSource.trakt, .wetrakr] {
+            XCTAssertFalse(PlayerViewModel.shouldReportPlaybackProgress(
+                afterCompletionWasRecorded: true,
+                source: source
+            ))
+        }
+        for source in [TraktWatchProgressSource.simkl, .mdblist, .nuvioSync] {
+            XCTAssertTrue(PlayerViewModel.shouldReportPlaybackProgress(
+                afterCompletionWasRecorded: true,
+                source: source
+            ))
+        }
+        XCTAssertTrue(PlayerViewModel.shouldReportPlaybackProgress(
+            afterCompletionWasRecorded: false,
+            source: .trakt
+        ))
+    }
+
+    @MainActor
+    func testCompletionAccountRequiresMatchingWatchedAndSettingsProfilesInXCTest() {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+
+        XCTAssertEqual(
+            TraktHistoryService.completionAccountID(in: profile.store, profileId: profile.id),
+            "account-a",
+            "The authenticated store is accepted when both active profile owners match"
+        )
+
+        let watchedProfileBeforeMismatch = WatchedStore.activeProfileId
+        WatchedStore.setActiveProfile("\(profile.id)-different-watched")
+        XCTAssertNil(TraktHistoryService.completionAccountID(in: profile.store, profileId: profile.id))
+        WatchedStore.setActiveProfile(watchedProfileBeforeMismatch)
+
+        let otherProfile = activateTraktProfile(slug: "account-b")
+        defer { restore(otherProfile) }
+        WatchedStore.setActiveProfile(profile.id)
+        XCTAssertTrue(ProfileSettings.isActiveStore(otherProfile.store))
+        XCTAssertNil(
+            TraktHistoryService.completionAccountID(in: otherProfile.store, profileId: profile.id),
+            "An active authenticated settings store still cannot claim another watched profile"
+        )
+
+        ProfileSettings.setActiveProfile(profile.id, isPrimary: false)
+        WatchedStore.setActiveProfile(profile.id)
+        XCTAssertEqual(TraktHistoryService.completionAccountID(in: profile.store, profileId: profile.id), "account-a")
+
+        let foreignSuiteName = "nuvio.trakt.foreign-\(UUID().uuidString)"
+        let foreignStore = try! XCTUnwrap(UserDefaults(suiteName: foreignSuiteName))
+        UserDefaults.standard.removePersistentDomain(forName: foreignSuiteName)
+        defer { UserDefaults.standard.removePersistentDomain(forName: foreignSuiteName) }
+        foreignStore.set("test-trakt-client", forKey: SettingsKey.traktClientID)
+        TraktAuthStore.saveToken(
+            TraktTokenResponse(
+                accessToken: "foreign-test-access",
+                tokenType: "bearer",
+                expiresIn: 3_600,
+                refreshToken: "foreign-test-refresh",
+                createdAt: Int(Date().timeIntervalSince1970)
+            ),
+            clientID: "test-trakt-client",
+            store: foreignStore,
+            isNewLogin: true
+        )
+        TraktAuthStore.saveUser(username: "Foreign", slug: "foreign-account", store: foreignStore)
+        XCTAssertTrue(TraktAuthStore.isAuthenticated(in: foreignStore))
+        XCTAssertFalse(ProfileSettings.isActiveStore(foreignStore))
+        XCTAssertNil(TraktHistoryService.completionAccountID(in: foreignStore, profileId: profile.id))
+    }
+
+    @MainActor
+    func testCompletionRetryUsesImmutableMinuteAndConfirmsLostAcknowledgment() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let movie = NuvioMeta(
+            id: "tt-completion-retry",
+            name: "Completion Retry",
+            imdbId: "tt-completion-retry",
+            tmdbId: 42,
+            type: "movie",
+            year: 2026
+        )
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            movie,
+            completionID: "completion-retry-id",
+            source: .trakt,
+            completionAccounts: [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        ))
+        let event = try XCTUnwrap(
+            WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).first
+        )
+
+        let mock = TraktCompletionHistoryMock(
+            expectedWatchedAt: TraktHistoryService.completionMinuteTimestamp(event.watchedAt),
+            matchingMovieID: "tt-completion-retry"
+        )
+        let session = makeTraktSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        // A completion captured under A stays queued after the profile is
+        // relinked to B; the drain must not issue any request under B.
+        TraktAuthStore.saveUser(username: "Account B", slug: "account-b", store: profile.store)
+        let mismatchedAccountFlush = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertFalse(mismatchedAccountFlush)
+        XCTAssertTrue(mock.paths.isEmpty)
+        XCTAssertEqual(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).count, 1)
+
+        TraktAuthStore.saveUser(username: "Account A", slug: "account-a", store: profile.store)
+        let firstAttempt = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertFalse(firstAttempt, "A matching item from an earlier minute must not acknowledge this completion")
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).contains(event))
+
+        let retryAttempt = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertTrue(retryAttempt, "The next attempt confirms the exact event after its POST response is lost")
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
+        let expectedMinute = TraktHistoryService.completionMinuteTimestamp(event.watchedAt)
+        XCTAssertEqual(mock.postedWatchedAt, [expectedMinute, expectedMinute])
+        XCTAssertEqual(mock.paths.filter { $0.hasPrefix("POST /sync/history") }.count, 2)
+
+        let historyURL = try XCTUnwrap(mock.historyQueryURL)
+        let query = try XCTUnwrap(URLComponents(url: historyURL, resolvingAgainstBaseURL: false)?.queryItems)
+        let start = try XCTUnwrap(query.first(where: { $0.name == "start_at" })?.value)
+        let end = try XCTUnwrap(query.first(where: { $0.name == "end_at" })?.value)
+        let formatter = ISO8601DateFormatter()
+        let startDate = try XCTUnwrap(formatter.date(from: start))
+        let endDate = try XCTUnwrap(formatter.date(from: end))
+        XCTAssertEqual(endDate.timeIntervalSince(startDate), 59)
+    }
+
+    @MainActor
+    func testTraktFinalizerDeletesOnlyItsConfirmedPlaybackAndPartialPauseDoesNotStop() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let movie = NuvioMeta(
+            id: "tt-pause-cleanup",
+            name: "Pause Cleanup",
+            imdbId: "tt-pause-cleanup",
+            type: "movie"
+        )
+        let mock = TraktCompletionHistoryMock(
+            expectedWatchedAt: "2026-10-11T12:34:00Z",
+            matchingMovieID: "tt-pause-cleanup"
+        )
+        mock.pauseResponseID = 501
+        mock.playbackRowID = 501
+        let session = makeTraktSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        TraktHistoryService.noteSuccessfulPlaybackStart(
+            accountID: "account-a",
+            profileId: profile.id,
+            playbackID: "finished-playback"
+        )
+        let matchingRowResult = await TraktHistoryService.finishTraktPlaybackForHistory(
+            meta: movie,
+            position: 900,
+            duration: 1_200,
+            season: nil,
+            episode: nil,
+            store: profile.store,
+            profileId: profile.id,
+            completionID: "finished-playback",
+            expectedAccountID: "account-a",
+            session: session
+        )
+        XCTAssertTrue(matchingRowResult)
+        XCTAssertTrue(mock.paths.contains("POST /scrobble/pause"))
+        XCTAssertTrue(mock.paths.contains("GET /sync/playback/movies"))
+        XCTAssertTrue(mock.paths.contains("DELETE /sync/playback/501"))
+        XCTAssertFalse(mock.paths.contains("POST /scrobble/stop"))
+
+        mock.resetPlaybackPaths()
+        mock.pauseResponseID = 601
+        mock.playbackRowID = 602
+        TraktHistoryService.noteSuccessfulPlaybackStart(
+            accountID: "account-a",
+            profileId: profile.id,
+            playbackID: "newer-playback"
+        )
+        let staleFinalizer = await TraktHistoryService.finishTraktPlaybackForHistory(
+            meta: movie,
+            position: 900,
+            duration: 1_200,
+            season: nil,
+            episode: nil,
+            store: profile.store,
+            profileId: profile.id,
+            completionID: "stale-playback",
+            expectedAccountID: "account-a",
+            session: session
+        )
+        XCTAssertTrue(staleFinalizer)
+        XCTAssertTrue(mock.paths.isEmpty, "A stale completion cannot pause the newer same-title session")
+
+        mock.pauseResponseID = 601
+        mock.playbackRowID = 602
+        let wrongRowResult = await TraktHistoryService.finishTraktPlaybackForHistory(
+            meta: movie,
+            position: 900,
+            duration: 1_200,
+            season: nil,
+            episode: nil,
+            store: profile.store,
+            profileId: profile.id,
+            completionID: "newer-playback",
+            expectedAccountID: "account-a",
+            session: session
+        )
+        XCTAssertTrue(wrongRowResult)
+        XCTAssertFalse(mock.paths.contains("DELETE /sync/playback/601"), "A different row ID is not owned by this pause response")
+
+        mock.resetPlaybackPaths()
+        let partialStartResult = await TraktProgressService.reportPlayback(
+            meta: movie,
+            position: 300,
+            duration: 1_200,
+            season: nil,
+            episode: nil,
+            action: .start,
+            store: profile.store,
+            sourceOverride: .trakt,
+            expectedAccountID: "account-a",
+            playbackID: "partial-playback",
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertTrue(partialStartResult)
+        XCTAssertTrue(TraktHistoryService.ownsPlayback(
+            accountID: "account-a",
+            profileId: profile.id,
+            playbackID: "partial-playback"
+        ))
+        mock.resetPlaybackPaths()
+        let partialPauseResult = await TraktProgressService.reportPlayback(
+            meta: movie,
+            position: 300,
+            duration: 1_200,
+            season: nil,
+            episode: nil,
+            action: .pause,
+            store: profile.store,
+            sourceOverride: .trakt,
+            expectedAccountID: "account-a",
+            playbackID: "partial-playback",
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertTrue(partialPauseResult)
+        XCTAssertTrue(mock.paths.contains("POST /scrobble/pause"))
+        XCTAssertFalse(mock.paths.contains("POST /scrobble/stop"))
+        XCTAssertFalse(mock.paths.contains(where: { $0.hasPrefix("DELETE /sync/playback/") }))
+    }
+
+    func testFallbackEpisodeHistoryCountsDistinctHistoryIDs() {
+        let series = NuvioMeta(id: "tmdb:42", name: "Repeated Episode", imdbId: "tt2042", type: "series")
+        let earlier = Date(timeIntervalSince1970: 1_800_000_000)
+        let later = earlier.addingTimeInterval(120)
+        func row(_ watchedAt: Date) -> WatchedStoreItem {
+            WatchedStoreItem(meta: series, watchedAt: watchedAt, season: 2, episode: 3)
+        }
+
+        let aggregate = TraktHistoryService.aggregateFallbackEpisodeHistory([
+            .init(historyID: 100, item: row(earlier)),
+            .init(historyID: 100, item: row(earlier)),
+            .init(historyID: 101, item: row(later))
+        ])
+        XCTAssertEqual(aggregate.count, 1)
+        XCTAssertEqual(aggregate.first?.watchCountsBySource[TraktWatchProgressSource.trakt.rawValue], 2)
+        XCTAssertEqual(aggregate.first?.watchedAt, later)
+    }
+
+    /// A finished playback Trakt has no id for stopped the queue for good, ahead of every
+    /// later one, and an add-on's prefix ("cotonet:tt…") hid the IMDb id of the next.
+    @MainActor
+    func testCompletionBehindOneTraktCannotIdentifyIsSentByItsPrefixedIMDbID() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        let unknown = NuvioMeta(id: "kitsu:4242", name: "Unknown To Trakt", type: "movie", year: 2026)
+        let prefixed = NuvioMeta(id: "cotonet:tt7654321", name: "Prefixed Movie", type: "movie", year: 2026)
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            unknown, completionID: "unknown-completion", source: .trakt, completionAccounts: accounts
+        ))
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            prefixed, completionID: "prefixed-completion", source: .trakt, completionAccounts: accounts
+        ))
+        let prefixedEvent = try XCTUnwrap(
+            WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id)
+                .first { $0.meta.id == prefixed.id }
+        )
+
+        let mock = TraktQueueDrainMock(
+            watchedAt: TraktHistoryService.completionMinuteTimestamp(prefixedEvent.watchedAt)
+        )
+        let session = makeQueueDrainSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertTrue(flushed)
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
+        XCTAssertEqual(mock.postedIMDbIDs, ["tt7654321"])
+    }
+
+    /// The same for marks made by hand, such as Mark as watched.
+    @MainActor
+    func testMarkBehindOneTraktCannotIdentifyIsSentByItsPrefixedIMDbID() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let unknown = NuvioMeta(id: "kitsu:4243", name: "Unknown Show", type: "series")
+        let prefixed = NuvioMeta(id: "ptgdrive:tt7654322", name: "Prefixed Show", type: "series")
+        XCTAssertTrue(WatchedStore.markWatched(unknown, season: 1, episode: 1))
+        XCTAssertTrue(WatchedStore.markWatched(prefixed, season: 1, episode: 2))
+
+        let mock = TraktQueueDrainMock(watchedAt: "")
+        let session = makeQueueDrainSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertTrue(flushed)
+        XCTAssertTrue(WatchedStore.pendingProviderMutations(provider: .trakt, profileId: profile.id).isEmpty)
+        XCTAssertEqual(mock.postedIMDbIDs, ["tt7654322"])
+    }
+
+    /// Home reloads Trakt's Continue Watching once a drain has sent writes, as after a direct
+    /// history write. Before, it caught up only on the next launch. A drain that sends nothing
+    /// asks for no reload, so the sync a reload starts doesn't set off another one.
+    @MainActor
+    func testDrainThatSendsAWriteReloadsContinueWatchingAndAnEmptyOneDoesNot() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        XCTAssertTrue(WatchedStore.markWatched(
+            NuvioMeta(id: "tt7654323", name: "Plain Show", type: "series"),
+            season: 1,
+            episode: 3
+        ))
+        let mock = TraktQueueDrainMock(watchedAt: "")
+        let session = makeQueueDrainSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+        // The mark posts its own notifications; let those go out before counting.
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let reloads = RequestCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: TraktSettingsStore.continueWatchingChangedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in reloads.increment() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let sent = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertTrue(sent)
+        XCTAssertEqual(mock.postedIMDbIDs, ["tt7654323"])
+        XCTAssertGreaterThanOrEqual(reloads.value, 1)
+
+        let afterSending = reloads.value
+        let nothingLeft = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertTrue(nothingLeft)
+        XCTAssertEqual(reloads.value, afterSending, "a drain that sends nothing asks for no reload")
+    }
+
+    private func makeQueueDrainSession(mock: TraktQueueDrainMock) -> URLSession {
+        TraktHistoryURLProtocolStub.handler = { try mock.handle($0) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    @MainActor
+    private func activateTraktProfile(slug: String) -> TestProfile {
+        let previousProfileID = ProfileSettings.activeProfileID
+        let previousProfileIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        let previousWatchedProfileID = WatchedStore.activeProfileId
+        let id = "trakt-completion-\(UUID().uuidString)"
+        erasePlaybackTestProfileSettings(id)
+        ProfileSettings.setActiveProfile(id, isPrimary: false)
+        WatchedStore.setActiveProfile(id)
+        let store = ProfileSettings.current
+        store.set("test-trakt-client", forKey: SettingsKey.traktClientID)
+        TraktAuthStore.saveToken(
+            TraktTokenResponse(
+                accessToken: "test-access-token",
+                tokenType: "bearer",
+                expiresIn: 3_600,
+                refreshToken: "test-refresh-token",
+                createdAt: Int(Date().timeIntervalSince1970)
+            ),
+            clientID: "test-trakt-client",
+            store: store,
+            isNewLogin: true
+        )
+        TraktAuthStore.saveUser(username: slug, slug: slug, store: store)
+        return TestProfile(
+            id: id,
+            store: store,
+            previousProfileID: previousProfileID,
+            previousProfileIsPrimary: previousProfileIsPrimary,
+            previousWatchedProfileID: previousWatchedProfileID
+        )
+    }
+
+    @MainActor
+    private func restore(_ profile: TestProfile) {
+        WatchedStore.eraseProfile(profile.id)
+        WatchedStore.setActiveProfile(profile.previousWatchedProfileID)
+        if let previous = profile.previousProfileID {
+            ProfileSettings.setActiveProfile(previous, isPrimary: profile.previousProfileIsPrimary)
+        } else {
+            ProfileSettings.clearActiveProfile()
+        }
+        erasePlaybackTestProfileSettings(profile.id)
+    }
+
+    private func makeTraktSession(mock: TraktCompletionHistoryMock) -> URLSession {
+        TraktHistoryURLProtocolStub.handler = { try mock.handle($0) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    private struct TestProfile {
+        let id: String
+        let store: UserDefaults
+        let previousProfileID: String?
+        let previousProfileIsPrimary: Bool
+        let previousWatchedProfileID: String?
+    }
+}
+
+final class CatalogWatchedPolicyTests: XCTestCase {
+    func testSeriesIsWatchedWhenEveryAiredRegularEpisodeIsWatched() {
+        let videos = [
+            episode(season: 0, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 2, released: "2000-01-02"),
+            episode(season: 1, episode: 3, released: "2999-01-01"),
+        ]
+
+        XCTAssertTrue(
+            CatalogWatchedPolicy.hasWatchedAllAiredEpisodes(
+                videos: videos,
+                watchedEpisodeKeys: ["1:1", "1:2"]
+            )
+        )
+    }
+
+    func testSeriesIsNotWatchedWhenAnAiredEpisodeIsMissing() {
+        let videos = [
+            episode(season: 1, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 2, released: "2000-01-02"),
+        ]
+
+        XCTAssertFalse(
+            CatalogWatchedPolicy.hasWatchedAllAiredEpisodes(
+                videos: videos,
+                watchedEpisodeKeys: ["1:1"]
+            )
+        )
+    }
+
+    private func episode(season: Int, episode: Int, released: String) -> NuvioVideo {
+        NuvioVideo(
+            id: "test:\(season):\(episode)",
+            title: "Episode \(episode)",
+            season: season,
+            episode: episode,
+            thumbnail: nil,
+            overview: nil,
+            released: released,
+            rating: nil
+        )
+    }
+}
+
+final class WatchedEpisodeSummaryTests: XCTestCase {
+    func testCountsOnlyAiredRegularEpisodes() {
+        let videos = [
+            episode(season: 0, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 2, released: "2000-01-02"),
+            episode(season: 1, episode: 3, released: "2999-01-01"),
+            episode(season: 2, episode: 1, released: "2000-02-01"),
+        ]
+
+        guard let summary = WatchedEpisodeSummary.make(
+            videos: videos,
+            watchedEpisodeKeys: ["1:1", "2:1"]
+        ) else {
+            XCTFail("Expected an aired episode summary")
+            return
+        }
+
+        XCTAssertEqual(summary.watchedCount, 2)
+        XCTAssertEqual(summary.totalCount, 3)
+        XCTAssertEqual(summary.progress, 2.0 / 3.0, accuracy: 0.0001)
+    }
+
+    func testReturnsNilWhenThereAreNoAiredRegularEpisodes() {
+        let videos = [
+            episode(season: 0, episode: 1, released: "2000-01-01"),
+            episode(season: 1, episode: 1, released: "2999-01-01"),
+        ]
+
+        XCTAssertNil(
+            WatchedEpisodeSummary.make(
+                videos: videos,
+                watchedEpisodeKeys: ["1:1"]
+            )
+        )
+    }
+
+    private func episode(season: Int, episode: Int, released: String) -> NuvioVideo {
+        NuvioVideo(
+            id: "summary:\(season):\(episode)",
+            title: "Episode \(episode)",
+            season: season,
+            episode: episode,
+            thumbnail: nil,
+            overview: nil,
+            released: released,
+            rating: nil
+        )
+    }
+}
+
+final class TraktWatchedHistoryPaginationTests: XCTestCase {
+    func testShortNonEmptyPageWithoutHeaderStillContinues() {
+        XCTAssertTrue(
+            TraktWatchedHistoryPagination.shouldFetchNextPage(
+                page: 1,
+                itemCount: 7,
+                pageCount: nil
+            )
+        )
+    }
+
+    func testEmptyPageStopsPagination() {
+        XCTAssertFalse(
+            TraktWatchedHistoryPagination.shouldFetchNextPage(
+                page: 2,
+                itemCount: 0,
+                pageCount: nil
+            )
+        )
+    }
+
+    func testPageCountAndMaximumPageStopPagination() {
+        XCTAssertFalse(
+            TraktWatchedHistoryPagination.shouldFetchNextPage(
+                page: 3,
+                itemCount: 250,
+                pageCount: 3
+            )
+        )
+        XCTAssertFalse(
+            TraktWatchedHistoryPagination.shouldFetchNextPage(
+                page: TraktWatchedHistoryPagination.maxPages,
+                itemCount: 250,
+                pageCount: nil
+            )
+        )
+    }
+
+    func testReadsPaginationHeader() {
+        XCTAssertEqual(
+            TraktWatchedHistoryPagination.pageCount(
+                from: ["x-pagination-page-count": "4, 4"]
+            ),
+            4
+        )
+    }
+}
+
+final class WholeSeriesWatchedTests: XCTestCase {
+    private let profileId = "whole-series-watched-tests"
+
+    override func setUp() {
+        super.setUp()
+        WatchedStore.setActiveProfile(profileId)
+        WatchedStore.eraseProfile(profileId)
+    }
+
+    override func tearDown() {
+        WatchedStore.eraseProfile(profileId)
+        super.tearDown()
+    }
+
+    func testMarkingSeriesMarksOnlyAiredRegularEpisodes() {
+        let meta = NuvioMeta(
+            id: "tt-whole-series",
+            name: "Whole Series",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-whole-series",
+            tmdbId: nil,
+            type: "series",
+            year: 2020,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            videos: [
+                episode(season: 0, episode: 1, released: "2000-01-01"),
+                episode(season: 1, episode: 1, released: "2000-01-01"),
+                episode(season: 1, episode: 2, released: "2999-01-01"),
+                episode(season: 2, episode: 1, released: "2000-01-01")
+            ]
+        )
+
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 0, episode: 1))
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 1, episode: 2))
+        XCTAssertTrue(WatchedStore.toggle(meta: meta))
+
+        let rows = WatchedStore.items().filter { WatchedStore.sameContent($0.meta, meta) }
+        let keys = Set(rows.map { row in
+            guard let season = row.season, let episode = row.episode else { return "title" }
+            return "\(season):\(episode)"
+        })
+        XCTAssertEqual(keys, ["title", "0:1", "1:1", "1:2", "2:1"])
+
+        XCTAssertFalse(WatchedStore.toggle(meta: meta))
+        let remainingRows = WatchedStore.items().filter { WatchedStore.sameContent($0.meta, meta) }
+        let remainingKeys = Set(remainingRows.map { row in
+            guard let season = row.season, let episode = row.episode else { return "title" }
+            return "\(season):\(episode)"
+        })
+        XCTAssertEqual(remainingKeys, ["0:1", "1:2"])
+    }
+
+    func testMarkingFinalSeasonCreatesPortraitSeriesMarker() {
+        let meta = NuvioMeta(
+            id: "tt-season-marker",
+            name: "Season Marker Series",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-season-marker",
+            tmdbId: nil,
+            type: "series",
+            year: 2020,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            videos: [
+                episode(season: 0, episode: 1, released: "2000-01-01"),
+                episode(season: 1, episode: 1, released: "2000-01-01"),
+                episode(season: 1, episode: 2, released: "2000-01-02"),
+                episode(season: 1, episode: 3, released: "2999-01-01")
+            ]
+        )
+
+        XCTAssertTrue(
+            WatchedStore.setSeasonWatched(
+                meta: meta,
+                season: 1,
+                episodes: [1, 2],
+                isWatched: true
+            )
+        )
+        XCTAssertTrue(WatchedStore.containsCatalogTitle(meta: meta))
+
+        XCTAssertTrue(
+            WatchedStore.setSeasonWatched(
+                meta: meta,
+                season: 1,
+                episodes: [1],
+                isWatched: false
+            )
+        )
+        XCTAssertFalse(WatchedStore.containsCatalogTitle(meta: meta))
+    }
+
+    func testMarkWatchedUpToSingleSeason() {
+        let meta = NuvioMeta(
+            id: "tt-single-season-upto",
+            name: "Single Season Show",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-single-season-upto",
+            tmdbId: nil,
+            type: "series",
+            year: 2020,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            language: nil,
+            released: nil,
+            status: nil,
+            videos: (1...10).map { ep in
+                episode(season: 1, episode: ep, released: "2020-01-01")
+            },
+            trailerYtIds: nil,
+            externalRatings: nil,
+            posterShape: nil
+        )
+
+        XCTAssertTrue(WatchedStore.markWatchedUpTo(meta: meta, season: 1, episode: 8))
+
+        for ep in 1...8 {
+            XCTAssertTrue(
+                WatchedStore.containsEpisode(meta: meta, season: 1, episode: ep),
+                "Episode \(ep) should be marked as watched"
+            )
+        }
+        for ep in 9...10 {
+            XCTAssertFalse(
+                WatchedStore.containsEpisode(meta: meta, season: 1, episode: ep),
+                "Episode \(ep) should not be marked as watched"
+            )
+        }
+        XCTAssertFalse(WatchedStore.containsCatalogTitle(meta: meta))
+    }
+
+    func testMarkWatchedUpToMultipleSeasons() {
+        let meta = NuvioMeta(
+            id: "tt-multi-season-upto",
+            name: "Multi Season Show",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-multi-season-upto",
+            tmdbId: nil,
+            type: "series",
+            year: 2020,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            language: nil,
+            released: nil,
+            status: nil,
+            videos: [
+                (1...5).map { episode(season: 1, episode: $0, released: "2020-01-01") },
+                (1...5).map { episode(season: 2, episode: $0, released: "2021-01-01") },
+                (1...5).map { episode(season: 3, episode: $0, released: "2022-01-01") }
+            ].flatMap { $0 },
+            trailerYtIds: nil,
+            externalRatings: nil,
+            posterShape: nil
+        )
+
+        XCTAssertTrue(WatchedStore.markWatchedUpTo(meta: meta, season: 2, episode: 3))
+
+        // Season 1: all 5 episodes should be watched
+        for ep in 1...5 {
+            XCTAssertTrue(
+                WatchedStore.containsEpisode(meta: meta, season: 1, episode: ep),
+                "S1E\(ep) should be marked as watched"
+            )
+        }
+        // Season 2: 1...3 watched, 4...5 unwatched
+        for ep in 1...3 {
+            XCTAssertTrue(
+                WatchedStore.containsEpisode(meta: meta, season: 2, episode: ep),
+                "S2E\(ep) should be marked as watched"
+            )
+        }
+        for ep in 4...5 {
+            XCTAssertFalse(
+                WatchedStore.containsEpisode(meta: meta, season: 2, episode: ep),
+                "S2E\(ep) should not be marked as watched"
+            )
+        }
+        // Season 3: all unwatched
+        for ep in 1...5 {
+            XCTAssertFalse(
+                WatchedStore.containsEpisode(meta: meta, season: 3, episode: ep),
+                "S3E\(ep) should not be marked as watched"
+            )
+        }
+    }
+
+    func testMarkWatchedUpToFinaleMarksWholeSeries() {
+        let meta = NuvioMeta(
+            id: "tt-finale-upto",
+            name: "Finale Show",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-finale-upto",
+            tmdbId: nil,
+            type: "series",
+            year: 2020,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            language: nil,
+            released: nil,
+            status: nil,
+            videos: [
+                episode(season: 1, episode: 1, released: "2020-01-01"),
+                episode(season: 1, episode: 2, released: "2020-01-02"),
+                episode(season: 2, episode: 1, released: "2021-01-01"),
+                episode(season: 2, episode: 2, released: "2021-01-02")
+            ],
+            trailerYtIds: nil,
+            externalRatings: nil,
+            posterShape: nil
+        )
+
+        XCTAssertTrue(WatchedStore.markWatchedUpTo(meta: meta, season: 2, episode: 2))
+        XCTAssertTrue(WatchedStore.containsCatalogTitle(meta: meta))
+    }
+
+    private func episode(season: Int, episode: Int, released: String) -> NuvioVideo {
+        NuvioVideo(
+            id: "test:\(season):\(episode)",
+            title: "Episode \(episode)",
+            season: season,
+            episode: episode,
+            thumbnail: nil,
+            overview: nil,
+            released: released,
+            rating: nil
+        )
+    }
+}
+
+final class WatchedIdentityPolicyTests: XCTestCase {
+    /// A mark belongs to the backend that was selected when it was made, and
+    /// only that backend confirms it on a pull. Switching the selected source
+    /// used to keep showing it, because every read saw the shared local union —
+    /// a title watched only in Nuvio Sync kept its checkmark under Simkl, which
+    /// neither account agreed with.
+    func testAMarkIsOnlyVisibleUnderTheSourceThatHasIt() {
+        let movie = makeMeta(id: "tt15047880", imdbId: "tt15047880", tmdbId: nil)
+        let nuvioOnly = WatchedStoreItem(
+            meta: movie,
+            watchedAt: Date(),
+            sources: [TraktWatchProgressSource.nuvioSync.rawValue]
+        )
+
+        XCTAssertTrue(nuvioOnly.isVisible(under: .nuvioSync))
+        XCTAssertFalse(nuvioOnly.isVisible(under: .simkl))
+        XCTAssertFalse(nuvioOnly.isVisible(under: .trakt))
+    }
+
+    /// The same title can genuinely be watched in two places, so attribution is
+    /// a set — and collapsing duplicates has to union it rather than let the
+    /// newer row's attribution erase the older one's.
+    func testAttributionAccumulatesAcrossBackends() {
+        let movie = makeMeta(id: "tt0816692", imdbId: "tt0816692", tmdbId: nil)
+        let older = WatchedStoreItem(
+            meta: movie,
+            watchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sources: [TraktWatchProgressSource.nuvioSync.rawValue]
+        )
+        let newer = WatchedStoreItem(
+            meta: movie,
+            watchedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            sources: [TraktWatchProgressSource.simkl.rawValue]
+        )
+
+        let merged = WatchedStore.mergedByIdentity([older, newer])
+
+        XCTAssertEqual(merged.count, 1)
+        let row = try? XCTUnwrap(merged.first)
+        XCTAssertEqual(row?.watchedAt, newer.watchedAt, "newest row still wins on timing")
+        XCTAssertTrue(row?.isVisible(under: .nuvioSync) ?? false)
+        XCTAssertTrue(row?.isVisible(under: .simkl) ?? false)
+    }
+
+    /// Rows written before attribution existed carry an empty set. They stay
+    /// visible everywhere until the migration backfills them, so an upgrade
+    /// never blanks a user's checkmarks.
+    func testUnattributedLegacyRowsStayVisibleUnderEverySource() {
+        let legacy = WatchedStoreItem(
+            meta: makeMeta(id: "tt0110912", imdbId: "tt0110912", tmdbId: nil),
+            watchedAt: Date()
+        )
+
+        XCTAssertTrue(legacy.sources.isEmpty)
+        for source in [TraktWatchProgressSource.nuvioSync, .simkl, .trakt] {
+            XCTAssertTrue(legacy.isVisible(under: source))
+        }
+    }
+
+    func testMatchesCatalogAndTraktItemsAcrossIMDbAndTMDBAliases() {
+        let catalog = makeMeta(id: "tmdb:94997", imdbId: "tt11198330", tmdbId: 94997)
+        let trakt = makeMeta(id: "tt11198330", imdbId: "tt11198330", tmdbId: 94997)
+
+        XCTAssertTrue(WatchedStore.sameContent(catalog, trakt))
+    }
+
+    func testCatalogSeriesTitleFallbackMatchesProviderLocalAndCanonicalIDs() {
+        let catalog = makeMeta(
+            id: "provider:reacher", imdbId: nil, tmdbId: nil, name: "Reacher", year: 2022
+        )
+        let history = makeMeta(
+            id: "tt9288030", imdbId: "tt9288030", tmdbId: 108978, name: "Reacher", year: 2022
+        )
+
+        XCTAssertTrue(WatchedStore.sameCatalogSeriesTitle(catalog, history))
+    }
+
+    func testCatalogSeriesTitleFallbackRejectsDifferentReleaseYears() {
+        let original = makeMeta(
+            id: "provider:show", imdbId: nil, tmdbId: nil, name: "The Show", year: 1999
+        )
+        let remake = makeMeta(
+            id: "tt-remake", imdbId: "tt-remake", tmdbId: nil, name: "The Show", year: 2024
+        )
+
+        XCTAssertFalse(WatchedStore.sameCatalogSeriesTitle(original, remake))
+    }
+
+    func testDoesNotMatchDifferentTitlesThatShareAType() {
+        let first = makeMeta(id: "tmdb:1", imdbId: nil, tmdbId: 1)
+        let second = makeMeta(id: "tmdb:2", imdbId: nil, tmdbId: 2)
+
+        XCTAssertFalse(WatchedStore.sameContent(first, second))
+    }
+
+    func testTraktSnapshotDoesNotDeleteWholeSeriesMarker() {
+        let series = makeMeta(id: "tt11198330", imdbId: "tt11198330", tmdbId: 94997)
+        let wholeSeries = WatchedStoreItem(meta: series, watchedAt: Date())
+        let episode = WatchedStoreItem(meta: series, watchedAt: Date(), season: 3, episode: 4)
+        let movie = WatchedStoreItem(
+            meta: makeMeta(id: "tt0133093", imdbId: "tt0133093", tmdbId: 603, type: "movie"),
+            watchedAt: Date()
+        )
+
+        XCTAssertFalse(WatchedStore.isRepresentedByTraktSnapshot(wholeSeries))
+        XCTAssertTrue(WatchedStore.isRepresentedByTraktSnapshot(episode))
+        XCTAssertTrue(WatchedStore.isRepresentedByTraktSnapshot(movie))
+    }
+
+    func testLargeHistoryMergeCompletesWithinWatchdogBudget() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        var items = (0..<10_000).map { index in
+            WatchedStoreItem(
+                meta: makeMeta(id: "tmdb:\(index)", imdbId: nil, tmdbId: index, type: "movie"),
+                watchedAt: baseDate.addingTimeInterval(Double(index))
+            )
+        }
+        let replacementDate = baseDate.addingTimeInterval(20_000)
+        items.append(
+            WatchedStoreItem(
+                meta: makeMeta(id: "tt0133093", imdbId: "tt0133093", tmdbId: 603, type: "movie"),
+                watchedAt: replacementDate
+            )
+        )
+
+        let startedAt = Date()
+        let merged = WatchedStore.mergedByIdentity(items)
+        let elapsed = Date().timeIntervalSince(startedAt)
+
+        XCTAssertEqual(merged.count, 10_000)
+        XCTAssertEqual(merged.first?.watchedAt, replacementDate)
+        XCTAssertLessThan(elapsed, 5, "History merge must stay below tvOS's 10-second watchdog window")
+    }
+
+    private func makeMeta(
+        id: String,
+        imdbId: String?,
+        tmdbId: Int?,
+        type: String = "series",
+        name: String = "Test",
+        year: Int? = nil
+    ) -> NuvioMeta {
+        NuvioMeta(
+            id: id,
+            name: name,
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: imdbId,
+            tmdbId: tmdbId,
+            type: type,
+            year: year,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil
+        )
+    }
+}
+
+final class WatchedSourceReconciliationTests: XCTestCase {
+    private let profileId = "watched-source-reconciliation-tests"
+
+    override func setUp() {
+        super.setUp()
+        WatchedStore.setActiveProfile(profileId)
+        WatchedStore.eraseProfile(profileId)
+    }
+
+    override func tearDown() {
+        WatchedStore.eraseProfile(profileId)
+        super.tearDown()
+    }
+
+    func testTraktAbsencePreservesTheSameEpisodeOwnedByNuvioSync() {
+        let item = watchedEpisode(sources: [.nuvioSync, .trakt])
+        XCTAssertTrue(WatchedStore.mergeRemote([item], confirmsTombstoneDeletions: false))
+
+        XCTAssertTrue(
+            WatchedStore.reconcileTraktSnapshot([], syncStartedAt: Date().addingTimeInterval(1))
+        )
+
+        XCTAssertEqual(
+            WatchedStore.items().first?.sources,
+            Set([TraktWatchProgressSource.nuvioSync.rawValue])
+        )
+    }
+
+    func testTraktAbsenceRemovesAnEpisodeOwnedOnlyByTrakt() {
+        let item = watchedEpisode(sources: [.trakt])
+        XCTAssertTrue(WatchedStore.mergeRemote([item], confirmsTombstoneDeletions: false))
+
+        XCTAssertTrue(
+            WatchedStore.reconcileTraktSnapshot([], syncStartedAt: Date().addingTimeInterval(1))
+        )
+
+        XCTAssertTrue(WatchedStore.items().isEmpty)
+        XCTAssertTrue(WatchedStore.tombstones().isEmpty)
+    }
+
+    func testSimklAbsencePreservesTheSameEpisodeOwnedByNuvioSync() {
+        let merged = watchedEpisode(sources: [.nuvioSync, .simkl])
+        let previousSimkl = watchedEpisode(sources: [.simkl])
+        XCTAssertTrue(WatchedStore.mergeRemote([merged], confirmsTombstoneDeletions: false))
+
+        XCTAssertTrue(
+            WatchedStore.reconcileSimklSnapshot(
+                [],
+                previousRemoteItems: [previousSimkl],
+                syncStartedAt: Date().addingTimeInterval(1)
+            )
+        )
+
+        XCTAssertEqual(
+            WatchedStore.items().first?.sources,
+            Set([TraktWatchProgressSource.nuvioSync.rawValue])
+        )
+    }
+
+    func testNuvioAbsenceRemovesAnEpisodeOwnedOnlyByNuvioSync() {
+        let item = watchedEpisode(sources: [.nuvioSync])
+        XCTAssertTrue(WatchedStore.mergeRemote([item], confirmsTombstoneDeletions: false))
+
+        XCTAssertTrue(
+            WatchedStore.reconcileNuvioSnapshot([], syncStartedAt: Date().addingTimeInterval(1))
+        )
+
+        XCTAssertTrue(WatchedStore.items().isEmpty)
+        XCTAssertTrue(WatchedStore.tombstones().isEmpty)
+    }
+
+    func testNuvioAbsencePreservesTheSameEpisodeOwnedByTrakt() {
+        let item = watchedEpisode(sources: [.nuvioSync, .trakt])
+        XCTAssertTrue(WatchedStore.mergeRemote([item], confirmsTombstoneDeletions: false))
+
+        XCTAssertTrue(
+            WatchedStore.reconcileNuvioSnapshot([], syncStartedAt: Date().addingTimeInterval(1))
+        )
+
+        XCTAssertEqual(
+            WatchedStore.items().first?.sources,
+            Set([TraktWatchProgressSource.trakt.rawValue])
+        )
+    }
+
+    func testNuvioReconcilePreservesLocalMarksCreatedAfterSyncStarted() {
+        let item = watchedEpisode(sources: [.nuvioSync])
+        XCTAssertTrue(WatchedStore.mergeRemote([item], confirmsTombstoneDeletions: false))
+
+        // sync started in the past, item marked more recently
+        XCTAssertTrue(
+            WatchedStore.reconcileNuvioSnapshot([], syncStartedAt: item.watchedAt.addingTimeInterval(-10))
+        )
+
+        XCTAssertFalse(WatchedStore.items().isEmpty)
+    }
+
+    private func watchedEpisode(
+        sources: Set<TraktWatchProgressSource>
+    ) -> WatchedStoreItem {
+        WatchedStoreItem(
+            meta: NuvioMeta(
+                id: "tt9288030",
+                name: "Reacher",
+                description: nil,
+                posterUrl: nil,
+                backgroundUrl: nil,
+                logoUrl: nil,
+                imdbId: "tt9288030",
+                tmdbId: 108978,
+                type: "series",
+                year: 2022,
+                genres: nil,
+                rating: nil,
+                releaseInfo: "2022",
+                runtime: nil,
+                cast: nil,
+                director: nil,
+                writer: nil,
+                certification: nil,
+                country: nil,
+                released: nil
+            ),
+            watchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            season: 1,
+            episode: 1,
+            sources: Set(sources.map(\.rawValue))
+        )
+    }
+}
+
+final class EpisodeResumeIsolationTests: XCTestCase {
+    private let profileId = "episode-resume-isolation-tests"
+
+    override func setUp() {
+        super.setUp()
+        ContinueWatchingStore.setActiveProfile(profileId)
+        WatchedStore.setActiveProfile(profileId)
+        WatchProgressLedger.setActiveProfile(profileId)
+        // Scoped: these suites run inside the app's own container, so a
+        // directory-wide erase would take a real install's history with it.
+        ContinueWatchingStore.eraseProfile(profileId)
+        WatchedStore.eraseProfile(profileId)
+        WatchProgressLedger.eraseProfile(profileId)
+    }
+
+    override func tearDown() {
+        ContinueWatchingStore.eraseProfile(profileId)
+        WatchedStore.eraseProfile(profileId)
+        WatchProgressLedger.eraseProfile(profileId)
+        super.tearDown()
+    }
+
+    @MainActor
+    func testManuallyWatchedEpisodeSeedsASeasonRolloverAlert() {
+        let meta = makeSeries()
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 1, episode: 2))
+
+        let seed = ContinueWatchingBuilder.watchedHistorySeeds().first
+        XCTAssertEqual(seed?.season, 1)
+        XCTAssertEqual(seed?.episode, 2)
+
+        let day = Calendar.current.dateComponents(
+            in: TimeZone.current,
+            from: Date()
+        )
+        let today = String(
+            format: "%04d-%02d-%02d",
+            day.year ?? 2026,
+            day.month ?? 1,
+            day.day ?? 1
+        )
+        let returning = NuvioMeta(
+            id: meta.id,
+            name: meta.name,
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: meta.imdbId,
+            tmdbId: meta.tmdbId,
+            type: "series",
+            year: meta.year,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            videos: [
+                NuvioVideo(
+                    id: "tt-test:2:1",
+                    title: "Return",
+                    season: 2,
+                    episode: 1,
+                    thumbnail: nil,
+                    overview: nil,
+                    released: today,
+                    rating: nil
+                )
+            ]
+        )
+        let item = ContinueWatchingItem(
+            meta: returning,
+            streamUrl: "",
+            position: 1,
+            duration: 1_800,
+            lastWatchedAt: seed?.lastWatchedAt ?? Date(),
+            season: 2,
+            episode: 1,
+            released: today,
+            isUpNext: true,
+            upNextSeedSeason: seed?.season
+        )
+        XCTAssertEqual(item.upNextBadgeText, "AIRS TODAY")
+    }
+
+    func testEachEpisodeKeepsItsOwnResumePoint() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e02.mkv",
+            position: 480,
+            duration: 3_000,
+            season: 1,
+            episode: 2,
+            episodeId: "tt-test:1:2"
+        )
+
+        XCTAssertEqual(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 1, episodeId: "tt-test:1:1"
+            ),
+            360
+        )
+        XCTAssertEqual(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 2, episodeId: "tt-test:1:2"
+            ),
+            480
+        )
+        XCTAssertNil(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 3, episodeId: "tt-test:1:3"
+            )
+        )
+    }
+
+    func testWatchedEpisodeDoesNotResumeOlderProgress() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 1, episode: 1))
+
+        XCTAssertNil(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 1, episodeId: "tt-test:1:1"
+            )
+        )
+    }
+
+    /// Marking an episode watched by hand has to settle the raw ledger as well
+    /// as the rendered row: Continue Watching is rebuilt from the ledger, so a
+    /// row left in progress there puts the episode's progress bar straight back
+    /// on the next Home load or sync pull.
+    func testWatchedEpisodeClearsTheLedgerRowBehindTheProgressBar() throws {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+        XCTAssertEqual(
+            WatchProgressLedger.continueWatchingCandidates().first?.progressKey,
+            "tt-test_s1e1"
+        )
+
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 1, episode: 1))
+
+        XCTAssertTrue(WatchProgressLedger.continueWatchingCandidates().isEmpty)
+        let record = try XCTUnwrap(
+            WatchProgressLedger.record(contentId: meta.id, season: 1, episode: 1)
+        )
+        XCTAssertTrue(WatchProgressLedger.isComplete(record))
+        // Completed rather than deleted, so it still seeds the next episode's
+        // Next Up card exactly as watching it through would have.
+        XCTAssertEqual(WatchProgressLedger.upNextSeeds().first?.progressKey, "tt-test_s1e1")
+    }
+
+    /// A mark on one episode must not retire another episode's progress.
+    func testWatchedEpisodeLeavesOtherEpisodesInProgress() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e02.mkv",
+            position: 480,
+            duration: 3_000,
+            season: 1,
+            episode: 2,
+            episodeId: "tt-test:1:2"
+        )
+
+        XCTAssertTrue(WatchedStore.markWatched(meta, season: 1, episode: 1))
+
+        XCTAssertEqual(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 2, episodeId: "tt-test:1:2"
+            ),
+            480
+        )
+        XCTAssertEqual(
+            WatchProgressLedger.continueWatchingCandidates().first?.progressKey,
+            "tt-test_s1e2"
+        )
+    }
+
+    func testOlderRemoteProgressCannotOverwriteNewerEpisodeResume() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+        let staleRemote = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 120,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -3_600)
+        )
+
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([staleRemote]))
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-test_s1e1")?.position, 360)
+        XCTAssertEqual(
+            ContinueWatchingStore.resumePosition(
+                for: meta, season: 1, episode: 1, episodeId: "tt-test:1:1"
+            ),
+            360
+        )
+    }
+
+    /// A finished episode must stay in the ledger: it is the seed that produces
+    /// the next episode's Next Up card here and on every other device.
+    func testFinishedEpisodeStaysInLedgerAfterLeavingContinueWatching() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 2_990,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+
+        XCTAssertTrue(ContinueWatchingStore.items().isEmpty, "a finished episode should not render")
+        let record = WatchProgressLedger.record(forKey: "tt-test_s1e1")
+        XCTAssertNotNil(record, "a finished episode must remain a Next Up seed")
+        XCTAssertEqual(WatchProgressLedger.upNextSeeds().first?.progressKey, "tt-test_s1e1")
+    }
+
+    func testUpNextCanFollowFurthestEpisodeOrMostRecentRewatch() {
+        let now = Date()
+        let furthest = WatchProgressRecord(
+            progressKey: "tt-test_s3e5",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:3:5",
+            season: 3,
+            episode: 5,
+            position: 3_000,
+            duration: 3_000,
+            lastWatchedAt: now.addingTimeInterval(-86_400)
+        )
+        let recentRewatch = WatchProgressRecord(
+            progressKey: "tt-test_s1e2",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:2",
+            season: 1,
+            episode: 2,
+            position: 3_000,
+            duration: 3_000,
+            lastWatchedAt: now
+        )
+
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([furthest, recentRewatch]))
+        XCTAssertEqual(
+            WatchProgressLedger.upNextSeeds(preferFurthestEpisode: true).first?.progressKey,
+            furthest.progressKey
+        )
+        XCTAssertEqual(
+            WatchProgressLedger.upNextSeeds(preferFurthestEpisode: false).first?.progressKey,
+            recentRewatch.progressKey
+        )
+    }
+
+    /// Rows the phone stores without a runtime used to be discarded here, which
+    /// is what made recently watched titles disappear from this device.
+    func testRemoteRowWithoutDurationSurvivesAndRendersAsResumable() {
+        let remote = WatchProgressRecord(
+            progressKey: "tt-no-duration",
+            contentId: "tt-no-duration",
+            contentType: "movie",
+            videoId: "tt-no-duration",
+            season: nil,
+            episode: nil,
+            position: 600,
+            duration: 0,
+            lastWatchedAt: Date()
+        )
+
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([remote]))
+        XCTAssertEqual(WatchProgressLedger.records().count, 1)
+        XCTAssertFalse(WatchProgressLedger.isComplete(remote))
+        XCTAssertEqual(
+            WatchProgressLedger.continueWatchingCandidates().first?.progressKey,
+            "tt-no-duration"
+        )
+    }
+
+    /// Completing during the credits must retire the episode, not leave it as
+    /// resume progress. The ending marker fires below the 90% the ledger treats
+    /// as finished, so recording the literal position left the row showing
+    /// "8m left" forever and never produced a Next Up seed.
+    func testCompletingDuringCreditsSeedsTheNextEpisode() {
+        let meta = makeSeries()
+        // Where a user typically is when the ending marker fires: past the story,
+        // still short of the completion threshold.
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e02.mkv",
+            position: 2_600,
+            duration: 3_000,
+            season: 1,
+            episode: 2,
+            episodeId: "tt-test:1:2"
+        )
+        XCTAssertTrue(
+            WatchProgressLedger.upNextSeeds().isEmpty,
+            "87% is not finished on its own"
+        )
+
+        ContinueWatchingStore.markPlaybackCompleted(
+            meta: meta,
+            duration: 3_000,
+            season: 1,
+            episode: 2
+        )
+
+        XCTAssertEqual(WatchProgressLedger.upNextSeeds().first?.progressKey, "tt-test_s1e2")
+        XCTAssertFalse(
+            WatchProgressLedger.continueWatchingCandidates()
+                .contains { $0.progressKey == "tt-test_s1e2" },
+            "a finished episode must not also be offered as resume progress"
+        )
+    }
+
+    func testWatchedEpisodeWithPartialProgressSeedsNextUpAndLeavesCandidates() {
+        let meta = makeSeries()
+        // Save an in-progress playback position (e.g. 70%)
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e05.mkv",
+            position: 1_400,
+            duration: 2_000,
+            season: 1,
+            episode: 5,
+            episodeId: "tt-test:1:5"
+        )
+        // Episode is marked watched in WatchedStore
+        WatchedStore.markWatched(meta, season: 1, episode: 5)
+
+        // Must NOT appear as an in-progress resume candidate
+        XCTAssertFalse(
+            WatchProgressLedger.continueWatchingCandidates()
+                .contains { $0.progressKey == "tt-test_s1e5" },
+            "an episode in WatchedStore must not be treated as an in-progress resume candidate"
+        )
+        // Must appear in upNextSeeds so Episode 6 can be surfaced
+        XCTAssertTrue(
+            WatchProgressLedger.upNextSeeds()
+                .contains { $0.progressKey == "tt-test_s1e5" },
+            "an episode in WatchedStore must be included in upNextSeeds to advance Next Up"
+        )
+    }
+
+    /// A metadata rebuild can overlap the final playback save. Its old input
+    /// must not be allowed to replace the newer display-only Next Up card.
+    @MainActor
+    func testRebuildRejectsLedgerSnapshotChangedByEpisodeCompletion() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e02.mkv",
+            position: 2_400,
+            duration: 3_000,
+            season: 1,
+            episode: 2,
+            episodeId: "tt-test:1:2"
+        )
+        let rebuildProfileId = WatchProgressLedger.activeProfileId
+        let rebuildSnapshot = WatchProgressLedger.records()
+        XCTAssertTrue(
+            ContinueWatchingBuilder.rebuildInputIsCurrent(
+                rebuildSnapshot,
+                profileId: rebuildProfileId
+            )
+        )
+
+        ContinueWatchingStore.markPlaybackCompleted(
+            meta: meta,
+            duration: 3_000,
+            season: 1,
+            episode: 2
+        )
+        ContinueWatchingStore.saveUpNext(
+            meta: meta,
+            duration: 3_000,
+            season: 1,
+            episode: 3,
+            seedSeason: 1
+        )
+
+        XCTAssertFalse(
+            ContinueWatchingBuilder.rebuildInputIsCurrent(
+                rebuildSnapshot,
+                profileId: rebuildProfileId
+            )
+        )
+        XCTAssertTrue(ContinueWatchingStore.item(for: meta.id)?.isUpNextEntry == true)
+    }
+
+    /// An account switch can leave identical raw ledgers while changing which
+    /// watched-history seeds the row represents. A stale rebuild must not commit.
+    @MainActor
+    func testRebuildRejectsProfileSwitchWithIdenticalLedger() {
+        let rebuildProfileId = WatchProgressLedger.activeProfileId
+        let rebuildSnapshot = WatchProgressLedger.records()
+        XCTAssertTrue(rebuildSnapshot.isEmpty)
+
+        let otherProfileId = "\(profileId)-other"
+        WatchProgressLedger.eraseProfile(otherProfileId)
+        defer {
+            WatchProgressLedger.setActiveProfile(rebuildProfileId)
+            WatchProgressLedger.eraseProfile(otherProfileId)
+        }
+
+        WatchProgressLedger.setActiveProfile(otherProfileId)
+        XCTAssertEqual(WatchProgressLedger.records(), rebuildSnapshot)
+        XCTAssertFalse(
+            ContinueWatchingBuilder.rebuildInputIsCurrent(
+                rebuildSnapshot,
+                profileId: rebuildProfileId
+            )
+        )
+    }
+
+    /// A just-finished episode must outrank months-old progress when the metadata
+    /// budget is handed out, or the newest entries never get looked up and the
+    /// row silently omits them.
+    func testUpNextSeedsAreNotStarvedByOlderInProgressRows() {
+        let now = Date()
+        var records: [WatchProgressRecord] = (0..<70).map { index in
+            WatchProgressRecord(
+                progressKey: "tt-old-\(index)_s1e1",
+                contentId: "tt-old-\(index)",
+                contentType: "series",
+                videoId: "tt-old-\(index):1:1",
+                season: 1,
+                episode: 1,
+                position: 300,
+                duration: 3_000,
+                lastWatchedAt: now.addingTimeInterval(-86_400 * Double(index + 2))
+            )
+        }
+        // Finished minutes ago, so it must be resolved before any of the above.
+        records.append(
+            WatchProgressRecord(
+                progressKey: "tt-fresh_s1e1",
+                contentId: "tt-fresh",
+                contentType: "series",
+                videoId: "tt-fresh:1:1",
+                season: 1,
+                episode: 1,
+                position: 3_000,
+                duration: 3_000,
+                lastWatchedAt: now
+            )
+        )
+        XCTAssertTrue(WatchProgressLedger.mergeRemote(records))
+
+        let candidates = WatchProgressLedger.continueWatchingCandidates()
+        let seeds = WatchProgressLedger.upNextSeeds()
+        XCTAssertEqual(seeds.first?.contentId, "tt-fresh")
+
+        // The builder's ordering: newest first across both kinds.
+        let resolutionOrder = (candidates + seeds)
+            .sorted { $0.lastWatchedAt > $1.lastWatchedAt }
+        let budgeted = resolutionOrder.prefix(64).map(\.contentId)
+        XCTAssertTrue(
+            budgeted.contains("tt-fresh"),
+            "the freshest record must be inside the metadata budget"
+        )
+        XCTAssertEqual(budgeted.first, "tt-fresh")
+    }
+
+    /// The row pages through the whole account newest-first, so the first page a
+    /// cold start shows is always the most recent activity — not whatever the
+    /// ledger happened to list first.
+    @MainActor
+    func testRowPlanIsNewestFirstAndPagesTheWholeAccount() {
+        let now = Date()
+        let candidates: [WatchProgressRecord] = (0..<30).map { index in
+            makeRecord(
+                id: "tt-progress-\(index)",
+                position: 300,
+                lastWatchedAt: now.addingTimeInterval(-3_600 * Double(index + 1))
+            )
+        }
+        let seeds: [WatchProgressRecord] = (0..<10).map { index in
+            makeRecord(
+                id: "tt-seed-\(index)",
+                position: 3_000,
+                lastWatchedAt: now.addingTimeInterval(-60 * Double(index + 1))
+            )
+        }
+
+        let plan = ContinueWatchingBuilder.planEntries(candidates: candidates, seeds: seeds)
+
+        XCTAssertEqual(plan.count, 40, "every title must be reachable by paging")
+        // Seeds here are minutes old, progress is hours old, so seeds lead.
+        XCTAssertEqual(plan.first?.record.contentId, "tt-seed-0")
+        XCTAssertTrue(plan.prefix(10).allSatisfy(\.isSeed))
+        let timestamps = plan.map(\.record.lastWatchedAt)
+        XCTAssertEqual(timestamps, timestamps.sorted(by: >), "plan must be newest-first")
+    }
+
+    /// A title that is both in progress and has a finished episode must appear
+    /// once, as resume progress — never as a duplicate Next Up card.
+    @MainActor
+    func testProgressOutranksASeedForTheSameTitle() {
+        let now = Date()
+        let candidate = makeRecord(id: "tt-same", position: 300, lastWatchedAt: now)
+        let seed = makeRecord(
+            id: "tt-same",
+            position: 3_000,
+            lastWatchedAt: now.addingTimeInterval(-600)
+        )
+
+        let plan = ContinueWatchingBuilder.planEntries(candidates: [candidate], seeds: [seed])
+
+        XCTAssertEqual(plan.count, 1)
+        XCTAssertEqual(plan.first?.isSeed, false)
+    }
+
+    private func makeRecord(
+        id: String,
+        position: Double,
+        lastWatchedAt: Date
+    ) -> WatchProgressRecord {
+        WatchProgressRecord(
+            progressKey: "\(id)_s1e1",
+            contentId: id,
+            contentType: "series",
+            videoId: "\(id):1:1",
+            season: 1,
+            episode: 1,
+            position: position,
+            duration: 3_000,
+            lastWatchedAt: lastWatchedAt
+        )
+    }
+
+    /// The rendered list lives in Caches, which tvOS evicts under storage
+    /// pressure — it is the only directory a tvOS app can write to on device.
+    /// Losing it must cost the presentation, never the history.
+    func testHistorySurvivesLosingTheRenderedList() {
+        let meta = makeSeries()
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-test:1:1"
+        )
+        XCTAssertFalse(ContinueWatchingStore.items().isEmpty)
+
+        // Simulate the eviction: drop the derived file, keep the ledger.
+        ContinueWatchingStore.simulateStorageEvictionForTesting()
+
+        XCTAssertTrue(ContinueWatchingStore.items().isEmpty, "the rendered list is gone")
+        XCTAssertEqual(
+            WatchProgressLedger.continueWatchingCandidates().first?.progressKey,
+            "tt-test_s1e1",
+            "the history must still be there for the builder to re-render"
+        )
+    }
+
+    /// Movie rows the backend discarded were still flagged as synced, so a
+    /// corrected payload alone would never resend them. The recovery re-flags
+    /// exactly those, and leaves episode rows — which did sync — alone.
+    func testMovieRowsAreReflaggedForRepushExactlyOnce() {
+        let now = Date()
+        let movie = WatchProgressRecord(
+            progressKey: "tt-movie",
+            contentId: "tt-movie",
+            contentType: "movie",
+            videoId: "tt-movie",
+            season: nil,
+            episode: nil,
+            position: 600,
+            duration: 5_400,
+            lastWatchedAt: now
+        )
+        let episode = WatchProgressRecord(
+            progressKey: "tt-show_s1e1",
+            contentId: "tt-show",
+            contentType: "series",
+            videoId: "tt-show:1:1",
+            season: 1,
+            episode: 1,
+            position: 600,
+            duration: 3_000,
+            lastWatchedAt: now
+        )
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([movie, episode]))
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-movie")?.isPendingPush, false)
+
+        WatchProgressLedger.repushMoviesOnceIfNeeded()
+
+        XCTAssertEqual(
+            WatchProgressLedger.record(forKey: "tt-movie")?.isPendingPush,
+            true,
+            "a movie the server never stored must be resent"
+        )
+        XCTAssertEqual(
+            WatchProgressLedger.record(forKey: "tt-show_s1e1")?.isPendingPush,
+            false,
+            "episode rows synced fine and must not be re-uploaded"
+        )
+
+        // Clearing the flag again after a later successful push must stick —
+        // the recovery is one-time, not a permanent re-upload loop.
+        WatchProgressLedger.markPushed(keys: ["tt-movie"])
+        WatchProgressLedger.repushMoviesOnceIfNeeded()
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-movie")?.isPendingPush, false)
+    }
+
+    /// A pending local row must not shield stale history from newer server
+    /// progress — otherwise a backfill from an older install would roll back
+    /// what the user has since watched on their phone.
+    func testNewerRemoteProgressWinsOverStalePendingLocalRow() {
+        let staleLocal = ContinueWatchingItem(
+            meta: makeSeries(),
+            streamUrl: "",
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -86_400),
+            season: 1,
+            episode: 1
+        )
+        WatchProgressLedger.backfillIfEmpty(from: [staleLocal])
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-test_s1e1")?.isPendingPush, true)
+
+        let newerRemote = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 1_800,
+            duration: 3_000,
+            lastWatchedAt: Date()
+        )
+
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([newerRemote]))
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-test_s1e1")?.position, 1_800)
+    }
+
+    /// Continue Watching shows one row per series, newest first — matching
+    /// `continueWatchingProgressEntries` in the phone app.
+    func testCandidatesKeepOnlyTheNewestEpisodePerSeries() {
+        let older = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -7_200)
+        )
+        let newer = WatchProgressRecord(
+            progressKey: "tt-test_s1e2",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:2",
+            season: 1,
+            episode: 2,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date()
+        )
+
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([older, newer]))
+        let candidates = WatchProgressLedger.continueWatchingCandidates()
+        XCTAssertEqual(candidates.count, 1)
+        XCTAssertEqual(candidates.first?.progressKey, "tt-test_s1e2")
+        // Both rows stay stored; only the rendered row is deduplicated.
+        XCTAssertEqual(WatchProgressLedger.records().count, 2)
+    }
+
+    /// A row deleted on another device reaches this Apple TV only as an absence
+    /// from the account snapshot. The union-only merge could not express that,
+    /// so the deleted title stayed in Continue Watching here forever.
+    func testAccountSnapshotDeletesRowsRemovedOnAnotherDevice() {
+        let kept = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -7_200)
+        )
+        let deletedElsewhere = WatchProgressRecord(
+            progressKey: "tt-test_s1e2",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:2",
+            season: 1,
+            episode: 2,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -3_600)
+        )
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([kept, deletedElsewhere]))
+        XCTAssertEqual(WatchProgressLedger.records().count, 2)
+
+        // The next pull no longer mentions the second row.
+        let outcome = WatchProgressLedger.reconcileRemote([kept], syncStartedAt: Date())
+        XCTAssertTrue(outcome.saved)
+        XCTAssertEqual(outcome.removedKeys, ["tt-test_s1e2"])
+        XCTAssertNil(WatchProgressLedger.record(forKey: "tt-test_s1e2"))
+        XCTAssertNotNil(WatchProgressLedger.record(forKey: "tt-test_s1e1"))
+    }
+
+    /// Absence is only evidence of deletion for rows the server has seen. A row
+    /// written here and not yet pushed is missing from the snapshot for an
+    /// entirely different reason, and discarding it would lose real playback.
+    func testAccountSnapshotKeepsRowsThisDeviceHasNotPushedYet() {
+        let pending = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -60),
+            isPendingPush: true
+        )
+        XCTAssertTrue(WatchProgressLedger.upsert(pending))
+
+        let outcome = WatchProgressLedger.reconcileRemote([], syncStartedAt: Date())
+        XCTAssertTrue(outcome.saved)
+        XCTAssertTrue(outcome.removedKeys.isEmpty)
+        XCTAssertNotNil(
+            WatchProgressLedger.record(forKey: "tt-test_s1e1"),
+            "an unpushed row must survive a snapshot that cannot know about it yet"
+        )
+    }
+
+    /// An empty successful account snapshot means every server-known row was
+    /// removed elsewhere, including the final Continue Watching row.
+    func testEmptyAccountSnapshotRemovesLastServerKnownRow() {
+        let synced = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: Date(timeIntervalSinceNow: -7_200)
+        )
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([synced]))
+
+        let outcome = WatchProgressLedger.reconcileRemote([], syncStartedAt: Date())
+        XCTAssertTrue(outcome.saved)
+        XCTAssertEqual(outcome.removedKeys, ["tt-test_s1e1"])
+        XCTAssertTrue(outcome.didChange)
+        XCTAssertNil(WatchProgressLedger.record(forKey: "tt-test_s1e1"))
+        XCTAssertTrue(WatchProgressLedger.continueWatchingCandidates().isEmpty)
+
+        let repeatedOutcome = WatchProgressLedger.reconcileRemote([], syncStartedAt: Date())
+        XCTAssertTrue(repeatedOutcome.saved)
+        XCTAssertTrue(repeatedOutcome.removedKeys.isEmpty)
+        XCTAssertFalse(repeatedOutcome.didChange)
+    }
+
+    func testEmptyAccountSnapshotRemovesOnlyAcknowledgedRowsOlderThanPull() {
+        let syncStartedAt = Date()
+        let acknowledged = WatchProgressRecord(
+            progressKey: "tt-test_s1e1",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:1",
+            season: 1,
+            episode: 1,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: syncStartedAt.addingTimeInterval(-7_200)
+        )
+        let pending = WatchProgressRecord(
+            progressKey: "tt-test_s1e2",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:2",
+            season: 1,
+            episode: 2,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: syncStartedAt.addingTimeInterval(-60),
+            isPendingPush: true
+        )
+        let writtenDuringPull = WatchProgressRecord(
+            progressKey: "tt-test_s1e3",
+            contentId: "tt-test",
+            contentType: "series",
+            videoId: "tt-test:1:3",
+            season: 1,
+            episode: 3,
+            position: 300,
+            duration: 3_000,
+            lastWatchedAt: syncStartedAt.addingTimeInterval(1)
+        )
+        XCTAssertTrue(WatchProgressLedger.mergeRemote([acknowledged]))
+        XCTAssertTrue(WatchProgressLedger.upsert(pending))
+        XCTAssertTrue(WatchProgressLedger.upsert(writtenDuringPull))
+
+        let outcome = WatchProgressLedger.reconcileRemote([], syncStartedAt: syncStartedAt)
+        XCTAssertTrue(outcome.saved)
+        XCTAssertEqual(outcome.removedKeys, ["tt-test_s1e1"])
+        XCTAssertTrue(outcome.didChange)
+        XCTAssertNil(WatchProgressLedger.record(forKey: "tt-test_s1e1"))
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-test_s1e2"), pending)
+        XCTAssertEqual(WatchProgressLedger.record(forKey: "tt-test_s1e3"), writtenDuringPull)
+    }
+
+    private func makeSeries() -> NuvioMeta {
+        NuvioMeta(
+            id: "tt-test",
+            name: "Test Series",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "tt-test",
+            tmdbId: 123,
+            type: "series",
+            year: nil,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            videos: [
+                NuvioVideo(id: "tt-test:1:1", title: "One", season: 1, episode: 1, thumbnail: nil, overview: nil, released: nil, rating: nil),
+                NuvioVideo(id: "tt-test:1:2", title: "Two", season: 1, episode: 2, thumbnail: nil, overview: nil, released: nil, rating: nil),
+            ]
+        )
+    }
+}
+
+/// Removing a Continue Watching card has to stick even where the row is owned
+/// by a provider that rebuilds it on every refresh — and it must never outlive
+/// the user going back to the title.
+final class ContinueWatchingDismissStoreTests: XCTestCase {
+    private let profileId = "continue-watching-dismiss-tests"
+
+    override func setUp() {
+        super.setUp()
+        ContinueWatchingStore.setActiveProfile(profileId)
+        ContinueWatchingStore.eraseProfile(profileId)
+    }
+
+    override func tearDown() {
+        ContinueWatchingStore.eraseProfile(profileId)
+        super.tearDown()
+    }
+
+    func testDismissHidesOnlyTheRemovedEpisode() {
+        let meta = makeSeries()
+        let episodeOne = makeItem(meta: meta, season: 1, episode: 1)
+        let episodeTwo = makeItem(meta: meta, season: 1, episode: 2)
+
+        ContinueWatchingDismissStore.dismiss(episodeOne)
+
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(episodeOne))
+        XCTAssertFalse(
+            ContinueWatchingDismissStore.isDismissed(episodeTwo),
+            "removing one episode must not hide the show's next episode"
+        )
+    }
+
+    func testDismissedMovieStaysDismissed() {
+        let item = makeItem(meta: makeMovie(), season: nil, episode: nil)
+        ContinueWatchingDismissStore.dismiss(item)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testUpNextSuggestionsDoNotRetireDismissalsWithoutPlayback() throws {
+        let meta = makeSeries()
+        let removedEpisode = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(removedEpisode)
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+        let dismissalKeys = ContinueWatchingDismissStore.keys()
+        XCTAssertEqual(
+            dismissalKeys,
+            [
+                ContinueWatchingDismissStore.key(contentId: meta.id, season: 1, episode: 1),
+                ContinueWatchingDismissStore.key(contentId: meta.id, season: nil, episode: nil)
+            ]
+        )
+
+        ContinueWatchingStore.saveUpNext(
+            meta: meta,
+            duration: 3_000,
+            season: 1,
+            episode: 1
+        )
+        let sameEpisodeSuggestion = try XCTUnwrap(ContinueWatchingStore.items().first)
+        XCTAssertEqual(sameEpisodeSuggestion.episode, 1)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(sameEpisodeSuggestion))
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), dismissalKeys)
+
+        ContinueWatchingStore.saveUpNext(
+            meta: meta,
+            duration: 3_000,
+            season: 1,
+            episode: 2
+        )
+        let nextEpisodeSuggestion = try XCTUnwrap(ContinueWatchingStore.items().first)
+        XCTAssertEqual(nextEpisodeSuggestion.episode, 2)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(nextEpisodeSuggestion))
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), dismissalKeys)
+        XCTAssertTrue(
+            WatchProgressLedger.records().isEmpty,
+            "saving a display-only suggestion must not create playback progress"
+        )
+    }
+
+    func testFreshStoreProgressPersistenceRetainsTheRemoval() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+
+        ContinueWatchingStore.save(
+            meta: meta,
+            streamUrl: "https://example.test/show.s01e01.mkv",
+            position: 360,
+            duration: 3_000,
+            season: 1,
+            episode: 1,
+            episodeId: "tt-dismiss-series:1:1"
+        )
+
+        XCTAssertTrue(
+            ContinueWatchingDismissStore.isDismissed(item),
+            "Store-only progress persistence is not an actual playback save and must retain the dismissal."
+        )
+    }
+
+    func testLocalDismissalSurvivesEmptyRemoteImportAndProfileReload() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+        let localKeys = ContinueWatchingDismissStore.keys()
+
+        ContinueWatchingStore.setActiveProfile("\(profileId)-other")
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().isEmpty)
+        ContinueWatchingStore.setActiveProfile(profileId)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), localKeys)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testLocalResumeClearBlocksStaleRemoteDismissal() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+        ContinueWatchingDismissStore.clear(contentId: meta.id)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys(
+            [ContinueWatchingDismissStore.key(contentId: meta.id, season: 1, episode: 1)],
+            profileId: profileId
+        )
+
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().isEmpty)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testConfirmedRemoteAbsenceRetiresResumeClearForFutureDismissals() {
+        let meta = makeSeries()
+        ContinueWatchingDismissStore.dismiss(makeItem(meta: meta, season: 1, episode: 1))
+        ContinueWatchingDismissStore.clear(contentId: meta.id)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+        let laterRemoteKey = ContinueWatchingDismissStore.key(
+            contentId: meta.id,
+            season: 1,
+            episode: 2
+        )
+        ContinueWatchingDismissStore.reconcileRemoteKeys([laterRemoteKey], profileId: profileId)
+
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), [laterRemoteKey])
+        XCTAssertTrue(
+            ContinueWatchingDismissStore.isDismissed(
+                makeItem(meta: meta, season: 1, episode: 2)
+            )
+        )
+    }
+
+    func testConfirmedRemoteDismissalCanLaterBeRemovedRemotely() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        let key = ContinueWatchingDismissStore.key(for: item)
+        ContinueWatchingDismissStore.dismiss(item)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([key], profileId: profileId)
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), [key])
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().isEmpty)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testRemoteContentWideDismissalConfirmsEpisodeAndWildcardOverrides() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        let wildcard = ContinueWatchingDismissStore.key(contentId: meta.id, season: nil, episode: nil)
+        ContinueWatchingDismissStore.dismiss(item)
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([wildcard], profileId: profileId)
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), [wildcard])
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().isEmpty)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testExactRemoteDismissalDoesNotConfirmPendingContentWildcard() {
+        let meta = makeSeries()
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+        let wildcard = ContinueWatchingDismissStore.key(contentId: meta.id, season: nil, episode: nil)
+        let exact = ContinueWatchingDismissStore.key(contentId: meta.id, season: 1, episode: 1)
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([exact], profileId: profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().contains(wildcard))
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+        XCTAssertEqual(ContinueWatchingDismissStore.keys(), [wildcard])
+        XCTAssertTrue(
+            ContinueWatchingDismissStore.isDismissed(makeItem(meta: meta, season: 1, episode: 2))
+        )
+    }
+
+    func testBareAndroidContentIDDismissesEveryEpisode() {
+        let meta = makeSeries()
+        ContinueWatchingDismissStore.reconcileRemoteKeys([meta.id], profileId: profileId)
+
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(makeItem(meta: meta, season: 1, episode: 1)))
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(makeItem(meta: meta, season: 1, episode: 2)))
+    }
+
+    func testFreshPlaybackClearsAndroidImportedDismissalAndBlocksStaleReimport() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.reconcileRemoteKeys([meta.id], profileId: profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+
+        ContinueWatchingDismissStore.clear(contentId: meta.id)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+
+        ContinueWatchingDismissStore.reconcileRemoteKeys([meta.id], profileId: profileId)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testPushedEmptySetAcknowledgesPlaybackClearForLaterAndroidDismissal() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.reconcileRemoteKeys([meta.id], profileId: profileId)
+        ContinueWatchingDismissStore.clear(contentId: meta.id)
+        let sentKeys = exportedAndroidDismissalKeys()
+        XCTAssertTrue(sentKeys.isEmpty)
+
+        ContinueWatchingDismissStore.acknowledgePushedKeys(sentKeys, profileId: profileId)
+        let markerStorageKey = "nuvio.tv.continueWatching.resumedContentIDs.\(profileId)"
+        XCTAssertNil(UserDefaults.standard.object(forKey: markerStorageKey))
+
+        let laterAndroidDismissal = ContinueWatchingDismissStore.key(
+            contentId: meta.id,
+            season: nil,
+            episode: nil
+        )
+        ContinueWatchingDismissStore.reconcileRemoteKeys([laterAndroidDismissal], profileId: profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testPushedPositiveSetAcknowledgesDismissalForLaterRemoteRemoval() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+        let sentKeys = exportedAndroidDismissalKeys()
+        XCTAssertEqual(sentKeys, [
+            ContinueWatchingDismissStore.key(contentId: meta.id, season: nil, episode: nil)
+        ])
+
+        ContinueWatchingDismissStore.acknowledgePushedKeys(sentKeys, profileId: profileId)
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+
+        XCTAssertTrue(ContinueWatchingDismissStore.keys().isEmpty)
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testPushedDismissalAcknowledgementPreservesOppositeEditsDuringRequest() {
+        let clearedMeta = makeSeries()
+        ContinueWatchingDismissStore.dismiss(contentId: clearedMeta.id)
+        let sentPositiveKeys = exportedAndroidDismissalKeys()
+        ContinueWatchingDismissStore.clear(contentId: clearedMeta.id)
+        ContinueWatchingDismissStore.acknowledgePushedKeys(sentPositiveKeys, profileId: profileId)
+        let stalePositiveKey = ContinueWatchingDismissStore.key(
+            contentId: clearedMeta.id,
+            season: nil,
+            episode: nil
+        )
+        ContinueWatchingDismissStore.reconcileRemoteKeys([stalePositiveKey], profileId: profileId)
+        XCTAssertFalse(
+            ContinueWatchingDismissStore.isDismissed(
+                makeItem(meta: clearedMeta, season: 1, episode: 1)
+            )
+        )
+
+        let newlyDismissedMeta = NuvioMeta(
+            id: "tt-dismiss-after-empty-push",
+            name: "New dismissal",
+            type: "series"
+        )
+        ContinueWatchingDismissStore.clear(contentId: newlyDismissedMeta.id)
+        let sentEmptyKeys = exportedAndroidDismissalKeys()
+        XCTAssertTrue(sentEmptyKeys.isEmpty)
+        ContinueWatchingDismissStore.dismiss(contentId: newlyDismissedMeta.id)
+        ContinueWatchingDismissStore.acknowledgePushedKeys(sentEmptyKeys, profileId: profileId)
+        ContinueWatchingDismissStore.reconcileRemoteKeys([], profileId: profileId)
+
+        XCTAssertTrue(
+            ContinueWatchingDismissStore.isDismissed(
+                makeItem(meta: newlyDismissedMeta, season: 1, episode: 1)
+            )
+        )
+    }
+
+    func testLatePushAcknowledgementAfterProfileEraseDoesNotRecreateDismissalState() {
+        let meta = makeSeries()
+        let item = makeItem(meta: meta, season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+        ContinueWatchingDismissStore.dismiss(contentId: meta.id)
+        let sentKeys = exportedAndroidDismissalKeys()
+        ContinueWatchingDismissStore.clear(contentId: meta.id)
+        ContinueWatchingDismissStore.eraseProfile(profileId)
+
+        ContinueWatchingDismissStore.acknowledgePushedKeys(sentKeys, profileId: profileId)
+
+        for storageKey in [
+            "nuvio.tv.continueWatching.dismissedKeys.\(profileId)",
+            "nuvio.tv.continueWatching.pendingDismissedKeys.\(profileId)",
+            "nuvio.tv.continueWatching.resumedContentIDs.\(profileId)"
+        ] {
+            XCTAssertNil(UserDefaults.standard.object(forKey: storageKey))
+        }
+    }
+
+    private func exportedAndroidDismissalKeys() -> Set<String> {
+        let feature = ContinueWatchingSyncMapper.exportAndroidTraktFeature(
+            existing: nil,
+            dismissedKeys: ContinueWatchingDismissStore.keysForExport(profileId: profileId)
+        )
+        return ContinueWatchingSyncMapper.androidDismissalKeys(from: feature).keys ?? []
+    }
+
+    func testRemovalsAreScopedToTheActiveProfile() {
+        let item = makeItem(meta: makeSeries(), season: 1, episode: 1)
+        ContinueWatchingDismissStore.dismiss(item)
+
+        ContinueWatchingStore.setActiveProfile("\(profileId)-other")
+        XCTAssertFalse(ContinueWatchingDismissStore.isDismissed(item))
+
+        ContinueWatchingStore.setActiveProfile(profileId)
+        XCTAssertTrue(ContinueWatchingDismissStore.isDismissed(item))
+    }
+
+    func testUnreleasedPolicyUsesTheFullDateWithinTheCurrentYear() {
+        let future = makeDatedMeta(id: "future", released: "2026-12-01")
+        let past = makeDatedMeta(id: "past", released: "2026-01-01")
+
+        XCTAssertTrue(ContentReleasePolicy.isUnreleased(future, today: "2026-07-26"))
+        XCTAssertFalse(ContentReleasePolicy.isUnreleased(past, today: "2026-07-26"))
+    }
+
+    func testEpisodeAiringTodayUsesTodayLabel() {
+        let item = makeUpNextItem(released: isoDay(daysAgo: 0), watchedDaysAgo: 1)
+
+        XCTAssertEqual(item.airDateText, "Today")
+        XCTAssertEqual(item.upNextBadgeText, "AIRS TODAY")
+    }
+
+    func testEpisodeReleaseDatePreservesISO8601TimestampAndDateOnlyFallback() {
+        guard let timestamp = EpisodeReleasePolicy.releaseDate(for: "2026-08-13T10:20:30.123Z") else {
+            return XCTFail("fractional ISO8601 timestamp should parse")
+        }
+        guard let wholeSecond = EpisodeReleasePolicy.releaseDate(for: "2026-08-13T10:20:30Z") else {
+            return XCTFail("whole-second ISO8601 timestamp should parse")
+        }
+        XCTAssertEqual(timestamp.timeIntervalSince1970, wholeSecond.timeIntervalSince1970 + 0.123, accuracy: 0.001)
+
+        guard let timezoneTimestamp = EpisodeReleasePolicy.releaseDate(for: "2026-08-13T10:20:30+02:00") else {
+            return XCTFail("timezone ISO8601 timestamp should parse")
+        }
+        guard let equivalentUTC = EpisodeReleasePolicy.releaseDate(for: "2026-08-13T08:20:30Z") else {
+            return XCTFail("equivalent UTC timestamp should parse")
+        }
+        XCTAssertEqual(timezoneTimestamp.timeIntervalSince1970, equivalentUTC.timeIntervalSince1970, accuracy: 0.001)
+
+        let dateOnly = EpisodeReleasePolicy.releaseDate(for: " 2026-08-13 ")
+        XCTAssertEqual(
+            dateOnly,
+            EpisodeReleasePolicy.releaseDate(for: "2026-08-13T00:00:00Z")
+        )
+        XCTAssertNil(EpisodeReleasePolicy.releaseDate(for: "not-a-date"))
+    }
+
+    func testEpisodeGuideDateOverridesAStaleStoredAirDate() {
+        let today = isoDay(daysAgo: 0)
+        let item = ContinueWatchingItem(
+            meta: makeMeta(id: "guide-date", type: "series", videos: [
+                NuvioVideo(
+                    id: "guide-date:1:4",
+                    title: "Episode Four",
+                    season: 1,
+                    episode: 4,
+                    thumbnail: nil,
+                    overview: nil,
+                    released: today,
+                    rating: nil
+                )
+            ]),
+            streamUrl: "",
+            position: 1,
+            duration: 1_800,
+            lastWatchedAt: Date().addingTimeInterval(-86_400),
+            season: 1,
+            episode: 4,
+            released: isoDay(daysAgo: 1),
+            isUpNext: true
+        )
+
+        XCTAssertEqual(item.airDateText, "Today")
+        XCTAssertEqual(item.upNextBadgeText, "AIRS TODAY")
+    }
+
+    func testEpisodeAiringTodaySurfacesWhenUpcomingEpisodesAreHidden() {
+        let settings = ProfileSettings.current
+        let previousValue = settings.object(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+        settings.set(false, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+        defer {
+            if let previousValue {
+                settings.set(previousValue, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            } else {
+                settings.removeObject(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            }
+        }
+
+        XCTAssertTrue(
+            EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                watchedSeason: 1,
+                candidateSeason: 1,
+                released: isoDay(daysAgo: 0)
+            )
+        )
+    }
+
+    func testContinueWatchingSeasonRolloverSurfacesAiredEpisodeWithMissingReleaseDate() {
+        XCTAssertTrue(
+            EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                watchedSeason: 1,
+                candidateSeason: 2,
+                released: nil
+            )
+        )
+    }
+
+    func testContinueWatchingSeasonRolloverSurfacesAiredEpisodeWithDateOnlyReleaseDate() {
+        XCTAssertTrue(
+            EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                watchedSeason: 1,
+                candidateSeason: 2,
+                released: isoDay(daysAgo: 30)
+            )
+        )
+    }
+
+    func testContinueWatchingSeasonRolloverWithUnknownReleaseDateHonorsSetting() {
+        let settings = ProfileSettings.current
+        let previousValue = settings.object(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+        settings.set(false, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+        defer {
+            if let previousValue {
+                settings.set(previousValue, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            } else {
+                settings.removeObject(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            }
+        }
+
+        // Even when unaired suggestions are hidden, an episode that has already aired (nil release date treated as available) surfaces
+        XCTAssertTrue(
+            EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                watchedSeason: 1,
+                candidateSeason: 2,
+                released: nil
+            )
+        )
+    }
+
+    func testDatedSeriesDoesNotSurfaceUndatedSeasonRolloverPlaceholder() {
+        let settings = ProfileSettings.current
+        let previousValue = settings.object(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+        defer {
+            if let previousValue {
+                settings.set(previousValue, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            } else {
+                settings.removeObject(forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            }
+        }
+
+        for showUnaired in [true, false] {
+            settings.set(showUnaired, forKey: EpisodeReleasePolicy.showUnairedNextUpKey)
+            XCTAssertFalse(
+                EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                    watchedSeason: 4,
+                    candidateSeason: 5,
+                    released: nil,
+                    seriesHasDatedEpisodes: true
+                )
+            )
+        }
+    }
+
+    func testDatedSeriesContinueWatchingItemWithUndatedEpisodeHasAiredFalse() {
+        let meta = makeMeta(id: "from-test", type: "series", videos: [
+            NuvioVideo(id: "from-test:4:10", title: "S4 Finale", season: 4, episode: 10, thumbnail: nil, overview: nil, released: "2026-11-01", rating: nil),
+            NuvioVideo(id: "from-test:5:1", title: "TBA", season: 5, episode: 1, thumbnail: nil, overview: nil, released: nil, rating: nil)
+        ])
+        let item = ContinueWatchingItem(
+            meta: meta,
+            streamUrl: "",
+            position: 1,
+            duration: 1_800,
+            lastWatchedAt: Date().addingTimeInterval(-86_400),
+            season: 5,
+            episode: 1,
+            released: nil,
+            isUpNext: true,
+            upNextSeedSeason: 4
+        )
+
+        XCTAssertFalse(item.hasAired)
+        XCTAssertEqual(item.upNextBadgeText, "UPCOMING")
+        XCTAssertFalse(EpisodeReleasePolicy.hasAired(nil, in: meta.videos))
+    }
+
+    func testContinueWatchingNextUpSortMovesSuggestionsFirst() {
+        let now = Date()
+        let resume = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "resume", released: "2026-01-01"),
+            streamUrl: "",
+            position: 360,
+            duration: 3_000,
+            lastWatchedAt: now,
+            isUpNext: false
+        )
+        let nextUp = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "next", released: "2025-01-01"),
+            streamUrl: "",
+            position: 1,
+            duration: 3_000,
+            lastWatchedAt: now.addingTimeInterval(-3_600),
+            isUpNext: true
+        )
+
+        let sorted = ContinueWatchingSortPolicy.sorted(
+            [resume, nextUp],
+            preference: "Next up"
+        )
+
+        XCTAssertEqual(sorted.map(\.meta.id), ["next", "resume"])
+    }
+
+    /// A drop that landed while the viewer was away is news.
+    func testUpNextBadgeReadsNewEpisodeWhenTheDropFollowedTheSeedWatch() {
+        let item = makeUpNextItem(released: isoDay(daysAgo: 5), watchedDaysAgo: 30)
+        XCTAssertEqual(item.upNextBadgeText, "NEW EPISODE")
+    }
+
+    /// The regression: an episode already out when the viewer finished the
+    /// previous one is a backlog entry, so it must read "Next Up" even though it
+    /// aired inside the release-alert window.
+    func testUpNextBadgeReadsNextUpWhenTheEpisodeWasOutBeforeTheSeedWatch() {
+        let item = makeUpNextItem(released: isoDay(daysAgo: 40), watchedDaysAgo: 2)
+        XCTAssertEqual(item.upNextBadgeText, "NEXT UP")
+    }
+
+    /// Outside the window nothing is news, whatever the watch history says.
+    func testUpNextBadgeReadsNextUpForAnEpisodeOlderThanTheAlertWindow() {
+        let item = makeUpNextItem(
+            released: isoDay(daysAgo: EpisodeReleasePolicy.newEpisodeWindowDays + 10),
+            watchedDaysAgo: 400
+        )
+        XCTAssertEqual(item.upNextBadgeText, "NEXT UP")
+    }
+
+    /// A drop that opens a later season than the one being watched says so.
+    func testUpNextBadgeReadsNewSeasonWhenTheDropCrossesASeason() {
+        let item = makeUpNextItem(
+            released: isoDay(daysAgo: 5),
+            watchedDaysAgo: 30,
+            season: 3,
+            episode: 1,
+            seedSeason: 2
+        )
+        XCTAssertEqual(item.upNextBadgeText, "NEW SEASON")
+    }
+
+    /// Within a season it stays "New Episode" — the premiere claim needs a real
+    /// rollover, not just an episode 1.
+    func testUpNextBadgeStaysNewEpisodeWithinTheSameSeason() {
+        let item = makeUpNextItem(
+            released: isoDay(daysAgo: 5),
+            watchedDaysAgo: 30,
+            season: 3,
+            episode: 7,
+            seedSeason: 3
+        )
+        XCTAssertEqual(item.upNextBadgeText, "NEW EPISODE")
+    }
+
+    /// A card persisted before the seed season was recorded must not guess at a
+    /// rollover; it falls back to the plain drop badge.
+    func testUpNextBadgeWithoutASeedSeasonDoesNotClaimANewSeason() {
+        let item = makeUpNextItem(released: isoDay(daysAgo: 5), watchedDaysAgo: 30, season: 3, episode: 1)
+        XCTAssertEqual(item.upNextBadgeText, "NEW EPISODE")
+    }
+
+    /// A rollover outside the alert window is not news at all, so it must not
+    /// jump the "New Season" queue either.
+    func testUpNextBadgeDoesNotClaimANewSeasonOutsideTheAlertWindow() {
+        let item = makeUpNextItem(
+            released: isoDay(daysAgo: EpisodeReleasePolicy.newEpisodeWindowDays + 10),
+            watchedDaysAgo: 400,
+            season: 3,
+            episode: 1,
+            seedSeason: 2
+        )
+        XCTAssertEqual(item.upNextBadgeText, "NEXT UP")
+    }
+
+    func testContinueWatchingDefaultSortsByRecencyAndPreservesTies() {
+        let tieDate = Date(timeIntervalSince1970: 2_000)
+        let older = makeSortItem(id: "older", lastWatchedAt: Date(timeIntervalSince1970: 1_000))
+        let tieFirst = makeSortItem(id: "tie-first", lastWatchedAt: tieDate)
+        let tieSecond = makeSortItem(id: "tie-second", lastWatchedAt: tieDate)
+        let newer = makeSortItem(id: "newer", lastWatchedAt: Date(timeIntervalSince1970: 3_000))
+
+        let sorted = ContinueWatchingSortPolicy.sorted(
+            [older, tieFirst, newer, tieSecond],
+            preference: "Default"
+        )
+
+        XCTAssertEqual(sorted.map(\.meta.id), ["newer", "tie-first", "tie-second", "older"])
+    }
+
+    func testContinueWatchingContentEqualityIncludesMetadataAndStoredEnrichment() {
+        let base = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "same", released: "2026-01-01"),
+            streamUrl: "https://example.test/one",
+            position: 10,
+            duration: 100,
+            lastWatchedAt: Date(timeIntervalSince1970: 100),
+            released: "2026-01-01",
+            episodeTitleOverride: "Episode",
+            episodeOverviewOverride: "Overview",
+            episodeThumbnailOverride: "thumb",
+            isUpNext: true,
+            upNextSeedSeason: 1
+        )
+        let changedMeta = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "same", released: "2026-01-02"),
+            streamUrl: base.streamUrl,
+            position: base.position,
+            duration: base.duration,
+            lastWatchedAt: base.lastWatchedAt,
+            released: base.released,
+            episodeTitleOverride: base.episodeTitleOverride,
+            episodeOverviewOverride: base.episodeOverviewOverride,
+            episodeThumbnailOverride: base.episodeThumbnailOverride,
+            isUpNext: base.isUpNext,
+            upNextSeedSeason: base.upNextSeedSeason
+        )
+        XCTAssertFalse(base.isContentEqual(to: changedMeta))
+
+        let changedOverview = ContinueWatchingItem(
+            meta: base.meta,
+            streamUrl: base.streamUrl,
+            position: base.position,
+            duration: base.duration,
+            lastWatchedAt: base.lastWatchedAt,
+            released: base.released,
+            episodeTitleOverride: base.episodeTitleOverride,
+            episodeOverviewOverride: "changed",
+            episodeThumbnailOverride: base.episodeThumbnailOverride,
+            isUpNext: base.isUpNext,
+            upNextSeedSeason: base.upNextSeedSeason
+        )
+        XCTAssertFalse(base.isContentEqual(to: changedOverview))
+    }
+
+    func testContinueWatchingStreamingStyleSortsReleasedAndUpcomingGroups() {
+        let drop = makeSortItem(
+            id: "drop",
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 200),
+            released: isoDay(daysAgo: 1),
+            isUpNext: true
+        )
+        let watched = makeSortItem(
+            id: "watched",
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 10)
+        )
+        let upcomingLate = makeSortItem(
+            id: "upcoming-late",
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 30),
+            released: isoDay(daysFromToday: 5),
+            isUpNext: true
+        )
+        let upcomingSoon = makeSortItem(
+            id: "upcoming-soon",
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 40),
+            released: isoDay(daysFromToday: 2),
+            isUpNext: true
+        )
+
+        let sorted = ContinueWatchingSortPolicy.sorted(
+            [upcomingLate, watched, upcomingSoon, drop],
+            preference: "Streaming Style"
+        )
+
+        XCTAssertEqual(sorted.map(\.meta.id), ["drop", "watched", "upcoming-soon", "upcoming-late"])
+    }
+
+    func testContinueWatchingSeparateUpcomingRowSplitsAndSortsBothRows() {
+        let upcomingLate = makeSortItem(
+            id: "upcoming-late",
+            lastWatchedAt: Date(timeIntervalSince1970: 1_000),
+            released: isoDay(daysFromToday: 6),
+            isUpNext: true
+        )
+        let released = makeSortItem(
+            id: "released",
+            lastWatchedAt: Date(timeIntervalSince1970: 3_000)
+        )
+        let upcomingSoon = makeSortItem(
+            id: "upcoming-soon",
+            lastWatchedAt: Date(timeIntervalSince1970: 2_000),
+            released: isoDay(daysFromToday: 1),
+            isUpNext: true
+        )
+        let items = [upcomingLate, released, upcomingSoon]
+
+        XCTAssertEqual(
+            ContinueWatchingSortPolicy.sorted(items, preference: "Separate Upcoming Row").map(\.meta.id),
+            ["released"]
+        )
+        XCTAssertEqual(
+            ContinueWatchingSortPolicy.upcomingItems(items).map(\.meta.id),
+            ["upcoming-soon", "upcoming-late"]
+        )
+    }
+
+    func testUpcomingSortUsesCorrectedEpisodeGuideDateOverStaleStoredDate() {
+        let correctedDate = isoDay(daysFromToday: 4)
+        let correctedMeta = makeMeta(id: "corrected", type: "series", videos: [
+            NuvioVideo(
+                id: "corrected:1:1",
+                title: "Episode One",
+                season: 1,
+                episode: 1,
+                thumbnail: nil,
+                overview: nil,
+                released: correctedDate,
+                rating: nil
+            )
+        ])
+        let corrected = ContinueWatchingItem(
+            meta: correctedMeta,
+            streamUrl: "",
+            position: 1,
+            duration: 1_000,
+            lastWatchedAt: Date(timeIntervalSince1970: 1_000),
+            season: 1,
+            episode: 1,
+            // The persisted value is stale; the episode guide is authoritative.
+            released: isoDay(daysAgo: 1),
+            isUpNext: true
+        )
+        let middle = makeSortItem(
+            id: "middle",
+            lastWatchedAt: Date(timeIntervalSince1970: 2_000),
+            released: isoDay(daysFromToday: 2),
+            isUpNext: true
+        )
+        let later = makeSortItem(
+            id: "later",
+            lastWatchedAt: Date(timeIntervalSince1970: 3_000),
+            released: isoDay(daysFromToday: 6),
+            isUpNext: true
+        )
+
+        XCTAssertEqual(
+            ContinueWatchingSortPolicy.upcomingItems([later, corrected, middle]).map(\.meta.id),
+            ["middle", "corrected", "later"]
+        )
+    }
+
+    /// A drop is ordered by its air date, so a show returning today outranks a
+    /// title watched yesterday instead of sinking to the seed's age.
+    func testNewEpisodeDropSortsByItsAirDateRatherThanTheSeedWatch() {
+        let drop = makeUpNextItem(released: isoDay(daysAgo: 1), watchedDaysAgo: 200)
+        let recentlyWatched = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "resume", released: "2026-01-01"),
+            streamUrl: "",
+            position: 600,
+            duration: 3_000,
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 3)
+        )
+
+        let sorted = ContinueWatchingSortPolicy.sorted(
+            [recentlyWatched, drop],
+            preference: "Recently watched"
+        )
+        XCTAssertEqual(sorted.map(\.meta.id), ["series", "resume"])
+    }
+
+    /// The same promotion applies among suggestions, where the up-next-first rule
+    /// cannot be what decides the order.
+    func testNewEpisodeDropOutranksAFresherPlainSuggestion() {
+        let drop = makeUpNextItem(released: isoDay(daysAgo: 1), watchedDaysAgo: 200)
+        let backlog = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "backlog", released: isoDay(daysAgo: 90)),
+            streamUrl: "",
+            position: 1,
+            duration: 1_800,
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * 3),
+            season: 1,
+            episode: 4,
+            released: isoDay(daysAgo: 90),
+            isUpNext: true
+        )
+
+        let sorted = ContinueWatchingSortPolicy.sorted([backlog, drop], preference: "Next up")
+        XCTAssertEqual(sorted.map(\.meta.id), ["series", "backlog"])
+    }
+
+    /// Only a drop is promoted: a plain Next Up still sorts on the watch time, or
+    /// every stale suggestion would climb the row on its episode's release date.
+    func testPlainNextUpKeepsSortingByWatchTime() {
+        let backlog = makeUpNextItem(released: isoDay(daysAgo: 10), watchedDaysAgo: 2)
+        XCTAssertEqual(backlog.recencySortDate, backlog.lastWatchedAt)
+    }
+
+    private func makeUpNextItem(
+        released: String,
+        watchedDaysAgo: Int,
+        season: Int = 1,
+        episode: Int = 4,
+        seedSeason: Int? = nil
+    ) -> ContinueWatchingItem {
+        ContinueWatchingItem(
+            meta: makeDatedMeta(id: "series", released: released),
+            streamUrl: "",
+            position: 1,
+            duration: 1_800,
+            lastWatchedAt: Date().addingTimeInterval(-86_400 * Double(watchedDaysAgo)),
+            season: season,
+            episode: episode,
+            released: released,
+            isUpNext: true,
+            upNextSeedSeason: seedSeason
+        )
+    }
+
+    private func isoDay(daysAgo: Int) -> String {
+        let day = Calendar.current.date(byAdding: .day, value: -daysAgo, to: Date()) ?? Date()
+        let components = Calendar(identifier: .gregorian)
+            .dateComponents(in: TimeZone.current, from: day)
+        return String(
+            format: "%04d-%02d-%02d",
+            components.year ?? 2026,
+            components.month ?? 1,
+            components.day ?? 1
+        )
+    }
+
+    private func isoDay(daysFromToday: Int) -> String {
+        let day = Calendar.current.date(byAdding: .day, value: daysFromToday, to: Date()) ?? Date()
+        let components = Calendar(identifier: .gregorian)
+            .dateComponents(in: TimeZone.current, from: day)
+        return String(
+            format: "%04d-%02d-%02d",
+            components.year ?? 2026,
+            components.month ?? 1,
+            components.day ?? 1
+        )
+    }
+
+    private func makeSortItem(
+        id: String,
+        lastWatchedAt: Date,
+        released: String? = nil,
+        isUpNext: Bool = false
+    ) -> ContinueWatchingItem {
+        ContinueWatchingItem(
+            meta: makeDatedMeta(id: id, released: released ?? "2000-01-01"),
+            streamUrl: "",
+            position: 100,
+            duration: 1_000,
+            lastWatchedAt: lastWatchedAt,
+            released: released,
+            isUpNext: isUpNext
+        )
+    }
+
+    func testContinueWatchingReleaseSortUsesExactReleaseDate() {
+        let older = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "older", released: "2026-02-01"),
+            streamUrl: "",
+            position: 100,
+            duration: 1_000,
+            lastWatchedAt: Date()
+        )
+        let newer = ContinueWatchingItem(
+            meta: makeDatedMeta(id: "newer", released: "2026-09-01"),
+            streamUrl: "",
+            position: 100,
+            duration: 1_000,
+            lastWatchedAt: Date().addingTimeInterval(-86_400)
+        )
+
+        let sorted = ContinueWatchingSortPolicy.sorted(
+            [older, newer],
+            preference: "Release order"
+        )
+
+        XCTAssertEqual(sorted.map(\.meta.id), ["newer", "older"])
+    }
+
+    private func makeDatedMeta(id: String, released: String) -> NuvioMeta {
+        NuvioMeta(
+            id: id,
+            name: id,
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: nil,
+            tmdbId: nil,
+            type: "movie",
+            year: Int(released.prefix(4)),
+            genres: nil,
+            rating: nil,
+            releaseInfo: released,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: released
+        )
+    }
+
+    private func makeItem(meta: NuvioMeta, season: Int?, episode: Int?) -> ContinueWatchingItem {
+        ContinueWatchingItem(
+            meta: meta,
+            streamUrl: "",
+            position: 360,
+            duration: 3_000,
+            lastWatchedAt: Date(),
+            season: season,
+            episode: episode
+        )
+    }
+
+    private func makeSeries() -> NuvioMeta {
+        makeMeta(id: "tt-dismiss-series", type: "series", videos: [
+            NuvioVideo(id: "tt-dismiss-series:1:1", title: "One", season: 1, episode: 1, thumbnail: nil, overview: nil, released: nil, rating: nil),
+            NuvioVideo(id: "tt-dismiss-series:1:2", title: "Two", season: 1, episode: 2, thumbnail: nil, overview: nil, released: nil, rating: nil),
+        ])
+    }
+
+    private func makeMovie() -> NuvioMeta {
+        makeMeta(id: "tt-dismiss-movie", type: "movie", videos: nil)
+    }
+
+    private func makeMeta(id: String, type: String, videos: [NuvioVideo]?) -> NuvioMeta {
+        NuvioMeta(
+            id: id,
+            name: "Dismiss Test",
+            description: nil,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: id,
+            tmdbId: nil,
+            type: type,
+            year: nil,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            videos: videos
+        )
+    }
+
+    // MARK: - Expired Stream & Resume Protection Tests
+
+    func testLastPlaybackStreamStoreRemoveEvictsEntry() {
+        let metaId = "tt-expired-stream-test"
+        LastPlaybackStreamStore.save(
+            metaId: metaId,
+            url: "https://expired.example.com/stream.m3u8",
+            httpHeaders: ["Authorization": "Bearer expired"],
+            season: 1,
+            episode: 3
+        )
+        XCTAssertNotNil(LastPlaybackStreamStore.load(metaId: metaId, season: 1, episode: 3))
+
+        LastPlaybackStreamStore.remove(metaId: metaId, season: 1, episode: 3)
+        XCTAssertNil(LastPlaybackStreamStore.load(metaId: metaId, season: 1, episode: 3))
+    }
+
+    func testLastPlaybackStreamStoreTTLExpiredRemoteStreamReturnsNil() {
+        let metaId = "tt-ttl-stream-test"
+        let savedDate = Date(timeIntervalSince1970: 1000)
+        LastPlaybackStreamStore.save(
+            metaId: metaId,
+            url: "https://debrid.example.com/stream.mkv",
+            httpHeaders: [:],
+            season: 2,
+            episode: 5,
+            savedAt: savedDate
+        )
+
+        // Loading within TTL (1 hour later) returns the stream
+        let freshDate = savedDate.addingTimeInterval(3600)
+        let freshLoad = LastPlaybackStreamStore.load(metaId: metaId, season: 2, episode: 5, now: freshDate, customTTL: LastPlaybackStreamStore.remoteStreamTTL)
+        XCTAssertNotNil(freshLoad)
+        XCTAssertEqual(freshLoad?.url, "https://debrid.example.com/stream.mkv")
+
+        // Loading past TTL (3 hours later) returns nil and evicts the entry
+        let expiredDate = savedDate.addingTimeInterval(10800)
+        let expiredLoad = LastPlaybackStreamStore.load(metaId: metaId, season: 2, episode: 5, now: expiredDate, customTTL: LastPlaybackStreamStore.remoteStreamTTL)
+        XCTAssertNil(expiredLoad)
+
+        // Subsequent lookup even at fresh time is now nil because it was evicted
+        XCTAssertNil(LastPlaybackStreamStore.load(metaId: metaId, season: 2, episode: 5, now: freshDate, customTTL: LastPlaybackStreamStore.remoteStreamTTL))
+    }
+
+    func testLastPlaybackStreamStoreLocalStreamsDoNotExpire() {
+        let metaId = "tt-local-stream-test"
+        let savedDate = Date(timeIntervalSince1970: 1000)
+        LastPlaybackStreamStore.save(
+            metaId: metaId,
+            url: "smb://192.168.1.50/share/movie.mkv",
+            httpHeaders: [:],
+            season: nil,
+            episode: nil,
+            savedAt: savedDate
+        )
+
+        // 24 hours later, local stream is still valid
+        let nextDay = savedDate.addingTimeInterval(86400)
+        let loaded = LastPlaybackStreamStore.load(metaId: metaId, season: nil, episode: nil, now: nextDay)
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.url, "smb://192.168.1.50/share/movie.mkv")
+    }
+
+    @MainActor
+    func testTraktAndSimklContinueWatchingCheckpointsPreserveResumePosition() async {
+        let series = makeSeries()
+        TraktProgressService.recordLocalPlayback(
+            meta: series,
+            position: 780, // 13 minutes in (27 min left of 40m)
+            duration: 2400,
+            season: 1,
+            episode: 1,
+            source: .trakt,
+            notify: false
+        )
+
+        let resolved = TraktProgressService.currentContinueWatchingItem(for: series, source: .trakt)
+        XCTAssertNotNil(resolved)
+        XCTAssertEqual(resolved?.position, 780)
+        XCTAssertEqual(resolved?.duration, 2400)
+        XCTAssertEqual(resolved?.remainingText, "27m left")
+
+        // Simkl progress record
+        TraktProgressService.recordLocalPlayback(
+            meta: series,
+            position: 1200, // 20 min in (20 min left of 40m)
+            duration: 2400,
+            season: 1,
+            episode: 2,
+            source: .simkl,
+            notify: false
+        )
+
+        let resolvedSimkl = TraktProgressService.currentContinueWatchingItem(for: series, source: .simkl)
+        XCTAssertNotNil(resolvedSimkl)
+        XCTAssertEqual(resolvedSimkl?.position, 1200)
+        XCTAssertEqual(resolvedSimkl?.duration, 2400)
+        XCTAssertEqual(resolvedSimkl?.remainingText, "20m left")
+    }
+
+    @MainActor
+    func testNowPlayingArtworkResolutionForMoviesAndEpisodes() {
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil }, engineSettingProvider: { "AetherEngine" }, loadDispatcher: { _, _, _ in })
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+
+        // 1. Movie with poster and backdrop prefers poster
+        let movie = NuvioMeta(
+            id: "tt1375666",
+            name: "Inception",
+            description: "A thief who steals corporate secrets...",
+            posterUrl: "https://image.tmdb.org/t/p/w500/poster.jpg",
+            backgroundUrl: "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
+            logoUrl: nil,
+            imdbId: "tt1375666",
+            tmdbId: 27205,
+            type: "movie",
+            year: 2010,
+            genres: ["Action", "Sci-Fi"],
+            rating: 8.8,
+            releaseInfo: "2010",
+            runtime: "148 min",
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            status: nil,
+            videos: nil,
+            trailerYtIds: nil,
+            externalRatings: nil,
+            posterShape: nil
+        )
+        let movieArtwork = model.resolveArtworkURL(for: movie, episode: nil, isTrailer: false)
+        XCTAssertEqual(movieArtwork, URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
+
+        // 2. Series episode with thumbnail prefers episode thumbnail
+        let ep1 = NuvioVideo(
+            id: "tt0903747:1:1",
+            title: "Pilot",
+            season: 1,
+            episode: 1,
+            thumbnail: "https://image.tmdb.org/t/p/w500/ep1_thumb.jpg",
+            overview: "A high school chemistry teacher...",
+            released: "2008-01-20",
+            rating: "9.0"
+        )
+        let series = NuvioMeta(
+            id: "tt0903747",
+            name: "Breaking Bad",
+            description: "A chemistry teacher diagnosed with inoperable lung cancer...",
+            posterUrl: "https://image.tmdb.org/t/p/w500/series_poster.jpg",
+            backgroundUrl: "https://image.tmdb.org/t/p/w1280/series_backdrop.jpg",
+            logoUrl: nil,
+            imdbId: "tt0903747",
+            tmdbId: 1396,
+            type: "series",
+            year: 2008,
+            genres: ["Drama", "Crime"],
+            rating: 9.5,
+            releaseInfo: "2008-2013",
+            runtime: "47 min",
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            status: "Ended",
+            videos: [ep1],
+            trailerYtIds: nil,
+            externalRatings: nil,
+            posterShape: nil
+        )
+        let ep1Artwork = model.resolveArtworkURL(for: series, episode: ep1, isTrailer: false)
+        XCTAssertEqual(ep1Artwork, URL(string: "https://image.tmdb.org/t/p/w500/ep1_thumb.jpg"))
+
+        // 3. Series episode without thumbnail falls back to series background
+        let ep2NoThumb = NuvioVideo(
+            id: "tt0903747:1:2",
+            title: "Cat's in the Bag...",
+            season: 1,
+            episode: 2,
+            thumbnail: nil,
+            overview: nil,
+            released: nil,
+            rating: nil
+        )
+        let ep2Artwork = model.resolveArtworkURL(for: series, episode: ep2NoThumb, isTrailer: false)
+        XCTAssertEqual(ep2Artwork, URL(string: "https://image.tmdb.org/t/p/w1280/series_backdrop.jpg"))
+
+        // 4. Trailer uses movie poster/backdrop
+        let trailerArtwork = model.resolveArtworkURL(for: movie, episode: nil, isTrailer: true)
+        XCTAssertEqual(trailerArtwork, URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
+    }
+}
+
+final class LibraryStoreSyncTests: XCTestCase {
+    private let profileId = "library-store-sync-\(UUID().uuidString)"
+    private var previousActiveProfileId: String?
+    private var additionalProfileIds: [String] = []
+
+    override func setUp() {
+        super.setUp()
+        previousActiveProfileId = LibraryStore.activeProfileId
+        LibraryStore.setActiveProfile(profileId)
+        LibraryStore.eraseProfile(profileId)
+    }
+
+    override func tearDown() {
+        for profileId in additionalProfileIds {
+            LibraryStore.eraseProfile(profileId)
+        }
+        LibraryStore.eraseProfile(profileId)
+        LibraryStore.setActiveProfile(previousActiveProfileId)
+        super.tearDown()
+    }
+
+    func testLastLocalRemovalPushesAnEmptySnapshotAndSurvivesStalePull() {
+        let removed = makeItem("tt-library-removed")
+        LibraryStore.replaceAll([removed])
+        let stalePullContext = LibraryStore.capturePullContext(profileId: profileId)
+
+        LibraryStore.remove(metaId: removed.meta.id, type: removed.meta.type)
+
+        let push = LibraryStore.capturePushSnapshot(profileId: profileId)
+        XCTAssertTrue(push.items.isEmpty)
+        XCTAssertNotNil(push.pendingMutationTokens["movie:tt-library-removed"])
+        XCTAssertTrue(LibraryStore.reconcileRemote([removed], context: stalePullContext))
+        XCTAssertTrue(
+            LibraryStore.items().isEmpty,
+            "a stale full snapshot must not restore a locally removed title"
+        )
+    }
+
+    func testRemoteSnapshotDeletesRowsAndAnEmptySnapshotClearsLastRow() {
+        let first = makeItem("tt-library-first")
+        let second = makeItem("tt-library-second")
+        LibraryStore.replaceAll([first, second])
+
+        let partialContext = LibraryStore.capturePullContext(profileId: profileId)
+        XCTAssertTrue(LibraryStore.reconcileRemote([second], context: partialContext))
+        XCTAssertEqual(LibraryStore.items().map(\.meta.id), [second.meta.id])
+
+        let emptyContext = LibraryStore.capturePullContext(profileId: profileId)
+        XCTAssertTrue(LibraryStore.reconcileRemote([], context: emptyContext))
+        XCTAssertTrue(LibraryStore.items().isEmpty)
+    }
+
+    func testPendingLocalAddSurvivesAnEmptyRemoteSnapshot() {
+        let pullContext = LibraryStore.capturePullContext(profileId: profileId)
+        let added = makeMeta("tt-library-pending")
+        LibraryStore.add(added)
+
+        XCTAssertTrue(LibraryStore.reconcileRemote([], context: pullContext))
+        XCTAssertEqual(LibraryStore.items().map(\.meta.id), [added.id])
+        XCTAssertNotNil(
+            LibraryStore.capturePushSnapshot(profileId: profileId)
+                .pendingMutationTokens["movie:tt-library-pending"]
+        )
+    }
+
+    func testLegacyRawArrayLoadsAsBaselineAndAcceptsAuthoritativeEmptySnapshot() throws {
+        let legacyItem = makeItem("tt-library-legacy")
+        let legacyData = try JSONEncoder().encode([legacyItem])
+        XCTAssertTrue(
+            LargePayloadStore.write(
+                legacyData,
+                key: "nuvio.tv.library.items.\(profileId)",
+                directory: "LibraryStore"
+            )
+        )
+        XCTAssertEqual(LibraryStore.items().map(\.meta.id), [legacyItem.meta.id])
+
+        let pullContext = LibraryStore.capturePullContext(profileId: profileId)
+        XCTAssertEqual(pullContext.acknowledgmentGeneration, 0)
+        XCTAssertTrue(LibraryStore.reconcileRemote([], context: pullContext))
+        XCTAssertTrue(LibraryStore.items().isEmpty)
+    }
+
+    func testPendingMutationSurvivesProfileSwitchAndReload() {
+        let added = makeMeta("tt-library-persisted")
+        LibraryStore.add(added)
+        let pendingToken = LibraryStore.capturePushSnapshot(profileId: profileId)
+            .pendingMutationTokens["movie:tt-library-persisted"]
+        let otherProfileId = makeOtherProfileId()
+
+        LibraryStore.setActiveProfile(otherProfileId)
+        XCTAssertTrue(LibraryStore.items().isEmpty)
+        LibraryStore.add(makeMeta("tt-library-other-profile"))
+
+        LibraryStore.setActiveProfile(profileId)
+        XCTAssertEqual(LibraryStore.items().map(\.meta.id), [added.id])
+        XCTAssertEqual(
+            LibraryStore.capturePushSnapshot(profileId: profileId)
+                .pendingMutationTokens["movie:tt-library-persisted"],
+            pendingToken
+        )
+    }
+
+    func testAcknowledgedPushAllowsTheNextPullToApplyRemoteDeletion() {
+        let added = makeMeta("tt-library-acknowledged")
+        LibraryStore.add(added)
+        let pushed = LibraryStore.capturePushSnapshot(profileId: profileId)
+        XCTAssertTrue(LibraryStore.acknowledgePush(pushed))
+        XCTAssertTrue(
+            LibraryStore.capturePushSnapshot(profileId: profileId)
+                .pendingMutationTokens.isEmpty
+        )
+
+        let postAckContext = LibraryStore.capturePullContext(profileId: profileId)
+        XCTAssertGreaterThan(postAckContext.acknowledgmentGeneration, 0)
+        XCTAssertTrue(LibraryStore.reconcileRemote([], context: postAckContext))
+        XCTAssertTrue(LibraryStore.items().isEmpty)
+    }
+
+    func testEditDuringPushKeepsTheNewMutationPending() {
+        let original = makeMeta("tt-library-edited", name: "Original")
+        LibraryStore.add(original)
+        let oldPush = LibraryStore.capturePushSnapshot(profileId: profileId)
+        let oldToken = oldPush.pendingMutationTokens["movie:tt-library-edited"]
+
+        LibraryStore.add(makeMeta("tt-library-edited", name: "Updated"))
+
+        XCTAssertFalse(
+            LibraryStore.acknowledgePush(oldPush),
+            "a completed older push must not acknowledge a newer edit"
+        )
+        let retry = LibraryStore.capturePushSnapshot(profileId: profileId)
+        XCTAssertNotEqual(retry.pendingMutationTokens["movie:tt-library-edited"], oldToken)
+        XCTAssertEqual(LibraryStore.items().first?.meta.name, "Updated")
+    }
+
+    func testPreAckPullCannotResurrectAnAcknowledgedRemoval() {
+        let removed = makeItem("tt-library-inflight")
+        LibraryStore.replaceAll([removed])
+        let oldPullContext = LibraryStore.capturePullContext(profileId: profileId)
+
+        LibraryStore.remove(metaId: removed.meta.id, type: removed.meta.type)
+        let push = LibraryStore.capturePushSnapshot(profileId: profileId)
+        XCTAssertTrue(push.items.isEmpty)
+        XCTAssertTrue(LibraryStore.acknowledgePush(push))
+
+        XCTAssertTrue(LibraryStore.reconcileRemote([removed], context: oldPullContext))
+        XCTAssertTrue(
+            LibraryStore.items().isEmpty,
+            "a pull started before the push acknowledgement must preserve its removal"
+        )
+    }
+
+    func testPushAcknowledgementForInactiveProfileDoesNotChangeActiveProfile() {
+        let activeItem = makeItem("tt-library-active")
+        LibraryStore.replaceAll([activeItem])
+        let otherProfileId = makeOtherProfileId()
+        LibraryStore.setActiveProfile(otherProfileId)
+        LibraryStore.eraseProfile(otherProfileId)
+        LibraryStore.add(makeMeta("tt-library-inactive"))
+        let inactivePush = LibraryStore.capturePushSnapshot(profileId: otherProfileId)
+
+        LibraryStore.setActiveProfile(profileId)
+        XCTAssertTrue(LibraryStore.acknowledgePush(inactivePush))
+        XCTAssertEqual(LibraryStore.activeProfileId, profileId)
+        XCTAssertEqual(LibraryStore.items().map(\.meta.id), [activeItem.meta.id])
+
+        LibraryStore.setActiveProfile(otherProfileId)
+        XCTAssertTrue(
+            LibraryStore.capturePushSnapshot(profileId: otherProfileId)
+                .pendingMutationTokens.isEmpty
+        )
+    }
+
+    private func makeOtherProfileId() -> String {
+        let id = "\(profileId)-other-\(UUID().uuidString)"
+        additionalProfileIds.append(id)
+        return id
+    }
+
+    private func makeItem(_ id: String) -> LibraryStoreItem {
+        LibraryStoreItem(meta: makeMeta(id), addedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    private func makeMeta(_ id: String, name: String? = nil) -> NuvioMeta {
+        NuvioMeta(id: id, name: name ?? id, type: "movie")
+    }
+
+    @MainActor
+    func testFallbackPreservesAlternateAudioAndSubtitlesOff() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/stream.mkv")!)
+        coordinator.load(request)
+
+        model.audioTracks = [
+            AudioTrack(id: "0", name: "English", language: "en", isSelected: false),
+            AudioTrack(id: "1", name: "Japanese", language: "ja", isSelected: true)
+        ]
+        model.subtitles = [
+            SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true),
+            SubtitleTrack(id: "0", name: "English", language: "en", isSelected: false)
+        ]
+
+        model.selectAudio(model.audioTracks[1])
+        model.selectSubtitle(model.subtitles[0])
+
+        coordinator.handoffToMPV(reason: "Aether failed", resumeSeconds: 15.0)
+        XCTAssertEqual(coordinator.activeBackend, .mpv)
+
+        coordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 1, id: 1, type: "audio", title: "English", lang: "en", selected: true, externalFilename: ""),
+            PlaybackTrackInfo(index: 2, id: 2, type: "audio", title: "Japanese", lang: "ja", selected: false, externalFilename: "")
+        ]
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 1, id: 10, type: "sub", title: "English", lang: "en", selected: true, externalFilename: "")
+        ]
+
+        model.syncTracks()
+
+        let selectedAudio = model.audioTracks.first(where: { $0.isSelected })
+        XCTAssertEqual(selectedAudio?.name, "Japanese")
+        XCTAssertEqual(selectedAudio?.id, "2")
+
+        let selectedSubtitle = model.subtitles.first(where: { $0.isSelected })
+        XCTAssertEqual(selectedSubtitle?.id, "off")
+    }
+
+    @MainActor
+    func testFallbackPreservesEmbeddedAndLateExternalSubtitlesWithoutDuplicates() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        let initialSub = NuvioSubtitle(url: "https://example.test/initial.srt", language: "en", label: "English Initial")
+        let request = PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/stream.mkv")!,
+            externalSubtitles: [initialSub]
+        )
+        coordinator.load(request)
+
+        let lateSub = NuvioSubtitle(url: "https://example.test/late_spanish.srt", language: "es", label: "Spanish Late")
+        model.mergeExternalSubtitles([initialSub, lateSub])
+
+        XCTAssertTrue(model.availableExternalSubtitles.contains(where: { $0.url == lateSub.url }))
+
+        model.selectExternalSubtitle(lateSub)
+
+        coordinator.handoffToMPV(reason: "Fallback test", resumeSeconds: 30.0)
+
+        let handoffRequest = try XCTUnwrap(coordinator.lastRequest)
+        let subURLs = handoffRequest.externalSubtitles.map(\.url)
+        XCTAssertEqual(Set(subURLs).count, subURLs.count, "External subtitles must not have duplicates")
+        XCTAssertTrue(subURLs.contains(lateSub.url), "External subtitles fetched after loading must be included")
+        XCTAssertTrue(subURLs.contains(initialSub.url))
+
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 1, id: 5, type: "sub", title: "Spanish (Embedded)", lang: "es", selected: false, externalFilename: ""),
+            PlaybackTrackInfo(index: 2, id: 6, type: "sub", title: "Spanish Late", lang: "es", selected: false, externalFilename: lateSub.url)
+        ]
+
+        model.syncTracks()
+
+        let selectedSub = model.subtitles.first(where: { $0.isSelected })
+        XCTAssertEqual(selectedSub?.externalFilename, lateSub.url)
+        XCTAssertEqual(selectedSub?.id, "6")
+    }
+
+    @MainActor
+    func testFallbackPreservesEmbeddedSubtitlesWithDifferentTrackIDs() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        let request = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/stream.mkv")!)
+        coordinator.load(request)
+
+        model.subtitles = [
+            SubtitleTrack(id: "off", name: "Off", language: "", isSelected: false),
+            SubtitleTrack(id: "0", name: "English", language: "en", isSelected: false),
+            SubtitleTrack(id: "1", name: "Spanish", language: "es", isSelected: true)
+        ]
+        model.selectSubtitle(model.subtitles[2])
+
+        coordinator.handoffToMPV(reason: "Fallback", resumeSeconds: 10.0)
+
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 1, id: 1, type: "sub", title: "French", lang: "fr", selected: true, externalFilename: ""),
+            PlaybackTrackInfo(index: 2, id: 7, type: "sub", title: "Spanish", lang: "es", selected: false, externalFilename: "")
+        ]
+
+        model.syncTracks()
+
+        let selectedSub = model.subtitles.first(where: { $0.isSelected })
+        XCTAssertEqual(selectedSub?.name, "Spanish")
+        XCTAssertEqual(selectedSub?.id, "7")
+    }
+
+    @MainActor
+    func testLateExternalEnglishSubtitlesBeforeAudioTracksAreSelectedWhenForeignAudioArrives() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedAudioLanguage = ProfileSettings.current.string(forKey: SettingsKey.audioLanguage)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        let savedPreferExternal = ProfileSettings.current.object(forKey: SettingsKey.preferExternalSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedAudioLanguage {
+                ProfileSettings.current.set(savedAudioLanguage, forKey: SettingsKey.audioLanguage)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.audioLanguage)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+            if let savedPreferExternal {
+                ProfileSettings.current.set(savedPreferExternal, forKey: SettingsKey.preferExternalSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.preferExternalSubtitles)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("English", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(true, forKey: SettingsKey.forcedSubtitles)
+        ProfileSettings.current.set(false, forKey: SettingsKey.preferExternalSubtitles)
+
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { nil },
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/early-ext-before-audio.mkv")!))
+        model.activeMeta = NuvioMeta(id: "tt-early-ext", name: "Early Ext", type: "movie")
+
+        // External subtitles arrive before the demuxer publishes audio tracks.
+        let englishAddon = NuvioSubtitle(url: "https://example.test/en.srt", language: "eng", label: "English")
+        model.mergeExternalSubtitles([englishAddon])
+
+        // Demuxer opens with Japanese audio and only a non-English embedded subtitle.
+        coordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "Japanese", lang: "jpn", selected: true, externalFilename: "")
+        ]
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "Spanish", lang: "spa", selected: false, externalFilename: "")
+        ]
+
+        // Running preference matching must pick up the already-fetched English external subtitle instead of locking to Off.
+        model.syncTracks()
+
+        XCTAssertTrue(model.isExternalSubtitleSelected(englishAddon))
+        XCTAssertTrue(model.pendingExternalSubtitles.contains(where: { $0.url == englishAddon.url }))
+    }
+
+    @MainActor
+    func testHandoffBeforeSubtitleSelectionDoesNotLockMPVToOff() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedAudioLanguage = ProfileSettings.current.string(forKey: SettingsKey.audioLanguage)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedAudioLanguage {
+                ProfileSettings.current.set(savedAudioLanguage, forKey: SettingsKey.audioLanguage)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.audioLanguage)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set("Japanese", forKey: SettingsKey.audioLanguage)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(false, forKey: SettingsKey.forcedSubtitles)
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/handoff-no-sub.mkv")!))
+        model.subtitles = [SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true)]
+
+        coordinator.handoffToMPV(reason: "Fallback before sub selection", resumeSeconds: 0)
+
+        coordinator.mpvController.audioTracks = [
+            PlaybackTrackInfo(index: 0, id: 1, type: "audio", title: "Japanese", lang: "jpn", selected: true, externalFilename: "")
+        ]
+        coordinator.mpvController.subtitleTracks = [
+            PlaybackTrackInfo(index: 0, id: 2, type: "sub", title: "English", lang: "eng", selected: false, externalFilename: "")
+        ]
+
+        model.syncTracks()
+
+        XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, "2")
+    }
+
+    @MainActor
+    func testFailedExternalSubtitleFallsBackToNextCandidate() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(false, forKey: SettingsKey.forcedSubtitles)
+
+        let coordinator = PlaybackSessionCoordinator(aetherControllerFactory: { nil })
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        let badSub = NuvioSubtitle(url: "https://example.test/broken.srt", language: "eng", label: "English 1")
+        let goodSub = NuvioSubtitle(url: "https://example.test/working.srt", language: "eng", label: "English 2")
+        model.audioTracks = [AudioTrack(id: "1", name: "Japanese", language: "jpn", isSelected: true)]
+        model.subtitles = [SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true)]
+        model.mergeExternalSubtitles([badSub, goodSub])
+        XCTAssertTrue(model.isExternalSubtitleSelected(badSub))
+
+        model.handleExternalSubtitleLoadFailed(badSub.url)
+
+        XCTAssertTrue(model.failedExternalSubtitleURLs.contains(badSub.url))
+        XCTAssertFalse(model.isExternalSubtitleSelected(badSub))
+        XCTAssertTrue(model.isExternalSubtitleSelected(goodSub))
+    }
+
+    @MainActor
+    func testPreferExternalSubtitlesChoosesExternalOverEmbeddedOfSameLanguage() throws {
+        let savedSubtitleLanguages = ProfileSettings.current.string(forKey: SettingsKey.subtitleLanguages)
+        let savedSmartMatching = ProfileSettings.current.object(forKey: SettingsKey.smartSubtitleMatching)
+        let savedForcedSubtitles = ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles)
+        let savedPreferExternal = ProfileSettings.current.object(forKey: SettingsKey.preferExternalSubtitles)
+        addTeardownBlock {
+            if let savedSubtitleLanguages {
+                ProfileSettings.current.set(savedSubtitleLanguages, forKey: SettingsKey.subtitleLanguages)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.subtitleLanguages)
+            }
+            if let savedSmartMatching {
+                ProfileSettings.current.set(savedSmartMatching, forKey: SettingsKey.smartSubtitleMatching)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.smartSubtitleMatching)
+            }
+            if let savedForcedSubtitles {
+                ProfileSettings.current.set(savedForcedSubtitles, forKey: SettingsKey.forcedSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.forcedSubtitles)
+            }
+            if let savedPreferExternal {
+                ProfileSettings.current.set(savedPreferExternal, forKey: SettingsKey.preferExternalSubtitles)
+            } else {
+                ProfileSettings.current.removeObject(forKey: SettingsKey.preferExternalSubtitles)
+            }
+        }
+
+        ProfileSettings.current.set(SubtitleLanguagePreferences.encode(["English"]), forKey: SettingsKey.subtitleLanguages)
+        ProfileSettings.current.set(true, forKey: SettingsKey.smartSubtitleMatching)
+        ProfileSettings.current.set(false, forKey: SettingsKey.forcedSubtitles)
+        ProfileSettings.current.set(true, forKey: SettingsKey.preferExternalSubtitles)
+
+        let fileEnglish = SubtitleTrack(id: "2", name: "English", language: "eng", isSelected: true)
+        let extEnglish = NuvioSubtitle(url: "https://example.test/ext-en.srt", language: "eng", label: "English")
+
+        XCTAssertEqual(
+            PlayerViewModel.betterRankedAddonSubtitle(
+                selected: fileEnglish,
+                available: [extEnglish],
+                onTheirWay: [],
+                preferredLanguages: ["English"],
+                preferExternal: true
+            )?.url,
+            extEnglish.url
+        )
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/prefer-external.mkv")!))
+        model.activeMeta = NuvioMeta(id: "tt-prefer-ext", name: "Prefer Ext", type: "movie")
+        model.audioTracks = [AudioTrack(id: "1", name: "Japanese", language: "jpn", isSelected: true)]
+        model.subtitles = [SubtitleTrack(id: "off", name: "Off", language: "", isSelected: false), fileEnglish]
+
+        model.mergeExternalSubtitles([extEnglish])
+        XCTAssertTrue(model.isExternalSubtitleSelected(extEnglish))
+
+        let reg = AetherExternalSubtitleRegistration.make(subtitles: [extEnglish])
+        XCTAssertEqual(
+            reg.preferredInitialTrackID(
+                for: ["English"],
+                preferExternalSubtitles: true,
+                preferredAudioLanguages: ["Japanese"]
+            ),
+            AetherEngine.externalSubtitleTrackIDBase
+        )
+        XCTAssertNil(
+            reg.preferredInitialTrackID(
+                for: ["English"],
+                preferExternalSubtitles: false,
+                preferredAudioLanguages: ["Japanese"]
+            )
+        )
+    }
+}
