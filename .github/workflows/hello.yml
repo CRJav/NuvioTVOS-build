@@ -1,0 +1,9 @@
+name: hello
+on: push
+permissions: {}
+jobs:
+  hello:
+    runs-on: xcode-27
+    timeout-minutes: 3
+    steps:
+      - run: xcodebuild -version
