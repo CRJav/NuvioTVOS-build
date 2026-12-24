@@ -28,6 +28,17 @@ final class LiveTVGlassMultiviewController: ObservableObject {
         let underlyingDomain: String?
         let underlyingCode: Int?
         let loadThrew: Bool
+
+        /// 2.4 T64 (factored out of the tile's `onLoadError`, 2.4 T58): `load` threw; `info` is the engine's typed
+        /// error at that moment, nil when it has none.
+        static func ofLoadError(_ info: PlaybackErrorInfo?) -> TileFailure {
+            TileFailure(
+                kind: info?.kind.rawValue,
+                underlyingDomain: info?.underlyingDomain,
+                underlyingCode: info?.underlyingCode,
+                loadThrew: true
+            )
+        }
     }
 
     /// One tile (Android `MultiviewController.kt:111-139` `Tile`, without the player).
@@ -576,16 +587,21 @@ final class LiveTVGlassMultiviewController: ObservableObject {
                 headers: tile.headers,
                 muted: id != self.state.selectedTileID,
                 reportsDecoderUnavailable: true, // 2.4 T30 (F6)
+                // 2.4 T58 (device check 4 fault 5): never wait for an origin slot. The other tiles'
+                // pumps hold the host's one slot for their whole session, so a wait only delays this
+                // open 10 s and then proceeds anyway; the waits that matter are the app's settle
+                // clock, the refusal retry and the retry rounds.
+                pumpSlotWaitSeconds: 0,
                 onStateChange: { [weak self] playback in
                     self?.handle(playback, tileID: id, openGeneration: openGeneration)
                 },
                 onLoadError: { [weak self] in
                     guard let self, self.openGenerations[id] == openGeneration else { return }
-                    self.fail(
-                        id,
-                        TileFailure(kind: nil, underlyingDomain: nil, underlyingCode: nil, loadThrew: true),
-                        openGeneration: openGeneration
-                    )
+                    // 2.4 T58: the engine types the failure (503 -> sourceRateLimited/503) before it
+                    // throws; read it here, since fail()'s once-per-open guard drops the later sink
+                    // event. Looked up by id, not the captured pane (no strong capture).
+                    let info = self.panes[id]?.engine.errorInfo
+                    self.fail(id, .ofLoadError(info), openGeneration: openGeneration)
                 }
             )
             // The pane's `load` binds with aspect-fill; the tile fits the picture instead.

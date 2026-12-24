@@ -135,6 +135,8 @@ struct LiveTVGlassScreen: View {
     @State private var menuHoldDown = false
     /// The search panel's focused result, for held Select.
     @State private var searchFocusedItem: IPTVIndexedChannel?
+    /// 2.4 T66 (review 12, 3): bumped for each Up in the search panel; the panel moves its focus one step.
+    @State private var searchUpMoves = 0
     @State private var listMenu: ListMenuTarget?
     @State private var lockPrompt: LockPrompt?
     /// The dropdown's focused folder or group row's menu, for held Select.
@@ -324,6 +326,8 @@ struct LiveTVGlassScreen: View {
             }
             // 2.4 T51: Down or Select out of the top bar after a move along it; the entry claims stood down.
             .onReceive(TVTopBarAlongBarHold.released) { _ in claimEntryFocusAfterTopBar() }
+            // 2.4 T56 (device check 4 fault 1), T67: Down, Select or a swipe down on the tab with no channels.
+            .onReceive(TVTopBarAlongBarHold.entryPressed) { _ in claimEntryFocusOnHeldPress() }
             .fullScreenCover(isPresented: $showingSettings) {
                 LiveTVGlassSettingsPage(
                     accentColor: SettingsAccent.color(
@@ -497,6 +501,8 @@ struct LiveTVGlassScreen: View {
     /// or group row (Android LiveTvGlassRows.kt:89-92). The Favorites pill has none (Android :797-803).
     private func heldSelectTarget() -> HeldSelectTarget? {
         guard isActive, scenePhase == .active, !menuOrLockOpen else { return nil }
+        // 2.4 T67: a Select held from the top bar only enters the screen; its hold opens no menu here.
+        guard !TVTopBarAlongBarHold.entryPressIsDown else { return nil }
         switch panel {
         case .none:
             switch focusedField {
@@ -863,11 +869,12 @@ struct LiveTVGlassScreen: View {
         case .search:
             // Android :1298-1303: centred (the shell's default alignment, :1073).
             // 2.4 T28 F8: Left stays in the panel (LiveTVGlassPanelLeftContainer); the menu over it keeps Left.
-            // 2.4 T39 (G2): Up from the field or "add provider" (no result focused, `onResultFocused(nil)`) stays in
-            // the panel; Up between results still moves.
+            // 2.4 T39 (G2): Up stays in the panel. 2.4 T66 (review 12, 3): from a result too (was: only with no result
+            // focused, so a hold that began on one left the panel); the panel moves the focus itself.
             LiveTVGlassPanelLeftContainer(
                 consumesLeft: { panel == .search && !menuOrLockOpen },
-                consumesUp: { panel == .search && !menuOrLockOpen && searchFocusedItem == nil }
+                consumesUp: { panel == .search && !menuOrLockOpen },
+                onUp: { searchUpMoves += 1 }
             ) {
                 LiveTVGlassSearchPanel(
                     model: model,
@@ -887,7 +894,8 @@ struct LiveTVGlassScreen: View {
                     menuOpen: channelMenu != nil,
                     // Android :1331-1332: the menu opens over the search panel, which stays open.
                     onMenu: { item in openChannelMenu(item, opener: nil) },
-                    onResultFocused: { item in searchFocusedItem = item }
+                    onResultFocused: { item in searchFocusedItem = item },
+                    upMoves: searchUpMoves
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // The environment and Back do not cross the hosting controller (C0012): applied again inside.
@@ -896,6 +904,15 @@ struct LiveTVGlassScreen: View {
                 .ignoresSafeArea()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 2.4 T66: the engine no longer repeats a held Up here; the guide's hold timer does, one result at a time.
+            .background(
+                LiveTVGlassHeldKeyInstaller(onHeld: { sign in
+                    guard sign < 0, panel == .search, !menuOrLockOpen else { return }
+                    searchUpMoves += 1
+                })
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+            )
             .onExitCommand { closePanel(focus: .search) }
         }
     }
@@ -2034,6 +2051,19 @@ struct LiveTVGlassScreen: View {
             enterGuide()
         } else {
             focusTopControlIfNoGuide()
+        }
+    }
+
+    /// 2.4 T56 (device check 4 fault 1): with no channels there is no focusable field below the bar, so a press
+    /// out of the top bar moves nothing natively; claim Add a provider (no provider) or the top control.
+    /// 2.4 T67: held or not; a native move that left the bar first wins.
+    private func claimEntryFocusOnHeldPress() {
+        guard isActive, scenePhase == .active, inheritedEnabled, panel == .none, !menuOrLockOpen,
+              model.channels.isEmpty else { return }
+        let target: Field = model.sourcesLoaded && model.sources.isEmpty ? .addProvider : topControlField
+        DispatchQueue.main.async {
+            guard TVTopBarAlongBarHold.isFocusInBar else { return }
+            focusedField = target
         }
     }
 

@@ -88,6 +88,9 @@ struct CollectionHomeContainer: View {
     let onReturnToHome: (() -> Void)?
 
     @StateObject private var model: CollectionHomeModel
+    // 2.4 T60 (device check 4 fault 4): read for the badge below; never written.
+    @AppStorage(SettingsKey.streamingHome) private var streamingHome = false
+    @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
     @State private var focusedFailureActionID: String?
     @State private var isSettledActive: Bool
     @State private var settleTask: Task<Void, Never>?
@@ -188,7 +191,10 @@ struct CollectionHomeContainer: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if !isFullScreenOverlayPresented {
+            // 2.4 T60 (device check 4 fault 4): with Streaming Home on the top bar's clock sits in this corner,
+            // so the badge is not drawn; the folder's name is its selected tab in the bar. Switch off: unchanged.
+            if !isFullScreenOverlayPresented,
+               !StreamingHome.isActive(enabled: streamingHome, homeLayout: homeLayout) {
                 CollectionIdentityBadge(folder: destination.folder)
                     // Match CollectionFolderBrowseView.folderIdentityBadge
                     // (.top 64, .trailing = CollectionFolderLayout.horizontalPadding 128);

@@ -332,6 +332,8 @@ struct LiveTVGlassSearchPanel: View {
     var onMenu: (IPTVIndexedChannel) -> Void = { _ in }
     /// The focused result, or nil; the screen's held-Select installer opens the menu for it.
     var onResultFocused: (IPTVIndexedChannel?) -> Void = { _ in }
+    /// 2.4 T66 (review 12, 3): the screen bumps it for each Up press or repeat it took in the panel (`moveUp`).
+    var upMoves = 0
 
     private enum SearchField: Hashable {
         case query, addProvider
@@ -397,29 +399,46 @@ struct LiveTVGlassSearchPanel: View {
                     .font(T.bodyMedium)
                     .foregroundColor(T.mutedContent)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: T.spacingXS) {
-                        ForEach(results) { item in
-                            Button {
-                                onPlay(item)
-                            } label: {
-                                Text(model.displayName(item.channel))
-                                    .font(T.bodyMedium)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(T.spacingSM)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: T.spacingXS) {
+                            ForEach(results) { item in
+                                Button {
+                                    onPlay(item)
+                                } label: {
+                                    Text(model.displayName(item.channel))
+                                        .font(T.bodyMedium)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(T.spacingSM)
+                                }
+                                .buttonStyle(LiveTVGlassPickerRowStyle(selected: false))
+                                .focused($focusedField, equals: .result(item.id))
+                                .onPlayPauseCommand { onMenu(item) }
+                                .id(item.id)
                             }
-                            .buttonStyle(LiveTVGlassPickerRowStyle(selected: false))
-                            .focused($focusedField, equals: .result(item.id))
-                            .onPlayPauseCommand { onMenu(item) }
                         }
+                        .padding(.vertical, T.spacingXS)
                     }
-                    .padding(.vertical, T.spacingXS)
+                    .frame(maxHeight: .infinity)
+                    .onChange(of: upMoves) { _, _ in moveUp(proxy) }
                 }
-                .frame(maxHeight: .infinity)
             }
         }
+    }
+
+    /// 2.4 T66 (review 12, 3): Up from a result: the result above (built first, as the guide's `guideUp`), from the
+    /// first the field. From the field nothing, so a held Up ends there.
+    private func moveUp(_ proxy: ScrollViewProxy) {
+        guard !menuOpen, case .result(let id)? = focusedField else { return }
+        guard let index = results.firstIndex(where: { $0.id == id }), index > 0 else {
+            focusedField = .query
+            return
+        }
+        let previousID = results[index - 1].id
+        proxy.scrollTo(previousID, anchor: nil)
+        DispatchQueue.main.async { focusedField = .result(previousID) }
     }
 
     /// Android LiveTvEmptyState inside the search panel (:1306-1309).

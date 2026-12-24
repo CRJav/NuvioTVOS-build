@@ -691,10 +691,32 @@ struct ContentView: View {
     /// `.active` callback is never treated as a resume.
     @State private var backgroundedAt: Date?
     private static let profileSelectionBackgroundGracePeriod: TimeInterval = 10 * 60
+
+    /// 2.4 T56: the profile to return to on Back from the chooser: only one with Streaming Home on.
+    private static func chooserReturnProfile(_ profile: Profile?) -> Profile? {
+        guard let profile else { return nil }
+        let store = ProfileSettings.store(for: profile.id)
+        let active = StreamingHome.isActive(
+            enabled: store.object(forKey: SettingsKey.streamingHome) as? Bool ?? false,
+            homeLayout: store.string(forKey: SettingsKey.homeLayout) ?? "Modern"
+        )
+        return active ? profile : nil
+    }
+
+    /// 2.4 T56: Back on the chooser, only while the remembered profile still exists (its fresh copy).
+    private var profileChooserBack: (() -> Void)? {
+        guard let remembered = profileChooserReturn,
+              let profile = profileViewModel.profiles.first(where: { $0.id == remembered.id }) else { return nil }
+        return { profileViewModel.requestSwitch(to: profile) }
+    }
     // Holds the who's-watching screen back until the post-sign-in profile pull
     // lands, so freshly imported profile names show instead of local stubs.
     @State private var awaitingPostLoginSync = false
     @State private var enterMainAfterPostLoginSync = false
+    /// The profile the viewer opened the chooser from, when it has Streaming Home on (2.4 T56, device check 4
+    /// fault 2): Back on the chooser returns to it. Cleared on a pick, on leaving the chooser, on background and
+    /// at the privacy gate; nil leaves Back to the root's handler, as before.
+    @State private var profileChooserReturn: Profile?
     /// Covers the switch to a freshly picked profile until its Home is built.
     ///
     /// Home re-points every profile-scoped store, reloads its catalogs and
@@ -874,7 +896,8 @@ struct ContentView: View {
                         },
                         onProfileCreated: {
                             syncManager.syncProfilesAfterLocalEdit()
-                        }
+                        },
+                        onBack: profileChooserBack
                     )
                         .transition(.opacity)
                         .onAppear {
@@ -889,6 +912,7 @@ struct ContentView: View {
                         // $activeProfile here would auto-enter a profile the
                         // moment the sync refreshes it mid-selection.
                         .onReceive(profileViewModel.profileChosen) { _ in
+                            profileChooserReturn = nil
                             selectedTab = .home
                             beginProfileGate()
                             withAnimation(.easeInOut(duration: 0.28)) {
@@ -1046,6 +1070,7 @@ struct ContentView: View {
         }
         .onChange(of: activeScreen) { oldScreen, newScreen in
             TVHomeDebugTrace.log("app.activeScreen changed from \(oldScreen) to \(newScreen)")
+            if case .profileSelection = newScreen {} else { profileChooserReturn = nil } // 2.4 T56
             // A title opened from the search screen covers it: its CloudStream searches stop too.
             if oldScreen == .main, newScreen != .main, selectedTab == .search { CS3Runtime.shared.stop([.search]) }
             if oldScreen.isPlayer, !newScreen.isPlayer,
@@ -1226,6 +1251,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
+                profileChooserReturn = nil // 2.4 T56: a return lands on the privacy gate's chooser, Back as before
                 watchPartyOwner.suspendForInactivity()
                 cancelGlassMultiviewReopen(exitToLiveTV: true) // 2.4 T14 (R1-6): no-op unless a glass Exit waits
                 backgroundedAt = Date()
@@ -1312,6 +1338,7 @@ struct ContentView: View {
         isResolvingContinueWatchingStream = false
         cardMenuMeta = nil
         continueWatchingMenuItem = nil
+        profileChooserReturn = nil // 2.4 T56
         withAnimation(.easeInOut(duration: 0.28)) {
             activeScreen = .profileSelection
         }
@@ -1486,6 +1513,9 @@ struct ContentView: View {
         case .personBrowse:
             leaveDetails()
         case .liveMultiview:
+            // 2.4 T57 (G1): a Menu press that began on the glass Multiview's panel or controls only closes them
+            // (false with no glass Multiview: Live TV switch off, the old path).
+            if LiveTVGlassMultiviewViewController.claimRootExitCommand() { return }
             exitMultiviewToLiveTV(previewHandoff: nil)
         default:
             break
@@ -3661,6 +3691,7 @@ struct ContentView: View {
                 // A fresh profile should get a fresh Home (different Continue
                 // Watching, etc.), so drop the cached catalog.
                 homeStore.reset()
+                profileChooserReturn = Self.chooserReturnProfile(profileViewModel.activeProfile) // 2.4 T56
                 withAnimation(.easeInOut(duration: 0.28)) {
                     profileViewModel.activeProfile = nil
                     activeScreen = .profileSelection
@@ -3672,6 +3703,7 @@ struct ContentView: View {
                 homeStore.reset()
                 guard !profile.isPinProtected else {
                     // PIN entry lives on the who's-watching screen.
+                    profileChooserReturn = Self.chooserReturnProfile(profileViewModel.activeProfile) // 2.4 T56
                     withAnimation(.easeInOut(duration: 0.28)) {
                         profileViewModel.activeProfile = nil
                         activeScreen = .profileSelection
@@ -6408,6 +6440,13 @@ private struct TVMainTabView: View {
         }
         .onChange(of: nativeIPTVEnabled) { _, enabled in
             if !enabled, selectedTab == .liveTV { selectedTab = .home }
+        }
+        // 2.4 T67 (review 12, 2): Down or Select on the Live TV tab may enter it by press, with or without a hold.
+        .onChange(
+            of: tabSettings.streamingHomeActive && liveTVGlassEnabled && selectedTab == .liveTV,
+            initial: true
+        ) { _, on in
+            TVTopBarAlongBarHold.setEntryByPress(on)
         }
         // Streaming Home off (flip, Layout change, profile sync): Shows/Movies leave the bar.
         .onChange(of: tabSettings.streamingHomeActive) { _, active in

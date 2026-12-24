@@ -47,6 +47,8 @@ enum CollectionSourceError: LocalizedError {
 struct CollectionSourceBatchResult {
     let pages: [Int: CatalogPage]
     let errorMessages: [Int: String]
+    /// Why each source failed, in `CollectionFolderFailureLog`'s fixed words (2.4 T63); same keys as `errorMessages`.
+    var errorKinds: [Int: String] = [:]
 }
 
 /// Resolves the heterogeneous collection source format shared with the Compose
@@ -143,6 +145,7 @@ struct CollectionSourceResolver {
         let source: NuvioCollectionSource
         let page: CatalogPage?
         let errorMessage: String?
+        var errorKind: String? = nil
         let isRetryable: Bool
     }
 
@@ -179,6 +182,7 @@ struct CollectionSourceResolver {
         let laneCap = max(maxConcurrentLanes, 1)
         var pages: [Int: CatalogPage] = [:]
         var errorMessages: [Int: String] = [:]
+        var errorKinds: [Int: String] = [:]
         var retryGrouped: [String: [(Int, NuvioCollectionSource)]] = [:]
 
         await withTaskGroup(of: (String, [BatchAttemptResult]).self) { group in
@@ -209,6 +213,7 @@ struct CollectionSourceResolver {
                                 source: source,
                                 page: nil,
                                 errorMessage: error.localizedDescription,
+                                errorKind: CollectionFolderFailureLog.errorKind(error),
                                 isRetryable: isRetryableError(error)
                             ))
                         }
@@ -226,6 +231,7 @@ struct CollectionSourceResolver {
                         pages[result.index] = page
                     } else {
                         errorMessages[result.index] = result.errorMessage ?? "Catalog failed"
+                        errorKinds[result.index] = result.errorKind
                         if result.isRetryable {
                             retryGrouped[lane, default: []].append((result.index, result.source))
                         }
@@ -275,6 +281,7 @@ struct CollectionSourceResolver {
                                     source: source,
                                     page: nil,
                                     errorMessage: error.localizedDescription,
+                                    errorKind: CollectionFolderFailureLog.errorKind(error),
                                     isRetryable: false
                                 ))
                             }
@@ -291,8 +298,10 @@ struct CollectionSourceResolver {
                         if let page = result.page {
                             pages[result.index] = page
                             errorMessages.removeValue(forKey: result.index)
+                            errorKinds.removeValue(forKey: result.index)
                         } else if let errorMessage = result.errorMessage {
                             errorMessages[result.index] = errorMessage
+                            errorKinds[result.index] = result.errorKind
                         }
                     }
                     if !Task.isCancelled {
@@ -302,7 +311,7 @@ struct CollectionSourceResolver {
             }
         }
 
-        return CollectionSourceBatchResult(pages: pages, errorMessages: errorMessages)
+        return CollectionSourceBatchResult(pages: pages, errorMessages: errorMessages, errorKinds: errorKinds)
     }
 
     func browse(_ source: NuvioCollectionSource, cursor: Int = 0) async throws -> CatalogPage {

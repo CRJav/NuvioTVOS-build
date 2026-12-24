@@ -1762,7 +1762,9 @@ class PlayerViewModel: ObservableObject {
             nowPlayingTitle: nowPlaying.title,
             nowPlayingSubtitle: nowPlaying.subtitle,
             startupBenchmarkToken: startupBenchmarkToken,
-            liveTVGlassAetherOnly: isLiveTVGlassPlayer // 2.3 T1: glass live plays on AetherEngine only.
+            liveTVGlassAetherOnly: isLiveTVGlassPlayer, // 2.3 T1: glass live plays on AetherEngine only.
+            // 2.4 T59: a glass DVR recording may still be growing; its duration follows the media.
+            opensGrowingRecording: activeMeta?.id.lowercased().hasPrefix("dvr:recording:") ?? false
         )
         sessionCoordinator.load(
             request,

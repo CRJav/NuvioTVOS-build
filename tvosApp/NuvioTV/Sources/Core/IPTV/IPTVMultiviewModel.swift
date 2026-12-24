@@ -445,6 +445,7 @@ final class IPTVMultiviewPanePlayer {
         headers: [String: String],
         muted: Bool,
         reportsDecoderUnavailable: Bool = false, // 2.4 T30 (F6): only glass Multiview opts in
+        pumpSlotWaitSeconds: TimeInterval? = nil, // 2.4 T58: nil = engine default (10 s); glass Multiview passes 0
         onStateChange: @escaping @MainActor (IPTVMultiviewPlaybackState) -> Void,
         onLoadError: @escaping @MainActor () -> Void
     ) {
@@ -462,6 +463,7 @@ final class IPTVMultiviewPanePlayer {
             matchContentEnabled: false,
             isLive: true,
             liveJoinProfile: .fastZap,
+            sourceOpenPolicy: pumpSlotWaitSeconds.map { SourceOpenPolicy(pumpSlotWait: $0) } ?? SourceOpenPolicy(), // 2.4 T58
             liveStartupGraceSeconds: 0.5,
             liveStartupSingleSegmentMinimumSeconds: 1.5,
             liveEdgeCushionSeconds: 3.0,

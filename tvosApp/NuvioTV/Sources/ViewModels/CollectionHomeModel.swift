@@ -392,7 +392,13 @@ final class CollectionHomeModel: ObservableObject {
             store.cancelLoad(token, for: identity)
             return nil
         }
-        guard signature == inputSignature else {
+        // 2.4 T63 (fault 3): which of the two failures it was; Streaming Home on only, nothing shown.
+        let settingsChanged = signature != inputSignature
+        CollectionFolderFailureLog.note(
+            at: "open", sources: destination.folder.sources, errorKinds: batch.errorKinds,
+            settingsChanged: settingsChanged, settings: ProfileSettings.store(for: destination.id.profileID)
+        )
+        guard !settingsChanged else {
             store.cancelLoad(token, for: identity)
             return L10n.string("account_error_generic_retry", fallback: "Something went wrong. Please try again.")
         }
@@ -586,6 +592,11 @@ final class CollectionHomeModel: ObservableObject {
                 self.sourceErrors[rowID] = nil
             } catch {
                 guard self.isCurrent(expected) else { return }
+                CollectionFolderFailureLog.note( // 2.4 T63
+                    at: replacingInitialFailure ? "retry" : "more", sources: [source],
+                    errorKinds: [0: CollectionFolderFailureLog.errorKind(error)],
+                    settings: ProfileSettings.store(for: self.destination.id.profileID)
+                )
                 // Preserve cards and cursor; retry is an explicit native button.
                 self.sourceErrors[rowID] = L10n.string("catalog_load_failed", fallback: "Catalog failed")
             }

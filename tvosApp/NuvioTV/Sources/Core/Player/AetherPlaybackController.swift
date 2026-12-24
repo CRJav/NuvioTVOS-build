@@ -6100,6 +6100,8 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             nativeVideoFrameRecovery: isLive
         )
         builtOptions.softwarePathHardwareDecode = softwarePathHardwareDecode
+        // 2.4 T59: only a glass recording sets it; the engine is inert while it is false.
+        builtOptions.openEndedDurationFollowsMedia = request.opensGrowingRecording
         let options = builtOptions
 
         let start = request.resumePositionSeconds

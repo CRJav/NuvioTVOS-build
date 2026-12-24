@@ -5,7 +5,9 @@ import SwiftUI
 // `MultiviewFolderChannels.kt`, `MultiviewViewModel.kt:75-93`, `:216-234`, `:251-255`). The panels are hosted by
 // `LiveTVGlassMultiviewViewController` as child `UIHostingController`s; its Menu press closes them (no
 // `.onExitCommand` here). 2.4 T39 (G1): the picker also closes itself on `.onExitCommand` (`onClose`), as a Menu
-// press SwiftUI takes never reaches the view controller; the tile menu still has none. Points = Android dp x 2.
+// press SwiftUI takes never reaches the view controller; the tile menu still has none. 2.4 T57 (G1): the tile menu
+// now closes itself the same way (`onClose`); the view controller fixes each Menu press's rule at key-down, so no
+// handler of a press that began on a panel ends Multiview. Points = Android dp x 2.
 
 // MARK: - Channel source
 
@@ -231,6 +233,8 @@ struct LiveTVGlassMultiviewTileMenuPanel: View {
     let title: String
     let canAddChannel: Bool
     let onAction: (Action) -> Void
+    /// 2.4 T57 (G1): closes only the menu (Menu taken by SwiftUI), like the picker's.
+    let onClose: () -> Void
 
     private typealias T = LiveTVGlassTokens
 
@@ -265,6 +269,8 @@ struct LiveTVGlassMultiviewTileMenuPanel: View {
         .onAppear {
             DispatchQueue.main.async { focusedRow = .makeLarge }
         }
+        // 2.4 T57 (G1): Menu closes only the menu, whichever of UIKit and SwiftUI takes the press.
+        .onExitCommand { onClose() }
     }
 
     /// The channel menu's row (`LiveTVGlassMenu.swift` `row(...)`): `color` while unfocused.

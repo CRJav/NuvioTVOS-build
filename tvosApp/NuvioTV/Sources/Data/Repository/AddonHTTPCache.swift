@@ -284,12 +284,12 @@ final class AddonHTTPCache: @unchecked Sendable {
             plain.cachePolicy = .reloadIgnoringLocalCacheData
             let (fresh, freshResponse) = try await session.data(for: plain)
             guard let freshHTTP = freshResponse as? HTTPURLResponse, 200..<300 ~= freshHTTP.statusCode else {
-                throw URLError(.badServerResponse)
+                throw CollectionFolderFailureLog.badServerResponse(freshResponse)
             }
             if freshHTTP.statusCode == 200 { cache.store(fresh, response: freshHTTP, key: key) }
             return fresh
         }
-        guard 200..<300 ~= http.statusCode else { throw URLError(.badServerResponse) }
+        guard 200..<300 ~= http.statusCode else { throw CollectionFolderFailureLog.badServerResponse(http) } // 2.4 T63: carries the status
         if http.statusCode == 200 { cache.store(data, response: http, key: key) }
         return data
     }
@@ -302,7 +302,7 @@ final class AddonHTTPCache: @unchecked Sendable {
     private static func plainData(for request: URLRequest, session: URLSession) async throws -> Data {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
-            throw URLError(.badServerResponse)
+            throw CollectionFolderFailureLog.badServerResponse(response)
         }
         return data
     }

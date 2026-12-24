@@ -2,12 +2,29 @@
 import SwiftUI
 import UIKit
 
+/// 2.4 T64: when Export is enabled (factored out of the private model's `hasExportableDiagnostics`, so tests reach it).
+enum PlaybackDiagnosticExportRule {
+    static func hasExportable(
+        hasTimelineSessions: Bool,
+        hasPlaybackSnapshot: Bool,
+        httpErrorCount: Int,
+        logCount: Int,
+        liveTraceCount: Int
+    ) -> Bool {
+        hasTimelineSessions || hasPlaybackSnapshot || httpErrorCount > 0 || logCount > 0 || liveTraceCount > 0
+    }
+}
+
 @MainActor
 private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     @Published private(set) var snapshot: PlaybackDiagnosticTimelineStore.Snapshot?
     @Published private(set) var playbackSnapshot: PlaybackDiagnosticSessionSnapshot?
     @Published private(set) var httpErrorCount = 0
     @Published private(set) var logCount = 0
+    /// 2.4 T62: the kept Live TV trace (`LiveTVGlassLiveTrace.exportLines()`, which the export already holds) counts,
+    /// so a fresh process can export the previous process's lines. Always 0 with the Live TV switch off and no glass
+    /// start this process (`exportLines()` returns `[]` before any file read), so switch-off behaviour is unchanged.
+    @Published private(set) var liveTraceCount = 0
     @Published private(set) var exportURL: URL?
     @Published private(set) var qrImage: UIImage?
     @Published private(set) var message = ""
@@ -15,8 +32,13 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     private var requestID = UUID()
 
     var hasExportableDiagnostics: Bool {
-        if let snapshot, !snapshot.timeline.sessions.isEmpty { return true }
-        return playbackSnapshot != nil || httpErrorCount > 0 || logCount > 0
+        PlaybackDiagnosticExportRule.hasExportable(
+            hasTimelineSessions: snapshot.map { !$0.timeline.sessions.isEmpty } ?? false,
+            hasPlaybackSnapshot: playbackSnapshot != nil,
+            httpErrorCount: httpErrorCount,
+            logCount: logCount,
+            liveTraceCount: liveTraceCount
+        )
     }
 
     func refresh(preservingMessage: Bool = false) {
@@ -24,6 +46,7 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
         playbackSnapshot = PlaybackDiagnosticsSnapshotStore.shared.latestPlayback()
         httpErrorCount = PlaybackDiagnosticsSnapshotStore.shared.httpErrors().count
         logCount = PlaybackDiagnosticLogStore.shared.snapshot().count
+        liveTraceCount = LiveTVGlassLiveTrace.exportLines().count // 2.4 T62
         PlaybackDiagnosticTimelineStore.shared.snapshot { [weak self] snapshot in
             Task { @MainActor in
                 guard let self, self.requestID == request else { return }

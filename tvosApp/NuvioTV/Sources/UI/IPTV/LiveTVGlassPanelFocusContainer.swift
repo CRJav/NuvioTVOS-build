@@ -6,28 +6,35 @@ import UIKit
 /// `presses*` swallows, and a `shouldUpdateFocus` veto on a Left move leaving the host. Left does nothing here.
 /// The environment and Back do not cross the hosting controller: re-apply them on `content` (C0012).
 /// 2.4 T39 (G2): the same layers for Up behind a second gate, `consumesUp` (default off: other users unchanged).
+/// 2.4 T57 (G2): Up is taken by a continuous recogniser (`LiveTVGlassGuideUpPressRecognizer`, C0015: a tap fails on a
+/// hold), latched; the tap takes Left only again. The swallows and the veto stay as fallbacks.
+/// 2.4 T66 (review 12, 3): `onUp` runs once for each Up press taken (`LiveTVGlassUpConsumer.claim`, as the guide's).
 struct LiveTVGlassPanelLeftContainer<Content: View>: UIViewControllerRepresentable {
     private let content: Content
     private let consumesLeft: () -> Bool
     /// 2.4 T39 (G2): Up stays in the panel while this is true.
     private let consumesUp: () -> Bool
+    /// 2.4 T66: the panel's own Up move, at key-down.
+    private let onUp: () -> Void
 
     init(
         consumesLeft: @escaping () -> Bool,
         consumesUp: @escaping () -> Bool = { false },
+        onUp: @escaping () -> Void = {},
         @ViewBuilder content: () -> Content
     ) {
         self.content = content()
         self.consumesLeft = consumesLeft
         self.consumesUp = consumesUp
+        self.onUp = onUp
     }
 
     func makeUIViewController(context: Context) -> LiveTVGlassPanelLeftHostingController<Content> {
-        LiveTVGlassPanelLeftHostingController(rootView: content, consumesLeft: consumesLeft, consumesUp: consumesUp)
+        LiveTVGlassPanelLeftHostingController(rootView: content, consumesLeft: consumesLeft, consumesUp: consumesUp, onUp: onUp)
     }
 
     func updateUIViewController(_ controller: LiveTVGlassPanelLeftHostingController<Content>, context: Context) {
-        controller.update(rootView: content, consumesLeft: consumesLeft, consumesUp: consumesUp)
+        controller.update(rootView: content, consumesLeft: consumesLeft, consumesUp: consumesUp, onUp: onUp)
     }
 
     func sizeThatFits(
@@ -48,11 +55,20 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
     private var leftPressRecognizer: UITapGestureRecognizer?
     /// 2.4 T39 (G2): the Up gate and its swallowed press.
     private var consumesUp: () -> Bool
+    private var onUp: () -> Void // 2.4 T66
     private var consumingUpPress = false
+    /// 2.4 T57 (G2): takes a gated Up press for as long as it is down.
+    private var upPressRecognizer: LiveTVGlassGuideUpPressRecognizer?
 
-    init(rootView: Content, consumesLeft: @escaping () -> Bool, consumesUp: @escaping () -> Bool = { false }) {
+    init(
+        rootView: Content,
+        consumesLeft: @escaping () -> Bool,
+        consumesUp: @escaping () -> Bool = { false },
+        onUp: @escaping () -> Void = {}
+    ) {
         self.consumesLeft = consumesLeft
         self.consumesUp = consumesUp
+        self.onUp = onUp
         super.init(rootView: rootView)
     }
 
@@ -67,11 +83,8 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
 
         // Takes Left before the sidebar can (C0012); recognition does nothing.
         let recognizer = UITapGestureRecognizer(target: nil, action: nil)
-        // 2.4 T39 (G2): and Up, per press kind in `shouldReceive`.
-        recognizer.allowedPressTypes = [
-            NSNumber(value: UIPress.PressType.leftArrow.rawValue),
-            NSNumber(value: UIPress.PressType.upArrow.rawValue),
-        ]
+        // 2.4 T57 (G2): Left only again (was: Left and Up, 2.4 T39 (G2)).
+        recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.leftArrow.rawValue)]
         recognizer.allowedTouchTypes = []
         recognizer.delaysTouchesBegan = true
         recognizer.delaysTouchesEnded = true
@@ -79,12 +92,31 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
         recognizer.delegate = self
         leftPressRecognizer = recognizer
         view.addGestureRecognizer(recognizer)
+
+        // 2.4 T57 (G2): Up while gated is this recogniser's from key-down to release (C0015).
+        let upRecognizer = LiveTVGlassGuideUpPressRecognizer(target: nil, action: nil)
+        upRecognizer.onBegan = { [weak self] press in self?.takeUp(press) } // 2.4 T66: was nil
+        upRecognizer.delegate = self
+        upPressRecognizer = upRecognizer
+        view.addGestureRecognizer(upRecognizer)
     }
 
-    func update(rootView: Content, consumesLeft: @escaping () -> Bool, consumesUp: @escaping () -> Bool = { false }) {
+    func update(
+        rootView: Content,
+        consumesLeft: @escaping () -> Bool,
+        consumesUp: @escaping () -> Bool = { false },
+        onUp: @escaping () -> Void = {}
+    ) {
         self.consumesLeft = consumesLeft
         self.consumesUp = consumesUp
+        self.onUp = onUp
         self.rootView = rootView
+    }
+
+    /// 2.4 T66: one act per press, whichever layer took it (the recogniser, else `pressesBegan`).
+    private func takeUp(_ press: UIPress) {
+        guard LiveTVGlassUpConsumer.claim(press) else { return }
+        onUp()
     }
 
     private var shouldConsumeLeft: Bool {
@@ -122,8 +154,9 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
             consumingLeftPress = true
             remaining = excludingLeft(from: remaining)
         }
-        if remaining.contains(where: { isUpPress($0) }), shouldConsumeUp {
+        if let up = remaining.first(where: { isUpPress($0) }), shouldConsumeUp {
             consumingUpPress = true
+            takeUp(up) // 2.4 T66
             remaining = excludingUp(from: remaining)
         }
         if remaining.count == presses.count {
@@ -216,11 +249,14 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        // 2.4 T57 (G2): Up is the continuous recogniser's, latched for the failure requirement (as the guide's).
+        if gestureRecognizer === upPressRecognizer {
+            let receives = isUpPress(press) && shouldConsumeUp
+            if receives { upPressRecognizer?.consumeLatched = true }
+            return receives
+        }
         guard gestureRecognizer === leftPressRecognizer else { return false }
-        // 2.4 T39 (G2): per press kind, each behind its own gate.
-        if isLeftPress(press) { return shouldConsumeLeft }
-        if isUpPress(press) { return shouldConsumeUp }
-        return false
+        return shouldConsumeLeft // 2.4 T57 (G2): Left only, as before 2.4 T39
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -231,9 +267,17 @@ final class LiveTVGlassPanelLeftHostingController<Content: View>: UIHostingContr
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === upPressRecognizer {
+            // 2.4 T57 (G2), as the guide's Up branch: never fail itself, the Left tap or the window held-press
+            // recogniser; answer from the latch, then the live gate.
+            if otherGestureRecognizer === upPressRecognizer || otherGestureRecognizer === leftPressRecognizer
+                || otherGestureRecognizer is LiveTVGlassHeldPressRecognizer { return false }
+            return (upPressRecognizer?.consumeLatched ?? false) || shouldConsumeUp
+        }
         guard gestureRecognizer === leftPressRecognizer,
               otherGestureRecognizer !== leftPressRecognizer,
-              shouldConsumeLeft || shouldConsumeUp else { return false }  // 2.4 T39 (G2): or Up gated
+              otherGestureRecognizer !== upPressRecognizer, // 2.4 T57 (G2): see the Up branch
+              shouldConsumeLeft else { return false } // 2.4 T57 (G2): was `|| shouldConsumeUp` (2.4 T39)
         return true
     }
 }

@@ -384,6 +384,12 @@ struct CollectionFolderBrowseView: View {
             }
         )
 
+        if !Task.isCancelled { // 2.4 T63: Streaming Home on only, nothing shown.
+            CollectionFolderFailureLog.note(
+                at: "grid", sources: sources, errorKinds: batch.errorKinds, settings: ProfileSettings.current
+            )
+        }
+
         // Finalize rows once all tasks complete
         let finalRows = sourceRows.compactMap { $0 }
         catalogRows = finalRows

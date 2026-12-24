@@ -91,6 +91,8 @@ struct JellyfinClient {
 
     struct ClientError: LocalizedError {
         let message: String
+        /// The HTTP status behind `message`, when there is one (2.4 T63: logged, never shown).
+        var status: Int? = nil
         var errorDescription: String? { message }
     }
 
@@ -807,9 +809,9 @@ struct JellyfinClient {
         }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
-                throw ClientError(message: L10n.string("jellyfin_error_unauthorized", fallback: "Invalid API key or credentials"))
+                throw ClientError(message: L10n.string("jellyfin_error_unauthorized", fallback: "Invalid API key or credentials"), status: 401)
             }
-            throw ClientError(message: L10n.format("jellyfin_error_status", fallback: "Server returned status %d", http.statusCode))
+            throw ClientError(message: L10n.format("jellyfin_error_status", fallback: "Server returned status %d", http.statusCode), status: http.statusCode)
         }
     }
 }

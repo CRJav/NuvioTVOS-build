@@ -122,7 +122,7 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
         view.dismantle()
     }
 
-    final class PlaceholderContainer: UIView {
+    final class PlaceholderContainer: UIView, TVTopBarNonTabItem {
         var onWindowChange: (() -> Void)?
         /// 2.4 T52: false (the default) keeps the container unfocusable, as before.
         var selectable = false

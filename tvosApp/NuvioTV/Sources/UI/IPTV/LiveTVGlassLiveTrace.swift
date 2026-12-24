@@ -333,7 +333,12 @@ enum LiveTVGlassLiveTrace {
                         retryAfter: event.retryAfter,
                         uptime: ProcessInfo.processInfo.systemUptime
                     )
-                    message = "resp \(status) \(role) \(label)"
+                    var line = "resp \(status) \(role) \(label)"
+                    // 2.4 T61: te= only when the head named one (absent = unknown).
+                    if let te = event.transferEncoding {
+                        line += " te=\(te.lowercased().replacingOccurrences(of: " ", with: ""))"
+                    }
+                    message = line
                 }
             }
         }

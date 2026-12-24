@@ -85,6 +85,9 @@ struct PlaybackLoadRequest: Equatable {
     var forceSequentialOrigin: Bool = false
     /// Glass Live TV (2.3 T1; Android P/LiveEnginePolicy.kt:15-29): AetherEngine only, no MPV fallback.
     var liveTVGlassAetherOnly: Bool = false
+    /// Glass Library > Recordings (2.4 T59): a recording still being written plays an open-ended playlist, so
+    /// AetherEngine's duration follows the media (`LoadOptions.openEndedDurationFollowsMedia`).
+    var opensGrowingRecording: Bool = false
 
     init(
         videoURL: URL,
@@ -119,7 +122,8 @@ struct PlaybackLoadRequest: Equatable {
         nowPlayingSubtitle: String? = nil,
         startupBenchmarkToken: UUID? = nil,
         forceSequentialOrigin: Bool = false,
-        liveTVGlassAetherOnly: Bool = false
+        liveTVGlassAetherOnly: Bool = false,
+        opensGrowingRecording: Bool = false
     ) {
         self.videoURL = videoURL
         self.audioURL = audioURL
@@ -154,6 +158,7 @@ struct PlaybackLoadRequest: Equatable {
         self.startupBenchmarkToken = startupBenchmarkToken
         self.forceSequentialOrigin = forceSequentialOrigin
         self.liveTVGlassAetherOnly = liveTVGlassAetherOnly
+        self.opensGrowingRecording = opensGrowingRecording
     }
 }
 

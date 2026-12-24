@@ -61,6 +61,50 @@ private enum LiveTVGlassMultiviewMetrics {
     static let selectedLayoutColor = UIColor.white.withAlphaComponent(0.90) // LiveTVGlassTokens.accent
 }
 
+// MARK: - Menu observer (2.4 T57 (G1))
+
+/// 2.4 T57 (G1): observes Menu presses on the Multiview's view: `onBegan` at key-down, `onEnded` at its end or
+/// cancel. Never recognises, cancels or delays anything (pattern: `LiveTVGlassHeldPressRecognizer`), so every Menu
+/// handler (UIKit `pressesBegan`, SwiftUI `.onExitCommand`) still sees the press.
+final class LiveTVGlassMultiviewMenuObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    var onBegan: (() -> Void)?
+    var onEnded: (() -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        allowedTouchTypes = []
+        allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+        delegate = self
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+        super.pressesBegan(presses, with: event)
+        if presses.contains(where: { $0.type == .menu }) { onBegan?() }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+        super.pressesEnded(presses, with: event)
+        if presses.contains(where: { $0.type == .menu }) { onEnded?() }
+        state = .failed
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+        super.pressesCancelled(presses, with: event)
+        if presses.contains(where: { $0.type == .menu }) { onEnded?() }
+        state = .failed
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
 // MARK: - View controller
 
 final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecognizerDelegate {
@@ -101,9 +145,15 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     private var releasedInBackground = false
     /// 2.4 T3: the open picker or tile menu (one at a time), hosted over the grid.
     private var panelHost: UIViewController?
-    /// 2.4 T39 (G1): when the picker's own `.onExitCommand` last closed it; the same Menu press reaching
-    /// `pressesBegan` afterwards must not also end Multiview.
-    private var exitCommandClosedPanelUptime: TimeInterval?
+    /// 2.4 T57 (G1): set at a Menu press's key-down (the observer) when a panel or the controls were up, and by every
+    /// handler that closed one for it; while it holds (`menuPressKeepsMultiview`) no other handler of that press ends
+    /// Multiview. The next Menu began recomputes it (C10-3: a second Menu after the close leaves).
+    private var menuKeepsMultiview = false // was: exitCommandClosedPanelUptime, 0.5 s (2.4 T39)
+    /// 2.4 T57 (G1): when that Menu press ended; nil while it is down.
+    private var menuPressEndedUptime: TimeInterval?
+    /// 2.4 T57 (G1): the Multiview while it is on screen (Live TV switch on); the app root's exit command asks it.
+    private static weak var active: LiveTVGlassMultiviewViewController?
+    private var menuObserver: LiveTVGlassMultiviewMenuObserver?
     /// The open picker's state; nil while no picker is open.
     private var pickerModel: LiveTVGlassMultiviewPickerModel?
     /// Android `onPickChannel`'s resolve: a new pick cancels the old.
@@ -174,6 +224,20 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         recognizer.delegate = self
         arrowRecognizer = recognizer
         view.addGestureRecognizer(recognizer)
+
+        // 2.4 T57 (G1): each Menu press's rule is fixed at key-down, before any handler closes a panel.
+        Self.active = self
+        let observer = LiveTVGlassMultiviewMenuObserver(target: nil, action: nil)
+        observer.onBegan = { [weak self] in
+            guard let self else { return }
+            self.menuKeepsMultiview = self.panelHost != nil || self.controlsShown
+            self.menuPressEndedUptime = nil
+        }
+        observer.onEnded = { [weak self] in
+            self?.menuPressEndedUptime = ProcessInfo.processInfo.systemUptime
+        }
+        menuObserver = observer
+        view.addGestureRecognizer(observer)
 
         controller.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -364,10 +428,39 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     private func handleBack() {
         guard !leaving else { return }
         if controlsShown {
+            menuKeepsMultiview = true // 2.4 T57 (G1)
             hideControls()
         } else {
             exitToLiveTv()
         }
+    }
+
+    /// 2.4 T57 (G1): this Menu press began on a panel or the controls; valid until it ends + 0.3 s.
+    private var menuPressKeepsMultiview: Bool {
+        menuKeepsMultiview && (menuPressEndedUptime.map { ProcessInfo.processInfo.systemUptime - $0 < 0.3 } ?? true)
+    }
+
+    /// 2.4 T57 (G1): the app root's exit command (`NuvioTVApp` `dismissOverlay`, `.liveMultiview`) asks first; true =
+    /// the press was Multiview's (a panel or the controls closed, now or by another handler), so the root does nothing.
+    /// False (no Multiview on screen: Live TV switch off) keeps the root's old path.
+    static func claimRootExitCommand() -> Bool {
+        active?.claimExitCommand() ?? false
+    }
+
+    private func claimExitCommand() -> Bool {
+        guard !leaving else { return false }
+        if panelHost != nil {
+            menuKeepsMultiview = true
+            closePanel()
+            return true
+        }
+        if controlsShown {
+            menuKeepsMultiview = true
+            hideControls()
+            return true
+        }
+        // 2.4 T66 (review 12, 1): last (was first): the rule is also true for controls no handler has hidden yet.
+        return menuPressKeepsMultiview
     }
 
     // MARK: - Remote keys (UIKit Menu pattern, `IPTVMultiviewView.swift:365-400`)
@@ -379,11 +472,14 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         if presses.contains(where: { $0.type == .menu }) {
             // Back closes an open picker or tile menu first.
             if panelHost != nil {
+                menuKeepsMultiview = true // 2.4 T57 (G1)
                 closePanel()
-            } else if let closed = exitCommandClosedPanelUptime,
-                      ProcessInfo.processInfo.systemUptime - closed < 0.5 {
-                // 2.4 T39 (G1): this press already closed the picker through its `.onExitCommand`.
-                exitCommandClosedPanelUptime = nil
+            } else if controlsShown {
+                // 2.4 T66 (review 12, 1): before the rule, which key-down already set for the shown controls.
+                handleBack()
+            } else if menuPressKeepsMultiview {
+                // 2.4 T57 (G1): this press began on a panel or the controls, which another handler already closed.
+                // was: exitCommandClosedPanelUptime, 0.5 s (2.4 T39)
             } else {
                 handleBack()
             }
@@ -488,7 +584,9 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     ) -> Bool {
         guard gestureRecognizer === arrowRecognizer else { return false }
         // As the guide's top row: never fail itself or the window held-press recogniser.
-        if otherGestureRecognizer === arrowRecognizer || otherGestureRecognizer is LiveTVGlassHeldPressRecognizer {
+        // 2.4 T57 (G1): nor the Menu observer.
+        if otherGestureRecognizer === arrowRecognizer || otherGestureRecognizer is LiveTVGlassHeldPressRecognizer
+            || otherGestureRecognizer === menuObserver {
             return false
         }
         return (arrowRecognizer?.consumeLatched ?? false) || recognizerGate
@@ -630,7 +728,7 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
             },
             // 2.4 T39 (G1): Menu on the picker (SwiftUI's exit command) closes only the picker.
             onClose: { [weak self] in
-                self?.closePickerFromExitCommand()
+                self?.closePanelFromExitCommand() // 2.4 T57 (G1): was closePickerFromExitCommand
             }
         )
         presentPanel(UIHostingController(rootView: panel))
@@ -682,6 +780,10 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
             canAddChannel: controller.state.tileIDs.count < LiveTVGlassMultiviewLayout.maxTiles,
             onAction: { [weak self] action in
                 self?.tileMenuAction(action, tileID: id)
+            },
+            // 2.4 T57 (G1): Menu on the tile menu (SwiftUI's exit command) closes only the menu, like the picker.
+            onClose: { [weak self] in
+                self?.closePanelFromExitCommand()
             }
         )
         presentPanel(UIHostingController(rootView: panel))
@@ -753,9 +855,10 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     }
 
     /// 2.4 T39 (G1): the picker's `.onExitCommand`; records the close so `pressesBegan` does not end Multiview on it.
-    private func closePickerFromExitCommand() {
+    /// 2.4 T57 (G1): and the tile menu's; marks the press (`menuKeepsMultiview`), was the T39 uptime stamp.
+    private func closePanelFromExitCommand() {
         guard panelHost != nil else { return }
-        exitCommandClosedPanelUptime = ProcessInfo.processInfo.systemUptime
+        menuKeepsMultiview = true
         closePanel()
     }
 
