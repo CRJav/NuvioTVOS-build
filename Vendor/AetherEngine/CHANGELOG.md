@@ -31,6 +31,11 @@ the public-API contract.
   match rule is the one copied audio has. Where copied audio reopens the source because a confirmed
   overlap broke off, bridged audio hands every packet to the ordinary rebase, as before, and an engine
   reopen with bridged audio still starts the history over. Side audio stays excluded.
+  With bridged audio the check runs only just after the reader went on over a new connection
+  (`AVIOReader.liveConnectionsContinued`, which also counts a connection the source closed itself), and
+  holds packets for at most 8 s: a slate that loops, or sound that does not come back, no longer keeps
+  the picture from the output, and an ordinary seam holds no damaged picture. A check that ran into the
+  limit is not started again in the same producer.
   `LiveSourceReplayTests`.
 - **A pump restart no longer forgets that the relaxed QoS class is too slow (AE#850 follow-up, Nuvio
   host patch).** The verdict "`.utility` produced below real time" was kept on the producer, and a

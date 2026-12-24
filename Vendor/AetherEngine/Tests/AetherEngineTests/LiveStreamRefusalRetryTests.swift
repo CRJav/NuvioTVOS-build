@@ -445,6 +445,8 @@ struct LiveStreamRefusalRetryTests {
         #expect(charged.isEmpty, "\(charged)")
         // A source closing its own connections is not a drop the producer should hear about.
         #expect(reader.lastUnplannedReconnectAt == nil)
+        // It is a new connection all the same, and a source may start one by repeating itself.
+        #expect(reader.liveConnectionsContinued == 15)
     }
 
     @Test("a live connection that breaks after real data reconnects at once and is stamped as unplanned")
@@ -474,6 +476,7 @@ struct LiveStreamRefusalRetryTests {
         #expect(drained.bytes == cut + next.count)
         // The live producer reads this stamp to tie a backward PTS jump to a transcode respawn.
         #expect(reader.lastUnplannedReconnectAt != nil)
+        #expect(reader.liveConnectionsContinued >= 1)
         #expect(origin.requestCount >= 2)
     }
 
@@ -507,6 +510,8 @@ struct LiveStreamRefusalRetryTests {
         // The ends this test is about: the reader was still behind when the source closed.
         let endedAhead = tap.lines.filter { $0.contains("] \(label) live source: connection ended gen=") && !$0.contains("buffered=0KB") }
         #expect(!endedAhead.isEmpty, "every connection ended on an empty window; the serve path was not reached")
+        // Counted when a connection's first byte is read, not when the refill asks for it.
+        #expect(reader.liveConnectionsContinued == 5)
         let charged = Self.chargedReconnects(tap, label: label)
         #expect(charged.isEmpty, "\(charged)")
     }

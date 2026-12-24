@@ -90,6 +90,9 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(LivePacketReplayGuard.maximumPendingBytes, 96 * 1_024 * 1_024)
         XCTAssertEqual(LivePacketReplayGuard.maximumPendingPackets, 10_000)
         assertDocumented("Quarantine is bounded to 96 MiB and 10,000 packets", try documentation())
+        XCTAssertEqual(HLSSegmentProducer.bridgedReplayHoldLimitSeconds, 8)
+        XCTAssertEqual(HLSSegmentProducer.bridgedReplayCheckPackets, 512)
+        assertDocumented("only in the 512 packets after the reader went on over a new connection, for at most 8 s", try documentation())
     }
 
     func testEndedSwitchFlagGraceMatchesDocumentation() throws {

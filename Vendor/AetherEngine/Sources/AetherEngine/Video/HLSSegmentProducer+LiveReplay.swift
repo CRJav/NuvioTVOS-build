@@ -5,6 +5,46 @@ import AetherLibavutil
 
 // The live replay buffer: packet lifetimes across its commit, rollback, forward and free paths.
 extension HLSSegmentProducer {
+    /// Bridged audio only: the longest a possible repeat is held back, from its first held packet.
+    /// Measured on a real origin (25 opens, one row a second): the burst that carries the repeat ends
+    /// within a few seconds, but the packets behind it, which prove it, came up to 7 s after the
+    /// connection's first data. The player had 8 to 23 s left ahead.
+    static let bridgedReplayHoldLimitSeconds: TimeInterval = 8
+    /// Bridged audio only: how many packets after a new connection's first byte may open a check. A
+    /// read can still carry up to 256 KB of the old connection first, some 300 packets on a slow
+    /// channel.
+    static let bridgedReplayCheckPackets = 512
+
+    /// Whether the overlap check looks at this packet. Copied audio: always. Bridged audio: only just
+    /// after the reader went on over a new connection, so an ordinary seam or a slate that loops on
+    /// one connection goes straight to the rebase; and never again in this producer once a hold ran
+    /// into its limit, so a slate that reconnects on every pass is held once at most.
+    func checksForRepeatedLiveData() -> Bool {
+        guard audioConfig?.bridge != nil else { return true }
+        let connections = liveConnectionsContinued()
+        if let seen = bridgedReplayConnectionsSeen, seen != connections, !bridgedReplayGaveUp {
+            bridgedReplayPacketsLeft = Self.bridgedReplayCheckPackets
+        }
+        bridgedReplayConnectionsSeen = connections
+        if !replayPending.isEmpty { return true }
+        guard bridgedReplayPacketsLeft > 0 else { return false }
+        bridgedReplayPacketsLeft -= 1
+        return true
+    }
+
+    /// Hands every held packet on in read order once the hold is older than its limit. It runs as
+    /// packets arrive: while the reader waits for the source nothing is released, and the reader's own
+    /// stall reconnect or the watchdog's starvation exit ends that wait.
+    func releaseBridgedReplayPastHoldLimit() throws {
+        guard audioConfig?.bridge != nil, !replayPending.isEmpty, let since = replayHeldSince,
+              replayClock() - since >= Self.bridgedReplayHoldLimitSeconds else { return }
+        if liveReplayGuard.isDroppingReplay {
+            bridgedReplayGaveUp = true
+            bridgedReplayPacketsLeft = 0
+        }
+        try rollbackReplayCandidate(reason: "held for \(Int(Self.bridgedReplayHoldLimitSeconds)) s")
+    }
+
     func commitReplayCandidate() {
         let boundary = LivePacketReplayGuard.videoBoundarySummary(replayPending.map {
             (signature: $0.sample?.signature, corrupt: damagedLivePacketStream($0.packet, origin: $0.origin) != nil,
@@ -33,6 +73,8 @@ extension HLSSegmentProducer {
         for entry in replayReady {
             if let signature = entry.sample?.signature { liveReplayGuard.retainForwardedReplayPacket(signature) }
         }
+        // The guard still drops a late duplicate for a short tail; the check has to outlast it.
+        bridgedReplayPacketsLeft = Self.bridgedReplayCheckPackets
         replayPending.removeAll(keepingCapacity: true)
         replayPendingBytes = 0
         noCutWatchdog?.setReplayChecking(false, at: Date())
@@ -117,6 +159,8 @@ extension HLSSegmentProducer {
                 forwardUnverifiedDamagedBoundary()
             }
         }
+        // The seam is handled; with bridged audio the next one is an ordinary seam again.
+        bridgedReplayPacketsLeft = 0
         liveReplayGuard.reset()
     }
 
