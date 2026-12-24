@@ -9918,8 +9918,8 @@ class PlayerViewModel: ObservableObject {
         }
         let buffer = aether.liveTVGlassBufferAheadMs()
         let aheadSec = max(0, buffer.aheadMs / 1_000)
-        // 2.4 T80: the PCM catch-up's reading, the engine's segment cache included. The passthrough seek and the rejoin
-        // watch keep `aheadSec`.
+        // 2.4 T80: the PCM catch-up's reading, the engine's segment cache included; 2.4 T87: the rejoin watch's too. The
+        // passthrough seek keeps `aheadSec`.
         let downloadedSec = max(0, aether.liveTVGlassDownloadedAheadMs(playerAheadMs: buffer.aheadMs) / 1_000)
         let loadGeneration = sessionCoordinator.loadGeneration
 
@@ -9982,7 +9982,7 @@ class PlayerViewModel: ObservableObject {
             }
             // 2.4 T11 (Android review M2): the rejoin watch runs during a catch-up too; a reopen ends it as a rebuilt player.
             if settled, !liveTVGlassChangeInFlight, !liveTVGlassRejoinRunning {
-                liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: aheadSec, nowMs: nowMs)
+                liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, nowMs: nowMs)
             }
             return
         }
@@ -9994,7 +9994,7 @@ class PlayerViewModel: ObservableObject {
         // Android `channelSwitchJob?.isActive`: a change, LIVE, Sources or reconnect resolving, or a rejoin check running.
         if !settled || liveTVGlassChangeInFlight || liveTVGlassRejoinRunning { return }
         // 2.4 T11: the watch reads the clients for the whole tune-in; the catch-up decision does not wait for it.
-        liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: aheadSec, nowMs: nowMs)
+        liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, nowMs: nowMs)
         if !rt.catchUpDone {
             runLiveTVGlassCatchUp(aether: aether, key: key, playerAheadSec: aheadSec, downloadedSec: downloadedSec, buffer: buffer, nowMs: nowMs)
         }
@@ -10253,7 +10253,8 @@ class PlayerViewModel: ObservableObject {
         if case .error = status { statusIsError = true }
         let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
         let stillGood = engine.playbackPhase == .playing
-            && aether.liveTVGlassBufferAheadMs().aheadMs / 1_000 > LiveTVGlassRejoin.REJOIN_MIN_BUFFER_SEC
+            && aether.liveTVGlassDownloadedAheadMs(playerAheadMs: aether.liveTVGlassBufferAheadMs().aheadMs) / 1_000
+                > LiveTVGlassRejoin.REJOIN_MIN_BUFFER_SEC // 2.4 T87: as the watch's reading
             && !hasError && engine.state != .paused && !rt.pausedSinceOpen
         if !stillGood {
             if !rt.rejoinGuardLogged {
