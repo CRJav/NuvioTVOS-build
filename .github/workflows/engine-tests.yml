@@ -8,6 +8,12 @@ on:
         description: "swift test --filter value; empty runs every test"
         required: false
         default: ""
+      base:
+        description: "commit whose engine is tested instead, for comparison; empty tests this one"
+        required: false
+        default: ""
+
+run-name: "engine-tests ${{ inputs.base }} ${{ inputs.filter }}"
 
 permissions:
   contents: read
@@ -15,12 +21,24 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: Vendor/AetherEngine
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Use the comparison engine
+        if: inputs.base != ''
+        working-directory: .
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          git rm -rq Vendor/AetherEngine
+          git checkout "$BASE" -- Vendor/AetherEngine
+          git checkout ${{ github.sha }} -- Vendor/AetherEngine/Tests/AetherEngineTests/ProducerMarchCoverageTests.swift
+          git status --short | head -20
       - name: Build tests
         run: swift build --build-tests
       - name: Run tests
