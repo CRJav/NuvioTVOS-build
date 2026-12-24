@@ -583,6 +583,10 @@ final class ChunkedBodyDecoder {
         buffer.append(data)
     }
 
+    /// 2.4 T64, read by tests only: the bytes `buffer`'s storage spans, a consumed prefix included.
+    /// `count` hides that prefix (a slice starts past it); `endIndex` counts it.
+    var retainedBytes: Int { buffer.endIndex }
+
     /// Up to `limit` decoded body bytes, or nil when the buffer holds no complete body bytes yet.
     /// nil with `isComplete` set is the end of the body.
     func take(upTo limit: Int) throws -> Data? {
