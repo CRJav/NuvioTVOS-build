@@ -5991,7 +5991,9 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             choice: upscaleScalerChoice,
             lowResEnabled: lowResUpscalingSetting,
             isAnime: request.isAnime,
-            isLive: isLive
+            isLive: isLive,
+            // 2.4 T76: true for every glass recording, finished ones included.
+            isGlassRecording: request.opensGrowingRecording
         )
         let upscalesLowResolutionVideo = upscaleConfig.upscalesLowResolutionVideo
         let upscaleScaler = upscaleConfig.scaler
@@ -6387,6 +6389,17 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             return (position, Int64((forward * 1000).rounded()))
         }
         return (position, 0)
+    }
+
+    /// 2.4 T80: everything downloaded ahead of the playhead in ms, the engine's live segment cache included
+    /// (`LiveTVGlassTuneInRules.downloadedAheadMs`); `playerAheadMs` is `liveTVGlassBufferAheadMs()`'s. Read-only.
+    func liveTVGlassDownloadedAheadMs(playerAheadMs: Int64) -> Int64 {
+        LiveTVGlassTuneInRules.downloadedAheadMs(
+            playerAheadMs: playerAheadMs,
+            positionSec: engine.clock.currentTime,
+            liveEdgeSec: engine.currentItemLiveEdgeTime,
+            targetDurationSec: engine.liveTargetDurationSeconds
+        )
     }
 
     func setAspectMode(_ mode: PlayerAspectMode) {
@@ -7093,14 +7106,17 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
     /// Upscaling stays enabled by default; users can opt out in Settings.
     nonisolated static let defaultUpscalingEnabled = true
 
+    /// 2.4 T76: a glass recording is never upscaled, like a live channel. The upscale stage puts a finished recording
+    /// (SDR up to 1080p) on AetherEngine's software path, and tvOS never offers Picture in Picture there.
     nonisolated static func resolvedUpscaleConfiguration(
         choice: String?,
         lowResEnabled: Bool,
         isAnime: Bool,
-        isLive: Bool = false
+        isLive: Bool = false,
+        isGlassRecording: Bool = false
     ) -> (upscalesLowResolutionVideo: Bool, scaler: UpscaleScaler, upscalesFullHDVideo: Bool) {
         let normalized = choice ?? "smart"
-        let upscalesLowRes = !isLive && lowResEnabled && normalized != "off"
+        let upscalesLowRes = !isLive && !isGlassRecording && lowResEnabled && normalized != "off"
         let scaler: UpscaleScaler
         switch normalized {
         case "lineArt":

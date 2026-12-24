@@ -271,6 +271,19 @@ enum LiveTVGlassMultiviewFailureRules {
             || (domain == "NSOSStatusErrorDomain" && code == -12913)
     }
 
+    /// 2.4 T41 (G5), T46 (C10-1), T77: a tile with no picture 20 s after its open is read as "out of decoders" without
+    /// an engine error only when this is its first open (`reconnectAwaited`, `drewBefore` false), another tile draws,
+    /// and the engine has read a video track from this stream (`sourceHasVideo`). With no video track the server has
+    /// sent nothing to decode: a counted failed try, which ends in the channel's own "not sending video" words.
+    static func infersDecoderLimit(
+        reconnectAwaited: Bool,
+        drewBefore: Bool,
+        sourceHasVideo: Bool,
+        otherTileDraws: Bool
+    ) -> Bool {
+        !reconnectAwaited && !drewBefore && sourceHasVideo && otherTileDraws
+    }
+
     /// The log line's `class=`: the Dispatcharr class of an HTTP answer, else `decoder` or `unreachable`.
     static func failureClass(httpStatus: Int?, decoderError: Bool) -> String {
         guard let httpStatus else { return decoderError ? "decoder" : "unreachable" }

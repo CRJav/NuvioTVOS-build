@@ -118,6 +118,12 @@ struct LiveTVGlassScreen: View {
     @State private var firstGuideOfVisit = true
     @State private var viewerChoseGuide = false
     @State private var enteredGuideKey: GuideEntryKey?
+    /// 2.4 T78: the open check that a focus claim landed (`confirmLanding`); nil once it landed or gave up.
+    @State private var landingTask: Task<Void, Never>?
+    /// 2.4 T78: a field of this screen had focus in this visit, so focus in the top bar later is the viewer's own move.
+    @State private var screenHadFocus = false
+    /// 2.4 T78: the guide arrived while the viewer was in the top bar; the entry runs when he comes back down.
+    @State private var guideEntryWaits = false
     /// The 1 s focus debounce before a preview starts.
     @State private var previewDebounce: Task<Void, Never>?
     /// "Preview before full screen" (2.2.1 T7): the channel a press last previewed; the probe's end keeps it.
@@ -185,6 +191,7 @@ struct LiveTVGlassScreen: View {
             .onChange(of: isActive) { _, active in
                 // Leaving Live TV stops a running probe (no message) and closes the programme and catch-up dialogs.
                 if !active {
+                    cancelLanding()
                     streamProbe.stop()
                     guideCursor.detail = nil
                     catchupDetail = nil
@@ -197,9 +204,11 @@ struct LiveTVGlassScreen: View {
                 // A claim made while the tab was hidden or disabled is dropped (2.2.1 T22).
                 if active { scheduleFocusReclaim() }
             }
-            .onChange(of: scenePhase) { _, phase in
+            .onChange(of: scenePhase) { old, phase in
+                if old == .active, isActive { logLeave() } // 2.4 T78
                 // Android onPause: the probe stops with the paused message.
                 if phase != .active { streamProbe.stop(paused: true) }
+                if phase != .active { cancelLanding() }
                 syncActive()
                 syncPreview()
                 if phase == .active { scheduleFocusReclaim() }
@@ -208,10 +217,11 @@ struct LiveTVGlassScreen: View {
             // tab; focus dropped meanwhile is claimed again (2.2.1 T22).
             .onChange(of: inheritedEnabled) { _, enabled in
                 debugSyncLockReadout() // DEBUG lock 2.2.1 T22 — remove in 2.3
-                if enabled { scheduleFocusReclaim() }
+                if enabled { scheduleFocusReclaim() } else { cancelLanding() }
             }
             .onChange(of: debugPromptUp) { _, _ in debugSyncLockReadout() } // DEBUG lock 2.2.1 T22 — remove in 2.3
             .onDisappear {
+                cancelLanding()
                 streamProbe.stop()
                 // 2.2.2 T1 (3-7 b): a tab change rebuilds this screen without onChange(isActive), so the preview's
                 // engine is released here. Only the stop is copied from IPTVLiveView.swift:866: its full-screen
@@ -314,14 +324,28 @@ struct LiveTVGlassScreen: View {
                 default:
                     break
                 }
+                if field != nil {
+                    screenHadFocus = true
+                    if guideEntryWaits, panel == .none { enterGuide() } // 2.4 T78
+                }
             }
             .onChange(of: topFocusKey, initial: true) { _, _ in focusTopControlIfNoGuide() }
             .onChange(of: guideEntryKey) { _, key in
                 if key.channelsEmpty {
                     enteredGuideKey = nil
+                    guideEntryWaits = false
                     return
                 }
                 guard key != enteredGuideKey, key.selection != nil, panel == .none else { return }
+                // 2.4 T78: a late guide does not pull a viewer who went to the top bar back out of it.
+                if LiveTVGlassEntryLanding.arrivalWaits(
+                    focusInTopBar: TVTopBarAlongBarHold.isFocusInBar,
+                    screenHadFocus: screenHadFocus,
+                    claimOpen: landingTask != nil
+                ) {
+                    guideEntryWaits = true
+                    return
+                }
                 enterGuide()
             }
             // 2.4 T51: Down or Select out of the top bar after a move along it; the entry claims stood down.
@@ -921,6 +945,7 @@ struct LiveTVGlassScreen: View {
     private func closePanel(focus target: Field) {
         panel = .none
         DispatchQueue.main.async { focusedField = target }
+        confirmLanding(on: target)
         // A focus claim dropped while the panel tears down is claimed again when nothing is focused (2.2.1 T31).
         scheduleFocusReclaim()
     }
@@ -2004,6 +2029,8 @@ struct LiveTVGlassScreen: View {
         guard panel == .none, !menuOrLockOpen, hasProvider, model.channels.isEmpty else { return }
         let target = topControlField
         DispatchQueue.main.async { focusedField = target }
+        // 2.4 T78: rows that vanished under the focus; a first claim of a visit stays a single one.
+        if screenHadFocus { confirmLanding(on: target) }
     }
 
     private var guideEntryKey: GuideEntryKey {
@@ -2015,6 +2042,8 @@ struct LiveTVGlassScreen: View {
         firstGuideOfVisit = true
         viewerChoseGuide = false
         enteredGuideKey = nil
+        screenHadFocus = false
+        guideEntryWaits = false
         if panel == .none, model.selection != nil, !model.channels.isEmpty {
             enterGuide()
         }
@@ -2028,17 +2057,94 @@ struct LiveTVGlassScreen: View {
         guard !TVTopBarAlongBarHold.isHeld else { return }
         guard model.selection != nil, let first = model.channels.first else { return }
         enteredGuideKey = guideEntryKey
+        guideEntryWaits = false
         guideCursor = LiveTVGlassGuideCursor.atNow(Date())
         let restoreID = restoreChannelID
         restoreChannelID = nil
+        let request: GuideScrollRequest
         if let restoreID, model.channels.contains(where: { $0.id == restoreID }) {
-            guideScrollRequest = GuideScrollRequest(channelID: restoreID, focus: .channel(restoreID), anchor: .top)
+            request = GuideScrollRequest(channelID: restoreID, focus: .channel(restoreID), anchor: .top)
         } else if firstGuideOfVisit && !viewerChoseGuide {
-            guideScrollRequest = GuideScrollRequest(channelID: first.id, focus: .dropdown, anchor: .top)
+            request = GuideScrollRequest(channelID: first.id, focus: .dropdown, anchor: .top)
         } else {
-            guideScrollRequest = GuideScrollRequest(channelID: first.id, focus: .channel(first.id), anchor: .top)
+            request = GuideScrollRequest(channelID: first.id, focus: .channel(first.id), anchor: .top)
         }
+        guideScrollRequest = request
         firstGuideOfVisit = false
+        confirmLanding(on: request.focus)
+    }
+
+    /// 2.4 T78 (device check 5 new fault 3): a claim is one `focusedField` write, and tvOS drops it when its row is not
+    /// drawn or enabled yet (the guide sits two hosting controllers deep). The highlight that the closed folder list
+    /// gave up then stays in the top bar, where `reclaimFocusIfLost` sees a focused item and does nothing. So: check
+    /// that it landed and claim again while it did not. The rules are `LiveTVGlassEntryLanding`.
+    private func confirmLanding(on target: Field) {
+        landingTask?.cancel()
+        landingTask = Task { @MainActor in
+            var landing = LiveTVGlassEntryLanding()
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(LiveTVGlassEntryLanding.interval * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                let step = landing.step(
+                    focus: Self.landingFocus(),
+                    field: focusedField == target ? .target : (focusedField == nil ? .none : .other),
+                    claimPending: guideScrollRequest != nil,
+                    blocked: panel != .none || menuOrLockOpen || showingSettings || TVTopBarAlongBarHold.isHeld
+                )
+                switch step {
+                case .wait:
+                    continue
+                case .claimAgain:
+                    claimAgain(target)
+                case .landed, .standDown:
+                    if landing.claimsAgain > 0 {
+                        LiveTVGlassLiveTrace.log("entry focus \(step) claimsAgain=\(landing.claimsAgain)")
+                    }
+                    landingTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    /// The same claim once more. A field that kept its value although focus is elsewhere is cleared first: writing the
+    /// same value again would do nothing.
+    private func claimAgain(_ target: Field) {
+        if focusedField == target { focusedField = nil }
+        if case .channel(let id) = target {
+            guard model.channels.contains(where: { $0.id == id }) else { return }
+            guideScrollRequest = GuideScrollRequest(channelID: id, focus: target, anchor: .top)
+        } else {
+            DispatchQueue.main.async { focusedField = target }
+        }
+    }
+
+    /// 2.4 T78 (device check 5 new fault 1: one Menu left the app, cause unknown): where the highlight was when Live TV
+    /// left the foreground. `focus=topBar` with `barFor` longer than the Menu press: something had moved the highlight
+    /// there before it. `focus=elsewhere`: it was still in the screen, so tvOS left the app from there.
+    private func logLeave() {
+        let field: String
+        switch focusedField {
+        case .channel?: field = "row"
+        case .options?: field = "rowOptions"
+        case .some(let control): field = String(describing: control)
+        case nil: field = "none"
+        }
+        let barFor = TVTopBarAlongBarHold.secondsSinceFocusEnteredBar.map { String(format: "%.1fs", $0) } ?? "never"
+        LiveTVGlassLiveTrace.log(
+            "leave focus=\(Self.landingFocus()) field=\(field) panel=\(panel) menu=\(menuOrLockOpen) "
+                + "enabled=\(inheritedEnabled) barFor=\(barFor)"
+        )
+    }
+
+    private func cancelLanding() {
+        landingTask?.cancel()
+        landingTask = nil
+    }
+
+    private static func landingFocus() -> LiveTVGlassEntryLanding.Focus {
+        if TVTopBarAlongBarHold.isFocusInBar { return .topBar }
+        return keyWindowFocusedItem() == nil ? .nothing : .elsewhere
     }
 
     /// 2.4 T51: focus left the top bar after a move along it: the claim the hold skipped (Add a provider, the

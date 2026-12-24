@@ -403,8 +403,11 @@ struct CollectionFolderBrowseView: View {
         items = combinedItems
 
         if items.isEmpty,
-           let firstFailureMessage = sources.indices.compactMap({ batch.errorMessages[$0] }).first {
-            errorMessage = firstFailureMessage
+           let failureMessage = CollectionFolderFailureWords.gridMessage( // 2.4 T79: switch off, the first message
+               sources: sources, messages: batch.errorMessages, errorKinds: batch.errorKinds,
+               streamingHomeActive: CollectionFolderFailureLog.isActive(settings: ProfileSettings.current)
+           ) {
+            errorMessage = failureMessage
         }
         isLoading = false
 

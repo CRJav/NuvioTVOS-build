@@ -302,26 +302,47 @@ final class PictureInPictureManager: NSObject, ObservableObject {
 
     // MARK: - Actions
 
-    func startPictureInPicture() {
-        guard isPictureInPictureSupported else { return }
+    /// Returns why the press was refused (`PlayerPiPStartRefusal.reason`), nil when AVKit is asked to start.
+    @discardableResult
+    func startPictureInPicture() -> String? {
+        guard isPictureInPictureSupported else { return nil }
         rebuildPipControllerIfNeeded()
+        let refusal = logStartRefusal()
 
         guard let pip = pipController else {
             print("[PictureInPicture] Cannot start: no AVPictureInPictureController instance")
-            return
+            return refusal
         }
 
         // AVKit may ignore a start while unavailable instead of sending a failure callback.
-        guard pip.isPictureInPicturePossible, pipStartState.begin() else { return }
+        guard pip.isPictureInPicturePossible, pipStartState.begin() else { return refusal }
         let startingGeneration = sessionGeneration
         let startingAetherController = activeAetherController
         // Protect the source from lifecycle parking in the gap before willStart.
         startingAetherController?.engine.pictureInPictureActive = true
         guard sessionGeneration == startingGeneration, pipController === pip,
-              activeAetherController === startingAetherController, pipStartState.isStarting else { return }
+              activeAetherController === startingAetherController, pipStartState.isStarting else { return nil }
 
         print("[PictureInPicture] Requesting startPictureInPicture (isPossible=\(pip.isPictureInPicturePossible))")
         pip.startPictureInPicture()
+        return nil
+    }
+
+    /// 2.4 T76: the guards in `startPictureInPicture` drop a press silently; this names the reason in the export.
+    private func logStartRefusal() -> String? {
+        let engine = activeAetherController?.engine
+        guard let reason = PlayerPiPStartRefusal.reason(
+            hasController: pipController != nil,
+            isPossible: pipController?.isPictureInPicturePossible ?? false,
+            isInProgress: pipStartState.isInProgress,
+            onSoftwarePath: engine?.playbackBackend == .software
+        ) else { return nil }
+        PlaybackDiagnosticLogStore.shared.append(
+            source: "PictureInPicture",
+            message: "start refused: \(reason) backend=\(engine?.playbackBackend.rawValue ?? "none") "
+                + "nativeLayer=\(engine?.nativePlayerLayer != nil) upscale=\(engine?.activeUpscale != nil)"
+        )
+        return reason
     }
 
     func stopPictureInPicture() {

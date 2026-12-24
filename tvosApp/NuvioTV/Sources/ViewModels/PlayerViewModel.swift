@@ -9898,6 +9898,7 @@ class PlayerViewModel: ObservableObject {
             rt.fast = false
             rt.catchUpDone = true
             print("[LiveTVGlass] catch-up method=SPEED end=-1s start=\(rt.fastStartAheadSec)s reason=player released (Home or left the player) elapsed=\((Self.liveTVGlassNowMs() - rt.fastStartedAtMs) / 1_000)s")
+            LiveTVGlassLiveTrace.log("catchup end reason=player released start=\(rt.fastStartAheadSec)s")
         }
         rt.fastLoadGeneration = nil
         rt.lastLoadGeneration = nil
@@ -9917,6 +9918,9 @@ class PlayerViewModel: ObservableObject {
         }
         let buffer = aether.liveTVGlassBufferAheadMs()
         let aheadSec = max(0, buffer.aheadMs / 1_000)
+        // 2.4 T80: the PCM catch-up's reading, the engine's segment cache included. The passthrough seek and the rejoin
+        // watch keep `aheadSec`.
+        let downloadedSec = max(0, aether.liveTVGlassDownloadedAheadMs(playerAheadMs: buffer.aheadMs) / 1_000)
         let loadGeneration = sessionCoordinator.loadGeneration
 
         // An open (a new load: Home return, LIVE, a reconnect, a zap) opens the catch-up decision again.
@@ -9952,6 +9956,7 @@ class PlayerViewModel: ObservableObject {
             rt.fastLoadGeneration = nil
             engine.setRate(playbackSpeed.rawValue)
             print("[LiveTVGlass] catch-up method=SPEED ended: the player was rebuilt (new instance runs at the viewer's speed)")
+            LiveTVGlassLiveTrace.log("catchup end reason=player rebuilt start=\(rt.fastStartAheadSec)s")
         }
         // A running PCM catch-up ends when the buffer is under the target, the setting goes off, or the track turns Dolby.
         // 2.4 T11: the channel the rejoin watch reads (nil on a Home start: the watch reads nothing).
@@ -9960,20 +9965,20 @@ class PlayerViewModel: ObservableObject {
             let path = Self.liveTVGlassAudioPath(engine.audioDelivery)
             if rt.reopenRunning {
                 // 2.4 T11: a rejoin reopen's break is named as such.
-                endLiveTVGlassCatchUpSpeed(reason: "rejoin reopen", endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: "rejoin reopen", endAheadSec: downloadedSec)
             } else if rt.pausedSinceOpen {
-                endLiveTVGlassCatchUpSpeed(reason: "paused by the viewer", endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: "paused by the viewer", endAheadSec: downloadedSec)
             } else if !liveTVGlassCatchUpEnabled() {
-                endLiveTVGlassCatchUpSpeed(reason: "setting turned off", endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: "setting turned off", endAheadSec: downloadedSec)
             } else if path != .pcm {
-                endLiveTVGlassCatchUpSpeed(reason: Self.liveTVGlassCatchUpTrackEndReason(path), endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: Self.liveTVGlassCatchUpTrackEndReason(path), endAheadSec: downloadedSec)
             } else if liveTVGlassEndPending {
                 // A stream that ended reads 0 s ahead: that is the end, not the target reached.
-                endLiveTVGlassCatchUpSpeed(reason: "stream ended", endAheadSec: aheadSec)
-            } else if LiveTVGlassTuneInRules.catchUpSpeedIsDone(bufferAheadSec: aheadSec) {
-                endLiveTVGlassCatchUpSpeed(reason: "reached", endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: "stream ended", endAheadSec: downloadedSec)
+            } else if LiveTVGlassTuneInRules.catchUpSpeedIsDone(bufferAheadSec: downloadedSec) {
+                endLiveTVGlassCatchUpSpeed(reason: "reached", endAheadSec: downloadedSec)
             } else if nowMs - rt.fastStartedAtMs > LiveTVGlassTuneInRules.CATCH_UP_MAX_MS {
-                endLiveTVGlassCatchUpSpeed(reason: "time limit", endAheadSec: aheadSec)
+                endLiveTVGlassCatchUpSpeed(reason: "time limit", endAheadSec: downloadedSec)
             }
             // 2.4 T11 (Android review M2): the rejoin watch runs during a catch-up too; a reopen ends it as a rebuilt player.
             if settled, !liveTVGlassChangeInFlight, !liveTVGlassRejoinRunning {
@@ -9991,7 +9996,7 @@ class PlayerViewModel: ObservableObject {
         // 2.4 T11: the watch reads the clients for the whole tune-in; the catch-up decision does not wait for it.
         liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: aheadSec, nowMs: nowMs)
         if !rt.catchUpDone {
-            runLiveTVGlassCatchUp(aether: aether, key: key, aheadSec: aheadSec, buffer: buffer, nowMs: nowMs)
+            runLiveTVGlassCatchUp(aether: aether, key: key, playerAheadSec: aheadSec, downloadedSec: downloadedSec, buffer: buffer, nowMs: nowMs)
         }
     }
 
@@ -10391,7 +10396,8 @@ class PlayerViewModel: ObservableObject {
     private func runLiveTVGlassCatchUp(
         aether: AetherPlaybackController,
         key: String,
-        aheadSec: Int64,
+        playerAheadSec: Int64,
+        downloadedSec: Int64,
         buffer: (positionMs: Int64, aheadMs: Int64),
         nowMs: Int64
     ) {
@@ -10399,6 +10405,7 @@ class PlayerViewModel: ObservableObject {
         let enabled = liveTVGlassCatchUpEnabled()
         if !enabled {
             rt.catchUpDone = true
+            LiveTVGlassLiveTrace.log("catchup skipped reason=setting off")
             return
         }
         let engine = aether.engine
@@ -10408,6 +10415,8 @@ class PlayerViewModel: ObservableObject {
             return
         }
         let audio = engine.audioDelivery.rawValue
+        // 2.4 T80: SPEED decides on everything downloaded (Android's buffer ahead); SEEK keeps the player's own reading.
+        let aheadSec = path == .passthrough ? playerAheadSec : downloadedSec
         // Not done at the first sample; re-checked once per tick for CATCH_UP_WINDOW_MS, started as soon as one qualifies.
         if rt.catchUpWindowStartMs == 0 { rt.catchUpWindowStartMs = nowMs }
         let sinceWindowMs = nowMs - rt.catchUpWindowStartMs
@@ -10429,6 +10438,7 @@ class PlayerViewModel: ObservableObject {
         rt.catchUpDone = true
         if step == .skipPaused {
             print("[LiveTVGlass] catch-up skipped: the viewer paused since the channel was opened; no catch-up start channel=\(key)")
+            LiveTVGlassLiveTrace.log("catchup skipped reason=paused ahead=\(aheadSec)s")
             return
         }
         let target = LiveTVGlassTuneInRules.CATCH_UP_TARGET_SEC
@@ -10438,8 +10448,10 @@ class PlayerViewModel: ObservableObject {
         case .speed:
             if playbackSpeed.rawValue != 1 {
                 print("[LiveTVGlass] catch-up method=SPEED skipped: the viewer's playback speed is \(playbackSpeed.rawValue)x, not 1.0x; catch-up not started audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup skipped reason=viewer speed \(playbackSpeed.rawValue) ahead=\(aheadSec)s")
             } else if step == .giveUp {
                 print("[LiveTVGlass] catch-up method=SPEED skipped: start=\(aheadSec)s is under \(target)s after \(sinceWindowMs / 1_000)s of checking audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup skipped reason=under target ahead=\(aheadSec)s player=\(playerAheadSec)s audio=\(audio)")
             } else {
                 engine.setRate(LiveTVGlassTuneInRules.catchUpSpeedFor(running: true))
                 rt.fast = true
@@ -10448,15 +10460,18 @@ class PlayerViewModel: ObservableObject {
                 rt.fastStartedAtMs = nowMs
                 // Android also calls AutoDelayStore.noteLagChanged (the Sports card delay): 2.6/2.7 (R2.3-005).
                 print("[LiveTVGlass] catch-up method=SPEED start=\(aheadSec)s speed=\(LiveTVGlassTuneInRules.CATCH_UP_SPEED) audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup start ahead=\(aheadSec)s player=\(playerAheadSec)s speed=\(LiveTVGlassTuneInRules.CATCH_UP_SPEED) audio=\(audio)")
             }
         case .seek:
             // Passthrough audio: a rate change would leave the bitstream path, so the rate is never set here.
             let seekable = Self.liveTVGlassCatchUpSeekable(engine)
             if seekTarget == nil {
                 print("[LiveTVGlass] catch-up method=SEEK skipped: start=\(aheadSec)s leaves under \(LiveTVGlassTuneInRules.CATCH_UP_MIN_SEEK_GAIN_SEC)s to gain after \(sinceWindowMs / 1_000)s of checking seekable=\(seekable) audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup seek skipped reason=under gain ahead=\(aheadSec)s audio=\(audio)")
             } else if !seekable {
                 // The software route has no native item to snap: a seek there would restart the stream, so nothing is done.
                 print("[LiveTVGlass] catch-up method=SEEK skipped: stream is not seekable seekable=false start=\(aheadSec)s audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup seek skipped reason=not seekable ahead=\(aheadSec)s audio=\(audio)")
             } else {
                 rt.seekStartSec = aheadSec
                 rt.seekTargetSec = target
@@ -10466,6 +10481,7 @@ class PlayerViewModel: ObservableObject {
                 }
                 rt.seekResultLogAtMs = nowMs + LiveTVGlassTuneInRules.SEEK_RESULT_LOG_DELAY_MS
                 print("[LiveTVGlass] catch-up method=SEEK seekable=true start=\(aheadSec)s seek to \(target)s ahead audio=\(audio) channel=\(key)")
+                LiveTVGlassLiveTrace.log("catchup seek ahead=\(aheadSec)s target=\(target)s audio=\(audio)")
             }
         }
     }
@@ -10490,6 +10506,7 @@ class PlayerViewModel: ObservableObject {
         }
         let elapsedMs = Self.liveTVGlassNowMs() - rt.fastStartedAtMs
         print("[LiveTVGlass] catch-up method=SPEED end=\(endAheadSec ?? -1)s start=\(rt.fastStartAheadSec)s reason=\(reason) elapsed=\(elapsedMs / 1_000)s")
+        LiveTVGlassLiveTrace.log("catchup end reason=\(reason) ahead=\(endAheadSec ?? -1)s start=\(rt.fastStartAheadSec)s elapsed=\(elapsedMs / 1_000)s")
     }
 
     // MARK: - Glass live player open errors and backup stream (2.3 T8)
@@ -12822,7 +12839,17 @@ class PlayerViewModel: ObservableObject {
             showPlayerToast("Picture in Picture is unavailable for this Watch Party source")
             return
         }
-        PictureInPictureManager.shared.startPictureInPicture()
+        let refusal = PictureInPictureManager.shared.startPictureInPicture()
+        if PlayerPiPStartRefusal.showsRecordingMessage(
+            reason: refusal,
+            contentID: activeMeta?.id,
+            glassSwitchOn: LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
+        ) {
+            showPlayerToast(L10n.string(
+                "player_pip_unavailable_recording",
+                fallback: "Picture in Picture isn't available for this recording"
+            ))
+        }
     }
 
     func stopPictureInPicture() {

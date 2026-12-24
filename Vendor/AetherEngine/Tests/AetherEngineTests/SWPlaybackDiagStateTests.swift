@@ -36,6 +36,58 @@ struct SWPlaybackDiagStateTests {
         #expect(s.rebuffering)
     }
 
+    /// A long seek's source read outlasts the starvation timeout: the time tick stops the clock and records
+    /// the hold while the pump is inside the read. The pump's end-of-pass write used to carry its own,
+    /// older "not held" and erase it, so nothing started the clock again.
+    @Test("The pump's end-of-pass write keeps a hold taken during its read, and the hold can end")
+    func pumpWriteKeepsTheTimeTicksHold() {
+        let diag = SWPlaybackDiagState()
+        diag.audioFlushed(generation: 1)
+        #expect(diag.setRebuffering(true, generation: 1))
+        diag.update(lastAudioPts: 3455.05, parked: 228, generation: 1)
+        #expect(diag.snapshot.rebuffering)
+
+        let s = diag.snapshot
+        let action = SWSoftwareClockStarvationPolicy.action(
+            clockArmed: true, isPlaying: true, seekInFlight: false, sourceExhausted: s.sourceExhausted,
+            hasAudio: true, rebuffering: s.rebuffering, now: s.lastMediaProgressAt,
+            lastMediaProgressAt: s.lastMediaProgressAt, videoFrameGeneration: s.videoFrameGeneration,
+            rebufferVideoFrameGeneration: s.rebufferVideoFrameGeneration, audioLead: s.lastAudioPts - 3451.02)
+        #expect(action == .resume)
+    }
+
+    @Test("A seek during a hold clears it, and the old pass can neither bring it back nor take a new one")
+    func seekDuringAHoldClearsIt() {
+        let diag = SWPlaybackDiagState()
+        #expect(diag.setRebuffering(true, generation: 0))
+        // Two seeks in a row; the pump is still finishing its pass from before the first.
+        diag.audioFlushed(generation: 1)
+        diag.audioFlushed(generation: 2)
+        diag.update(lastAudioPts: 16.11, parked: 95, generation: 0)
+        #expect(!diag.snapshot.rebuffering)
+        #expect(!diag.setRebuffering(true, generation: 0))
+        #expect(!diag.setRebuffering(true, generation: 1))
+        #expect(!diag.snapshot.rebuffering)
+        #expect(diag.setRebuffering(true, generation: 2))
+    }
+
+    @Test("The clock is stopped only when the hold is taken, never for a refused one")
+    func refusedHoldLeavesTheClockAlone() {
+        let diag = SWPlaybackDiagState()
+        var stops = 0
+        diag.audioFlushed(generation: 1)
+        // From before the seek: refused, so nothing would ever start the clock again.
+        #expect(!diag.setRebuffering(true, generation: 0, stoppingClock: { stops += 1 }))
+        #expect(stops == 0)
+        #expect(!diag.snapshot.rebuffering)
+        #expect(diag.setRebuffering(true, generation: 1, stoppingClock: { stops += 1 }))
+        #expect(stops == 1)
+        // The other owner holds already and may be lifting it right now.
+        #expect(!diag.setRebuffering(true, generation: 1, stoppingClock: { stops += 1 }))
+        #expect(stops == 1)
+        #expect(diag.snapshot.rebuffering)
+    }
+
     @Test("The first write on the post-seek generation publishes the fresh marker")
     func freshWriteLands() {
         let diag = SWPlaybackDiagState()

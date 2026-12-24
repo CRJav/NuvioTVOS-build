@@ -237,6 +237,38 @@ final class PictureInPictureTests: XCTestCase {
         XCTAssertFalse(manager.restoreFullscreenFromApp())
     }
 
+    /// 2.4 T76: a refused press names its reason in the diagnostics export; an accepted one logs nothing.
+    func testStartRefusalNamesItsReason() {
+        func reason(_ controller: Bool, _ possible: Bool, _ progress: Bool, _ software: Bool) -> String? {
+            PlayerPiPStartRefusal.reason(
+                hasController: controller, isPossible: possible, isInProgress: progress, onSoftwarePath: software
+            )
+        }
+        XCTAssertNil(reason(true, true, false, false))
+        XCTAssertEqual(reason(false, false, false, false), "no controller")
+        XCTAssertEqual(reason(true, false, false, true), "not possible on the software path")
+        XCTAssertEqual(reason(true, false, false, false), "not possible")
+        XCTAssertEqual(reason(true, true, true, false), "already starting or active")
+    }
+
+    /// 2.4 T83: words only for a glass recording refused by the software path; a refusal that may pass stays silent.
+    func testRecordingMessageOnlyForSoftwarePathRefusal() {
+        func shows(_ reason: String?, _ id: String?, _ on: Bool = true) -> Bool {
+            PlayerPiPStartRefusal.showsRecordingMessage(reason: reason, contentID: id, glassSwitchOn: on)
+        }
+        let software = PlayerPiPStartRefusal.reason(
+            hasController: true, isPossible: false, isInProgress: false, onSoftwarePath: true
+        )
+        XCTAssertTrue(shows(software, "dvr:recording:45"))
+        XCTAssertFalse(shows(software, "dvr:recording:45", false))
+        XCTAssertFalse(shows(software, "tt1111111"))
+        XCTAssertFalse(shows(software, nil))
+        XCTAssertFalse(shows("not possible", "dvr:recording:45"))
+        XCTAssertFalse(shows("no controller", "dvr:recording:45"))
+        XCTAssertFalse(shows("already starting or active", "dvr:recording:45"))
+        XCTAssertFalse(shows(nil, "dvr:recording:45"))
+    }
+
     func testRestoreFullscreenFromAppDirectlyRestoresWhenNotInPiP() {
         let manager = PictureInPictureManager.shared
         guard let aether = AetherPlaybackController() else {

@@ -37,6 +37,22 @@ final class PlaybackPerformanceDefaultsTests: XCTestCase {
         }
     }
 
+    /// 2.4 T76: upscaling would put a finished recording on the software path, where tvOS has no Picture in Picture.
+    func testGlassRecordingIsNeverUpscaled() {
+        for choice in ["smart", "automatic", "lineArt"] {
+            let recording = AetherPlaybackController.resolvedUpscaleConfiguration(
+                choice: choice, lowResEnabled: true, isAnime: false, isGlassRecording: true
+            )
+            XCTAssertFalse(recording.upscalesLowResolutionVideo, choice)
+            XCTAssertFalse(recording.upscalesFullHDVideo, choice)
+
+            let film = AetherPlaybackController.resolvedUpscaleConfiguration(
+                choice: choice, lowResEnabled: true, isAnime: false, isGlassRecording: false
+            )
+            XCTAssertTrue(film.upscalesLowResolutionVideo, choice)
+        }
+    }
+
     func testSessionCacheBudgetFollowsTheForwardWindow() {
         let mib = 1024 * 1024
         // The engine's own sizing covers its default window.

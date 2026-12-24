@@ -7,6 +7,16 @@ enum CollectionFolderFailureLog {
     private static let logSource = "HomeFolder"
     /// `userInfo` key of the HTTP status on `AddonHTTPCache`'s `URLError(.badServerResponse)`.
     static let httpStatusKey = "NuvioHTTPStatus"
+    /// `errorKind` of a missing TMDB API key or Trakt Client ID; `CollectionFolderFailureWords` reads it (2.4 T79).
+    static let serviceKeyMissing = "serviceKeyMissing"
+
+    /// Streaming Home on for the profile whose stored settings these are (read, never written).
+    static func isActive(settings: UserDefaults) -> Bool {
+        StreamingHome.isActive(
+            enabled: settings.object(forKey: SettingsKey.streamingHome) as? Bool ?? false,
+            homeLayout: settings.string(forKey: SettingsKey.homeLayout) ?? "Modern"
+        )
+    }
 
     /// The error `AddonHTTPCache` throws for a non-2xx answer: same type, code and text as before, plus the status.
     static func badServerResponse(_ response: URLResponse?) -> URLError {
@@ -26,7 +36,7 @@ enum CollectionFolderFailureLog {
             case .invalidAddonSource, .missingTmdbID, .missingTraktListID, .missingMdbListSource, .invalidJellyfinSource:
                 return "sourceIncomplete"
             case .missingTmdbAPIKey, .missingTraktClientID:
-                return "serviceKeyMissing"
+                return serviceKeyMissing
             case .unavailableJellyfinServer:
                 return "serverNotConnected"
             case .staleJellyfinSource:
@@ -62,11 +72,7 @@ enum CollectionFolderFailureLog {
         settingsChanged: Bool = false,
         settings: UserDefaults
     ) {
-        guard settingsChanged || !errorKinds.isEmpty,
-              StreamingHome.isActive(
-                  enabled: settings.object(forKey: SettingsKey.streamingHome) as? Bool ?? false,
-                  homeLayout: settings.string(forKey: SettingsKey.homeLayout) ?? "Modern"
-              ) else { return }
+        guard settingsChanged || !errorKinds.isEmpty, isActive(settings: settings) else { return }
         var counts: [String: Int] = [:]
         for (index, kind) in errorKinds where sources.indices.contains(index) {
             counts["\(sourceKind(sources[index])):\(kind)", default: 0] += 1

@@ -542,7 +542,11 @@ final class LiveTVGlassMultiviewController: ObservableObject {
         openTasks[id]?.cancel()
         let openGeneration = bumpOpenGeneration(id)
         openTasks[id] = Task { @MainActor [weak self] in
-            await LiveTVGlassStreamSettle.waitRemainder(since: LiveTVGlassStreamSettle.lastStopUptime)
+            // 2.4 T74: also `serverCloseSeconds` from the stop, so Replace's old client is gone at the server too.
+            await LiveTVGlassStreamSettle.waitRemainder(
+                since: LiveTVGlassStreamSettle.lastStopUptime,
+                minimumSeconds: LiveTVGlassStreamSettle.serverCloseSeconds
+            )
             guard let self, !Task.isCancelled, self.openGenerations[id] == openGeneration else { return }
             self.openTasks[id] = nil
             guard let tile = self.tiles[id], let url = tile.url else { return }
@@ -840,12 +844,23 @@ final class LiveTVGlassMultiviewController: ObservableObject {
                 // retry). When `fail` would return silently (this generation already handled), today's path stays.
                 // 2.4 T46 (C10-1): only a first open of a channel this tile never drew, with a URL and no reconnect
                 // awaited; a reconnect try or a tile that drew before keeps the counted failed try below.
+                // 2.4 T77 (device check 5 new fault 4): and only when the engine read a video track from this stream
+                // (its probe sets the codec name, every load and stop clears it); a channel that sends nothing keeps
+                // the counted failed try and its own words.
                 let generation = openGenerations[id] ?? 0
-                if !live.awaiting, tiles[id]?.drewPicture != true, tile.url != nil,
-                   live.downGeneration != generation, let other = ids.first(where: { o in
+                let videoCodec = engine?.sourceVideoCodecName
+                let other = ids.first { o in
                     o != id && tiles[o]?.drewPicture == true && tiles[o]?.status == .playing && tileLive[o]?.ready == true
-                }) {
-                    log(id, "no picture 20 s while tile=\(other) draws: decoder class inferred, no retry \(position)")
+                }
+                if tile.url != nil, live.downGeneration != generation,
+                   LiveTVGlassMultiviewFailureRules.infersDecoderLimit(
+                       reconnectAwaited: live.awaiting,
+                       drewBefore: tiles[id]?.drewPicture == true,
+                       sourceHasVideo: videoCodec != nil,
+                       otherTileDraws: other != nil
+                   ) {
+                    log(id, "no picture 20 s while tile=\(other.map { String($0) } ?? "-") draws: decoder class inferred, no retry "
+                        + "video=\(videoCodec ?? "none") \(position)")
                     live.rescue.clearOpen()
                     fail(id, TileFailure(
                         kind: nil,
@@ -855,7 +870,8 @@ final class LiveTVGlassMultiviewController: ObservableObject {
                     ), openGeneration: generation)
                     continue
                 }
-                log(id, "no picture 20 s after the open, counted as a failed try \(position)")
+                log(id, "no picture 20 s after the open, counted as a failed try "
+                    + "video=\(videoCodec ?? "none") \(position)")
                 live.rescue.clearOpen()
                 onTileDown(id, live, reason: "no-picture 20s")
                 continue

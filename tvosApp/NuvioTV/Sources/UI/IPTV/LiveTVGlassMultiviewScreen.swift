@@ -141,6 +141,8 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     private var controlsShown = false
     /// The next focus update goes to the controls (else the grid).
     private var focusWantsControls = false
+    /// 2.4 T75: the item Left or Right stepped to; nil = `controlsFocusTarget()`'s own rule.
+    private weak var steppedControl: UIView?
     /// Android `:249` `releasedInBackground`.
     private var releasedInBackground = false
     /// 2.4 T3: the open picker or tile menu (one at a time), hosted over the grid.
@@ -216,7 +218,8 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
             controlsRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -Metrics.controlsPadding)
         ])
 
-        // C0015: the grid's arrows (and Up/Down in the controls) are the screen's at press began, before the engine moves.
+        // C0015: the grid's and the controls' arrows (2.4 T75: was only Up/Down there) are the screen's at press began,
+        // before the engine moves.
         let recognizer = LiveTVGlassTopRowPressRecognizer(target: nil, action: nil)
         recognizer.onBegan = { [weak self] press in
             self?.handleArrow(press)
@@ -514,12 +517,16 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     }
 
     /// The recogniser's press (`shouldTake` held): grid arrows move the selection (Android `:675-702`); in the controls,
-    /// Down hides them and Up is consumed (`:742-752`).
+    /// Down hides them and Up is consumed (`:742-752`), Left and Right step through the row (2.4 T75).
     private func handleArrow(_ press: UIPress) {
         guard !leaving, let direction = Self.direction(of: press) else { return }
         if !gridView.isFocused {
             restartControlsTimer()
-            if direction == .down { hideControls() }
+            switch direction {
+            case .down: hideControls()
+            case .left, .right: stepControls(direction)
+            case .up: break
+            }
             return
         }
         let ids = controller.state.tileIDs
@@ -536,6 +543,21 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         if ids.indices.contains(nextIndex) {
             controller.select(ids[nextIndex])
         }
+    }
+
+    /// 2.4 T75: moves focus one item along the controls row, in the order on screen; its ends hold. Left to the focus
+    /// engine, the press went to the full-screen grid under the row (device check 5, new fault 6).
+    private func stepControls(_ direction: LiveTVGlassMultiviewDirection) {
+        // The buttons only: the "holds up to 6 channels" line is no `UIControl`.
+        let items = controlsRow.arrangedSubviews.filter { $0 is UIControl }.sorted { $0.center.x < $1.center.x }
+        guard let current = items.firstIndex(where: { $0.isFocused }),
+              let next = LiveTVGlassMultiviewLayout.controlsStep(
+                  itemCount: items.count, currentIndex: current, direction: direction
+              ) else { return }
+        steppedControl = items[next]
+        focusWantsControls = true
+        setNeedsFocusUpdate()
+        updateFocusIfNeeded()
     }
 
     private static func direction(of press: UIPress) -> LiveTVGlassMultiviewDirection? {
@@ -555,12 +577,11 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         }
     }
 
-    /// The recogniser takes a press: any arrow while the grid is focused, Up or Down while a control is.
+    /// The recogniser takes a press: any arrow while the grid or a control is focused.
     private func shouldTake(_ press: UIPress) -> Bool {
-        guard !leaving, let direction = Self.direction(of: press) else { return false }
-        if gridView.isFocused { return true }
-        if controlsShown, controlsHoldFocus() { return direction == .up || direction == .down }
-        return false
+        guard !leaving, Self.direction(of: press) != nil else { return false }
+        // 2.4 T75: was only Up and Down in the controls; Left and Right then reached the engine, which chose the grid.
+        return gridView.isFocused || (controlsShown && controlsHoldFocus())
     }
 
     private var recognizerGate: Bool {
@@ -619,18 +640,22 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
 
     /// "Add channel", else (6 channels) the current layout icon, else the grid (Android `:358-363`).
     private func focusControls() {
+        steppedControl = nil
         focusWantsControls = true
         setNeedsFocusUpdate()
         updateFocusIfNeeded()
     }
 
     private func focusGrid() {
+        steppedControl = nil
         focusWantsControls = false
         setNeedsFocusUpdate()
         updateFocusIfNeeded()
     }
 
     private func controlsFocusTarget() -> UIView? {
+        // A rebuild of the row drops the stepped item.
+        if let steppedControl, isControl(steppedControl) { return steppedControl }
         if controller.state.tileIDs.count < LiveTVGlassMultiviewLayout.maxTiles, let addChannelButton {
             return addChannelButton
         }

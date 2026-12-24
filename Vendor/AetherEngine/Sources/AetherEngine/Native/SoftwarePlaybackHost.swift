@@ -5036,7 +5036,7 @@ final class SoftwarePlaybackHost {
                 // Nothing is read until the wait ends, so the renderer may take every packet it will.
                 drainParkedVideoNonblocking(readsBetweenPackets: false, whileWaiting: stillWaiting)
                 diag?.update(lastAudioPts: diagAudioPtsSec,
-                             parked: parkedVideo.count, rebuffering: rebuffering,
+                             parked: parkedVideo.count,
                              generation: diagAudioPtsGeneration)
                 if stillWaiting() {
                     let wait = Self.parkedRendererWaitSeconds(
@@ -5226,7 +5226,7 @@ diagAudioPtsSec = .nan
                         // The empty-source wait may last indefinitely; publish the final drain
                         // before sleeping so SWDiag does not retain an already-consumed packet.
                         diag?.update(lastAudioPts: diagAudioPtsSec, parked: parkedVideo.count,
-                                     rebuffering: rebuffering, generation: diagAudioPtsGeneration)
+                                     generation: diagAudioPtsGeneration)
                     }
                     let maximumWait: TimeInterval?
                     if parkedVideo.isEmpty {
@@ -5271,7 +5271,7 @@ diagAudioPtsSec = .nan
                 if case SoftwarePacketReadAhead.ReadError.interrupted = error { return true }
                 if case SoftwarePacketReadAhead.ReadError.idle = error {
                     diag?.update(lastAudioPts: diagAudioPtsSec, parked: parkedVideo.count,
-                                 rebuffering: rebuffering, generation: diagAudioPtsGeneration)
+                                 generation: diagAudioPtsGeneration)
                     return true
                 }
                 EngineLog.emit("[SWHost] demux read failed: \(error)", category: .swPlayback)
@@ -5714,7 +5714,6 @@ diagAudioPtsSec = .nan
             }
             diag?.update(lastAudioPts: diagAudioPtsSec,
                          parked: parkedVideo.count,
-rebuffering: rebuffering,
                          generation: diagAudioPtsGeneration)
             if !keepGoing { break }
         }
@@ -5822,8 +5821,10 @@ rebuffering: rebuffering,
         )
         switch action {
         case .pauseForRebuffer:
-            guard demuxDiag.setRebuffering(true, generation: seekGeneration) else { return }
-            aOut.pause()
+            // One step for the demux loop: a pause outside it could land while the loop lifts a hold of its
+            // own (clock started, hold not cleared yet) and stop the clock with no hold left to lift.
+            guard demuxDiag.setRebuffering(true, generation: seekGeneration, stoppingClock: { aOut.pause() })
+            else { return }
             EngineLog.emit(
                 "[SWHost] decoded media stalled; pausing clock for rebuffer",
                 category: .swPlayback
@@ -6022,13 +6023,19 @@ final class SWPlaybackDiagState: @unchecked Sendable {
     /// `aLead` as old PTS minus re-anchored clock (475 s in the field). The write carries the
     /// generation the pump produced it under and is refused for the marker when the flush is newer;
     /// `parked` belongs to the pump; clock hold is shared with the host's time-tick monitor.
-    func update(lastAudioPts: Double, parked: Int, rebuffering: Bool, generation: UInt64) {
+    ///
+    /// The pump leaves `rebuffering` out: its local is only as new as its last `syncRebufferingState`, and
+    /// it can sit in a source read for seconds after that. Writing it here erased a hold the time tick had
+    /// taken meanwhile, and a stopped clock nobody records as held is never started again: after a long
+    /// seek the picture stood still, buffered and "playing". Only `setRebuffering` and `audioFlushed`
+    /// change the hold during playback.
+    func update(lastAudioPts: Double, parked: Int, rebuffering: Bool? = nil, generation: UInt64) {
         lock.lock()
         if generation >= _audioFlushGeneration, !(lastAudioPts.isFinite && lastAudioPts <= _emptiedAudioPts) {
             _lastAudioPts = lastAudioPts
         }
         _parked = parked
-        _rebuffering = rebuffering
+        if let rebuffering { _rebuffering = rebuffering }
         lock.unlock()
     }
 
@@ -6053,12 +6060,16 @@ final class SWPlaybackDiagState: @unchecked Sendable {
 
     /// The timer and demux loop share the hold. Returns true only for a state transition, so only
     /// its owner changes the synchronizer rate and duplicate pause/resume calls are avoided.
+    ///
+    /// `stoppingClock` runs under the lock, before the hold can be read, and only when it is taken: a
+    /// refused hold leaves the clock alone. It must not call back into this object.
     @discardableResult
-    func setRebuffering(_ value: Bool, generation: UInt64? = nil) -> Bool {
+    func setRebuffering(_ value: Bool, generation: UInt64? = nil, stoppingClock: (() -> Void)? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let generation, generation < _audioFlushGeneration { return false }
         guard _rebuffering != value else { return false }
+        stoppingClock?()
         _rebuffering = value
         if value { _rebufferVideoFrameGeneration = _videoFrameGeneration }
         return true

@@ -33,10 +33,32 @@ struct LiveTVGlassNoPictureWatch {
 /// client before the new one connects (root's build 100: old and new client overlapped at most 0.88 s).
 /// 2.4 T29 (F3): the gap is no longer fixed: an open waits until the stopped glass URL's in-flight source requests
 /// report `.completed`/`.abandoned` (`LiveTVGlassLiveTrace`), capped at `capSeconds` from the stop.
+/// 2.4 T74: a Multiview tile's open also waits `serverCloseSeconds` from the stop.
 enum LiveTVGlassStreamSettle {
     static let capSeconds = 2.0 // was seconds = 1.0 (fixed wait)
     /// The poll step while requests are pending.
     static let pollSeconds = 0.05
+    /// 2.4 T74 (device check 5 new fault 5): the least time from the stop to a Multiview tile's open. The app's own
+    /// close report comes a few ms after the stop, but the server sees that close later (0.1-0.9 s on a playing channel).
+    static let serverCloseSeconds = 1.0
+
+    /// What a wait does next, `elapsed` seconds after the stop.
+    enum Step: Equatable {
+        /// Nothing is pending and the minimum passed: open.
+        case closed
+        /// The cap passed: open, `pending` requests or not.
+        case capped
+        /// Sleep this long, then look again.
+        case wait(TimeInterval)
+    }
+
+    /// The one rule every glass open waits by. `minimumSeconds` is 0 for an open that needs only the app's own close.
+    static func step(elapsed: TimeInterval, pending: Int, minimumSeconds: TimeInterval) -> Step {
+        if elapsed >= capSeconds { return .capped }
+        if pending > 0 { return .wait(min(pollSeconds, capSeconds - elapsed)) }
+        if elapsed >= minimumSeconds { return .closed }
+        return .wait(min(pollSeconds, minimumSeconds - elapsed))
+    }
 
     static var nowUptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -63,31 +85,30 @@ enum LiveTVGlassStreamSettle {
         )
     }
 
-    /// Returns once the pending-close set is empty or `capSeconds` from `stopUptime` passed (polls every
-    /// `pollSeconds`); a cancelled task returns early (callers re-check `Task.isCancelled`).
-    static func waitRemainder(since stopUptime: TimeInterval?) async {
+    /// Returns once the pending-close set is empty and `minimumSeconds` from `stopUptime` passed, or `capSeconds` from
+    /// it passed (polls every `pollSeconds`); a cancelled task returns early (callers re-check `Task.isCancelled`).
+    static func waitRemainder(since stopUptime: TimeInterval?, minimumSeconds: TimeInterval = 0) async {
         guard let stopUptime else { return }
-        let deadline = stopUptime + capSeconds
         while true {
             let pending = LiveTVGlassLiveTrace.pendingCloseCount
-            let now = nowUptime
-            if now >= deadline {
+            let elapsed = nowUptime - stopUptime
+            switch step(elapsed: elapsed, pending: pending, minimumSeconds: minimumSeconds) {
+            case .capped:
                 if pending > 0 {
                     LiveTVGlassLiveTrace.log("settle cap hit \(Int(capSeconds * 1_000))ms pending=\(pending)")
-                    // 2.4 T32 (R6-2): only pendings stopped at or before this wait's stop (`deadline - capSeconds`).
+                    // 2.4 T32 (R6-2): only pendings stopped at or before this wait's stop.
                     LiveTVGlassLiveTrace.clearPendingClose(stoppedAtOrBefore: stopUptime)
                 }
                 return
-            }
-            if pending == 0 {
-                LiveTVGlassLiveTrace.log("settle closed after \(Int((now - stopUptime) * 1_000))ms")
+            case .closed:
+                LiveTVGlassLiveTrace.log("settle closed after \(Int(elapsed * 1_000))ms")
                 return
-            }
-            let step = min(pollSeconds, deadline - now)
-            do {
-                try await Task.sleep(nanoseconds: UInt64(step * 1_000_000_000))
-            } catch {
-                return
+            case .wait(let seconds):
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                } catch {
+                    return
+                }
             }
         }
     }

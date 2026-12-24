@@ -36,6 +36,12 @@ enum TVTopBarAlongBarHold {
     /// 2.4 T67: focus is in the bar now (tab items and the profile icon).
     static var isFocusInBar: Bool { isInTabBar(focusedItem()) }
 
+    /// 2.4 T78 (device check 5 new fault 1): when focus last came into the bar from outside it; only read by a log line.
+    private static var enteredBarAt: TimeInterval?
+    static var secondsSinceFocusEnteredBar: TimeInterval? {
+        enteredBarAt.map { ProcessInfo.processInfo.systemUptime - $0 }
+    }
+
     /// 2.4 T67: read at key-down (`shouldReceive`) and again when a recogniser acts. The profile icon keeps its Select.
     fileprivate static var acceptsEntryPress: Bool {
         guard entryByPress else { return false }
@@ -64,7 +70,9 @@ enum TVTopBarAlongBarHold {
         ) { note in
             let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
             let next = context?.nextFocusedItem
+            let previous = context?.previouslyFocusedItem
             MainActor.assumeIsolated {
+                if isInTabBar(next), !isInTabBar(previous) { enteredBarAt = ProcessInfo.processInfo.systemUptime }
                 // 2.4 T67: Live TV shown at launch, before the window was key.
                 if entryByPress, entryTarget == nil { installRecognizersIfNeeded() }
                 guard held, next != nil, !isInTabBar(next) else { return }

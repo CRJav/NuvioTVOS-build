@@ -9294,7 +9294,8 @@ struct TVHomeView: View {
                             }
                         }
                 } else if let errorMessage, profileGateStartupFocusTarget == nil {
-                    TVErrorView(message: errorMessage) {
+                    // 2.4 T79: a folder with no TMDB key brings its own title; nil keeps "Catalog failed".
+                    TVErrorView(title: collectionHome?.loadFailureTitle, message: errorMessage) {
                         homeReloadTask?.cancel()
                         homeReloadTask = Task { @MainActor in
                             await loadWithAutomaticRetry(for: contentIdentity)
@@ -21430,13 +21431,14 @@ private struct TVLoadingView: View {
 }
 
 private struct TVErrorView: View {
+    let title: String?
     let message: String
     let onRetry: () -> Void
     @FocusState private var retryFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(L10n.string("catalog_load_failed", fallback: "Catalog failed"))
+            Text(title ?? L10n.string("catalog_load_failed", fallback: "Catalog failed"))
                 .font(.largeTitle.bold())
             Text(message)
                 .font(.title3)

@@ -48,6 +48,27 @@ enum LiveTVGlassTuneInRules {
     /// Android `P/PlayerLiveTuneIn.kt` `SEEK_RESULT_LOG_DELAY_MS`: the seek's result line comes this long after it.
     static let SEEK_RESULT_LOG_DELAY_MS: Int64 = 2_000
 
+    /// The live playlist's hold-back in target durations: AetherEngine serves its live playlist with at least this
+    /// (`LiveEdgePolicy.holdBackSeconds`; the app's 3 s cushion is never deeper), so the item's live edge sits this far
+    /// behind the newest downloaded segment.
+    static let HOLD_BACK_TARGET_DURATIONS: Double = 3
+
+    /// 2.4 T80 (device check 5 new fault 7): Android's `bufferedPosition - currentPosition` counts everything downloaded.
+    /// On AetherEngine's live route `bufferedPosition` is only what AVPlayer holds (about 4 s), under the 8 s target for
+    /// good; the rest waits in the engine's segment cache. Its end is the item's live edge plus the hold-back. With no
+    /// edge or target duration (the other routes, or before the first playlist) the player's own reading stands.
+    static func downloadedAheadMs(
+        playerAheadMs: Int64,
+        positionSec: Double,
+        liveEdgeSec: Double?,
+        targetDurationSec: Double?
+    ) -> Int64 {
+        guard positionSec.isFinite, let liveEdgeSec, liveEdgeSec.isFinite,
+              let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0 else { return playerAheadMs }
+        let ahead = liveEdgeSec + HOLD_BACK_TARGET_DURATIONS * targetDurationSec - positionSec
+        return max(playerAheadMs, Int64((ahead * 1_000).rounded()))
+    }
+
     /// Android `catchUpMethodFor`: `enabled` is the setting, `path` the selected audio track's path.
     static func catchUpMethodFor(enabled: Bool, path: LiveTVGlassAudioPath) -> LiveTVGlassCatchUpMethod {
         if !enabled { return .off }

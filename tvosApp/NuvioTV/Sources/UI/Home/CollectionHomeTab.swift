@@ -224,7 +224,9 @@ struct CollectionHomeContainer: View {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle")
                             Text(failure.title).lineLimit(1)
-                            Text(L10n.string("catalog_load_failed", fallback: "Catalog failed"))
+                            Text(failure.needsTmdbKey // 2.4 T79: false with Streaming Home off
+                                ? CollectionFolderFailureWords.line
+                                : L10n.string("catalog_load_failed", fallback: "Catalog failed"))
                                 .foregroundStyle(.secondary)
                             if model.retryingRows.contains(failure.id) {
                                 ProgressView()

@@ -228,6 +228,23 @@ enum LiveTVGlassMultiviewLayout {
         }
         return bestIndex ?? currentIndex
     }
+
+    /// 2.4 T75: Left or Right in the controls row ("Add channel", then the layout icons): the next item's index, left
+    /// to right, one step a press. nil = no move (the row's end, Up or Down, or `currentIndex` out of range).
+    static func controlsStep(
+        itemCount: Int,
+        currentIndex: Int,
+        direction: LiveTVGlassMultiviewDirection
+    ) -> Int? {
+        guard (0..<max(itemCount, 0)).contains(currentIndex) else { return nil }
+        let next: Int
+        switch direction {
+        case .left: next = currentIndex - 1
+        case .right: next = currentIndex + 1
+        case .up, .down: return nil
+        }
+        return (0..<itemCount).contains(next) ? next : nil
+    }
 }
 
 /// Android `MultiviewLayout.kt:10-19` `MultiviewTileRect`: fractions (0...1) of the Multiview screen on each axis.
