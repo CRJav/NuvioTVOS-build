@@ -4815,6 +4815,7 @@ final class TraktCompletionHistoryTests: XCTestCase {
             ProfileSettings.clearActiveProfile()
         }
         erasePlaybackTestProfileSettings(profile.id)
+        ProviderKeyTestProfile.removeTraktLogins(for: [profile.id])
     }
 
     private func makeTraktSession(mock: TraktCompletionHistoryMock) -> URLSession {
@@ -7691,6 +7692,9 @@ final class LibraryStoreSyncTests: XCTestCase {
     func testLegacyRawArrayLoadsAsBaselineAndAcceptsAuthoritativeEmptySnapshot() throws {
         let legacyItem = makeItem("tt-library-legacy")
         let legacyData = try JSONEncoder().encode([legacyItem])
+        // An old file is there before its profile is opened. Written while the profile was open, it was missed when
+        // something had already read the empty library into memory: setUp's erase makes the Top Shelf feed do that.
+        LibraryStore.setActiveProfile(nil)
         XCTAssertTrue(
             LargePayloadStore.write(
                 legacyData,
@@ -7698,6 +7702,7 @@ final class LibraryStoreSyncTests: XCTestCase {
                 directory: "LibraryStore"
             )
         )
+        LibraryStore.setActiveProfile(profileId)
         XCTAssertEqual(LibraryStore.items().map(\.meta.id), [legacyItem.meta.id])
 
         let pullContext = LibraryStore.capturePullContext(profileId: profileId)

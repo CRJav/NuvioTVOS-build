@@ -36,6 +36,8 @@ final class SignOutIntegrationLoginTests: XCTestCase {
         } else {
             ProfileSettings.clearActiveProfile()
         }
+        // The erase marks the provider keys as cleared, for "default" too, which later tests would read.
+        for id in [profileID, "default"] { ProviderKeyTestProfile.removeKeys(for: id) }
         super.tearDown()
     }
 

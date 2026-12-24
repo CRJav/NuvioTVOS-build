@@ -16,16 +16,19 @@ final class SearchHistoryTests: XCTestCase {
     func testSignOutErasesLegacySharedRecentSearches() {
         let previousProfileID = ProfileSettings.activeProfileID
         let previousIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+        let profileID = "search-history-\(UUID().uuidString)"
         defer {
             if let previousProfileID {
                 ProfileSettings.setActiveProfile(previousProfileID, isPrimary: previousIsPrimary)
             } else {
                 ProfileSettings.clearActiveProfile()
             }
+            // The erase marks the provider keys as cleared, for "default" too, which later tests would read.
+            for id in [profileID, "default"] { ProviderKeyTestProfile.removeKeys(for: id) }
         }
         UserDefaults.standard.set(["previous account search"], forKey: SearchHistoryStore.storageKey)
 
-        ProfileSettings.eraseAll(profileIds: ["search-history-\(UUID().uuidString)"])
+        ProfileSettings.eraseAll(profileIds: [profileID])
 
         XCTAssertNil(UserDefaults.standard.stringArray(forKey: SearchHistoryStore.storageKey))
     }

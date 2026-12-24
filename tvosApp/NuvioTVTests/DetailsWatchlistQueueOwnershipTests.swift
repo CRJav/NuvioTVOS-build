@@ -86,6 +86,7 @@ private final class QueueOwnershipFixture {
         _ = SystemProviderCredentialKeychain.shared.delete(service: ProviderCredentialStore.service, account: account)
         UserDefaults.standard.removeObject(forKey: "nuvio.tv.security.providerCredentialDeletionPending.\(account)")
         UserDefaults.standard.removeObject(forKey: "nuvio.tv.security.providerCredentialExplicitlyCleared.\(account)")
+        ProviderKeyTestProfile.removeTraktLogins(for: [profile])
         tokens.removeAll()
     }
 

@@ -5,9 +5,9 @@ import XCTest
 @MainActor
 final class TmdbRequestContextTests: XCTestCase {
     func testSettingsRemainCapturedAcrossSuspensionAndDirectResolution() async {
-        let suiteName = "tmdb-context-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = ProviderKeyTestProfile("tmdb-context")
+        let defaults = profile.store
+        defer { profile.remove() }
         defaults.set(" dummy-key-A ", forKey: SettingsKey.tmdbApiKey)
         defaults.set(true, forKey: SettingsKey.tmdbEnabled)
         defaults.set("es_419", forKey: SettingsKey.tmdbLanguage)

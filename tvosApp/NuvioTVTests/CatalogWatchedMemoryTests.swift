@@ -383,6 +383,7 @@ final class CatalogWatchedMemoryTests: XCTestCase {
             TraktSettingsStore.librarySourceMode = previousLibrarySource
             TraktSettingsStore.watchProgressSource = previousProgressSource
             UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profileID)")
+            ProviderKeyTestProfile.removeTraktLogins(for: [profileID])
         }
 
         ProfileSettings.setActiveProfile(profileID, isPrimary: false)

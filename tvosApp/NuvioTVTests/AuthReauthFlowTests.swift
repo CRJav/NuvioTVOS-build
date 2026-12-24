@@ -250,6 +250,8 @@ final class TraktProfileIsolationTests: XCTestCase {
         ProfileSettings.clearActiveProfile()
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(primaryID)")
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(secondaryID)")
+        // A primary profile's login is saved for "default" and "1" as well.
+        ProviderKeyTestProfile.removeTraktLogins(for: [primaryID, secondaryID, "default", "1"])
         super.tearDown()
     }
 
@@ -404,6 +406,7 @@ final class MdbListProfileIsolationTests: XCTestCase {
         ProfileSettings.clearActiveProfile()
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(primaryID)")
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(secondaryID)")
+        for id in [primaryID, secondaryID] { ProviderKeyTestProfile.removeKeys(for: id) }
         super.tearDown()
     }
 

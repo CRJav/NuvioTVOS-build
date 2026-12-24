@@ -10,17 +10,18 @@ private final class TrailerResolverTestState: @unchecked Sendable {
 }
 
 final class TrailerSettingsTests: XCTestCase {
-    private let suiteName = "TrailerSettingsTestsSuite"
+    private var profile: ProviderKeyTestProfile!
     private var testDefaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
-        testDefaults = UserDefaults(suiteName: suiteName)!
-        testDefaults.removePersistentDomain(forName: suiteName)
+        profile = ProviderKeyTestProfile("trailer-settings")
+        testDefaults = profile.store
     }
 
     override func tearDown() {
-        testDefaults?.removePersistentDomain(forName: suiteName)
+        profile?.remove()
+        profile = nil
         testDefaults = nil
         ProfileSettings.clearActiveProfile()
         super.tearDown()

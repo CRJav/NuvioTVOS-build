@@ -192,14 +192,18 @@ final class HeroRatingsTests: XCTestCase {
     }
 
     func testHeroCacheIdentityChangesWithRatingConfigurationWithoutExposingApiKey() {
-        let defaults = isolatedDefaults()
+        // Saved as Settings saves them: once a key is in the Keychain, a value written straight to the defaults is
+        // discarded as an old copy, so the second key was never in use and both identities were the first one's.
+        let profile = ProviderKeyTestProfile("hero-ratings")
+        defer { profile.remove() }
+        let defaults = profile.store
         let meta = NuvioMeta(id: "tt0007", name: "G", type: "movie")
         let secret = "hero-ratings-secret-\(UUID().uuidString)"
-        defaults.set(secret, forKey: SettingsKey.mdbListApiKey)
+        XCTAssertTrue(profile.save(secret, forKey: SettingsKey.mdbListApiKey), "needs a test host with a keychain")
         let first = AddonRatingsService.heroRatingsCacheKey(for: meta, defaults: defaults)
         XCTAssertFalse(first.contains(secret))
 
-        defaults.set("changed-\(UUID().uuidString)", forKey: SettingsKey.mdbListApiKey)
+        XCTAssertTrue(profile.save("changed-\(UUID().uuidString)", forKey: SettingsKey.mdbListApiKey))
         let changedCredential = AddonRatingsService.heroRatingsCacheKey(for: meta, defaults: defaults)
         XCTAssertNotEqual(first, changedCredential)
 

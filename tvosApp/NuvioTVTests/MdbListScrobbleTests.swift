@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class MdbListScrobbleTests: XCTestCase {
     private var defaults: UserDefaults!
-    private var suiteName: String!
+    private var profile: ProviderKeyTestProfile!
     private var tokenStorage: MdbListMemoryTokenStorage!
     private var client: MdbListAPIClient!
 
@@ -13,9 +13,8 @@ final class MdbListScrobbleTests: XCTestCase {
         super.setUp()
         ProfileSettings.clearActiveProfile()
         WatchedStore.setActiveProfile(nil)
-        suiteName = "MdbListScrobbleTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
-        defaults.removePersistentDomain(forName: suiteName)
+        profile = ProviderKeyTestProfile("mdblist-scrobble")
+        defaults = profile.store
         defaults.set(TraktWatchProgressSource.mdblist.rawValue, forKey: SettingsKey.traktWatchProgressSource)
         defaults.set("test-api-key", forKey: SettingsKey.mdbListApiKey)
         tokenStorage = MdbListMemoryTokenStorage()
@@ -29,9 +28,9 @@ final class MdbListScrobbleTests: XCTestCase {
         ProfileSettings.clearActiveProfile()
         WatchedStore.setActiveProfile(nil)
         MdbListURLProtocolStub.handler = nil
-        defaults.removePersistentDomain(forName: suiteName)
+        profile.remove()
         defaults = nil
-        suiteName = nil
+        profile = nil
         tokenStorage = nil
         client = nil
         super.tearDown()

@@ -48,6 +48,9 @@ final class MultiServiceScrobbleTests: XCTestCase {
         } else {
             ProfileSettings.clearActiveProfile()
         }
+        profileIDs.forEach { ProviderKeyTestProfile.removeKeys(for: $0) }
+        // A primary profile's login is saved for "default" and "1" as well.
+        ProviderKeyTestProfile.removeTraktLogins(for: profileIDs + ["default", "1"])
         testProfileID = nil
         secondaryTestProfileID = nil
         checkpointTestMetas = []

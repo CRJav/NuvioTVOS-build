@@ -36,8 +36,10 @@ final class TraktLibraryMutationOwnershipTests: XCTestCase {
         }
         for profileID in [profileA, profileB] {
             MdbListKeychainTokenStorage().remove(for: profileID)
+            ProviderKeyTestProfile.removeKeys(for: profileID)
             UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profileID)")
         }
+        ProviderKeyTestProfile.removeTraktLogins(for: [profileA, profileB])
         MdbListKeychainTokenStorage().remove(for: ProfileSettings.activeProfileScope)
         super.tearDown()
     }

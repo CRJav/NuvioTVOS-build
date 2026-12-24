@@ -3,19 +3,19 @@ import XCTest
 
 final class DebridStreamPresentationTests: XCTestCase {
     private var testStore: UserDefaults!
-    private var suiteName: String!
+    private var profile: ProviderKeyTestProfile!
 
     override func setUp() async throws {
         try await super.setUp()
-        suiteName = "test.debrid.presentation.\(UUID().uuidString)"
-        testStore = UserDefaults(suiteName: suiteName)!
+        profile = ProviderKeyTestProfile("debrid-presentation")
+        testStore = profile.store
         LocalDebridTestURLProtocol.handler = nil
         LocalDebridTestURLProtocol.firstBatchHashes = []
         await LocalDebridService.resetRealDebridAvailabilityCacheForTesting()
     }
 
     override func tearDown() async throws {
-        testStore.removePersistentDomain(forName: suiteName)
+        profile.remove()
         LocalDebridTestURLProtocol.handler = nil
         LocalDebridTestURLProtocol.firstBatchHashes = []
         await LocalDebridService.resetRealDebridAvailabilityCacheForTesting()
@@ -57,6 +57,7 @@ final class DebridStreamPresentationTests: XCTestCase {
         testStore.set(true, forKey: SettingsKey.debridEnabled)
         testStore.set(DebridProviderKind.torbox.rawValue, forKey: SettingsKey.debridProvider)
         testStore.set("", forKey: SettingsKey.torboxAccessToken)
+        XCTAssertEqual(DebridCredentials.token(for: DebridProviderKind.torbox, store: testStore), "", "no token left by another test")
 
         let presentation = DebridStreamPresentation(store: testStore)
         XCTAssertFalse(presentation.isDebridEnabled)

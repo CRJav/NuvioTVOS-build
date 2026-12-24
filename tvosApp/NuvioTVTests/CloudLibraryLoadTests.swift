@@ -227,10 +227,13 @@ final class CloudPlaybackMetadataTests: XCTestCase {
         let profileID = "cloud-selection-\(UUID().uuidString)"
         ProfileSettings.setActiveProfile(profileID, isPrimary: false)
         defer {
-            ProfileSettings.current.removeObject(forKey: SettingsKey.premiumizeAccessToken)
             if let previousProfileID {
                 ProfileSettings.setActiveProfile(previousProfileID, isPrimary: previousPrimary)
+            } else {
+                ProfileSettings.clearActiveProfile()
             }
+            ProviderKeyTestProfile.removeKeys(for: profileID)
+            UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profileID)")
         }
 
         ProfileSettings.current.set("prem-test-key", forKey: SettingsKey.premiumizeAccessToken)
