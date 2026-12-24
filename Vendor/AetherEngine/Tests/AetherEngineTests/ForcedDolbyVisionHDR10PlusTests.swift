@@ -61,13 +61,21 @@ struct ForcedDolbyVisionHDR10PlusTests {
 
     // MARK: - The route
 
-    @Test("a Profile 8.1 with HDR10+ keeps the native route, record and SUPPLEMENTAL as without the opt-in")
+    @Test("a Profile 8.1 with HDR10+ keeps the native route and record as without the opt-in")
     func profile81YieldsToHDR10Plus() throws {
         let r = try Self.route(profile: 8, compat: 1, yields: true)
         #expect(r.codecTagOverride == "hvc1")
         #expect(r.primaryCodecs == "hvc1.2.4.L153")
-        #expect(r.supplementalCodecs == "dvh1.08.06/db1p")
+        // SUPPLEMENTAL-CODECS is written only when the session presents Dolby Vision, and this display does
+        // not: the yield must not bring it back.
+        #expect(r.supplementalCodecs == nil)
         #expect(r.doviConfig == .keep)
+        // The yield lands on the route a load without the opt-in takes, field for field.
+        let plain = try Self.route(profile: 8, compat: 1, forceDV: false, yields: false)
+        #expect(r.codecTagOverride == plain.codecTagOverride)
+        #expect(r.primaryCodecs == plain.primaryCodecs)
+        #expect(r.supplementalCodecs == plain.supplementalCodecs)
+        #expect(r.doviConfig == plain.doviConfig)
     }
 
     @Test("a Profile 8.1 without HDR10+ still takes the forced Profile 5 packaging")

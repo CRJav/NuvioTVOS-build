@@ -110,8 +110,9 @@ public enum HLSIngestError: Error, Equatable, CustomStringConvertible, Localized
             case "missing TARGETDURATION": return .missingTargetDuration
             case "no segments": return .noSegments
             case "master playlist without variants": return .noVariants
-            case "no usable variant": return .noUsableVariant
-            case "selected variant is not a media playlist", "expected media playlist on refresh":
+            case "no usable variant", "no usable variant on refresh": return .noUsableVariant
+            case "selected variant is not a media playlist", "expected media playlist on refresh",
+                 "expected media playlist on variant refresh":
                 return .expectedMediaPlaylist
             case "finite VOD requires EXT-X-ENDLIST": return .missingEndList
             case "unresolvable segment URI", "EXT-X-MAP without URI": return .invalidSegmentURI

@@ -55,9 +55,12 @@ struct Issue233ASSOverrideStyleTests {
         #expect(ASSPlainTextFallback.text(from: #"0,0,Default,,0,0,0,,{\p1}m 0 0"# + "\n" + line) == "Before after")
     }
 
-    @Test("style reset ends drawing mode, while pbo does not enable it")
+    @Test("style reset does not end drawing mode, and pbo does not enable it")
     func drawingResetAndLookalike() {
-        #expect(runs(#"0,0,Default,,0,0,0,,{\p1}m 0 0{\r}spoken"#).map(\.text).joined() == "spoken")
+        // libass zeroes the drawing scale only when an event starts, never in its \r reset, so what follows
+        // is still vector commands. Only a \p0 ends it.
+        #expect(runs(#"0,0,Default,,0,0,0,,{\p1}m 0 0{\r}spoken"#).map(\.text).joined() == "")
+        #expect(runs(#"0,0,Default,,0,0,0,,{\p1}m 0 0{\r\p0}spoken"#).map(\.text).joined() == "spoken")
         #expect(runs(#"0,0,Default,,0,0,0,,{\pbo4}spoken"#).map(\.text).joined() == "spoken")
     }
 

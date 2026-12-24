@@ -659,13 +659,14 @@ extension HLSVideoEngine {
             }
             let compat = Int(dvRecord?.dv_bl_signal_compatibility_id ?? 1)
             let needsCompatRewrite = compat != 1
-            // Emitted on every display, not only a DV-capable one. The pairing of a plain `hvc1` CODECS
-            // with a DV SUPPLEMENTAL is what the HLS authoring spec asks for, and it exists precisely so a
-            // client that does not know `dvh1` reads the base layer instead of failing, which is not a
-            // hypothetical audience here: the loopback master is handed to wireless AirPlay receivers, and
-            // an AirPlay 2 television is that client. The gate that stood here was a real measurement
-            // (f7e9f77f: black picture on an HDR10-only panel) from the same afternoon as the strip above,
-            // and it does not reproduce on tvOS 26.6 either.
+            // Emitted only when the session presents Dolby Vision (`effectiveDvMode`), not on every display.
+            // Without it the entry is left out and the record stays in the container (`doviConfig` below),
+            // so the variant reads as its plain `hvc1` base layer. Where the entry is written, the pairing
+            // of a plain `hvc1` CODECS with a DV SUPPLEMENTAL is what the HLS authoring spec asks for: a
+            // client that does not know `dvh1`, such as an AirPlay 2 television handed the loopback master,
+            // reads the base layer instead of failing. Upstream 7.79.0 writes the entry on every display:
+            // it found that the black picture this gate was built for (f7e9f77f, an HDR10-only panel) does
+            // not reproduce on tvOS 26.6.
             let supplemental: String? = effectiveDvMode ? "dvh1.08.\(dvLevelStr)/db1p" : nil
             let doviConfig: MP4SegmentMuxer.DoviConfigPolicy =
                 needsCompatRewrite ? .rewriteToProfile81 : .keep

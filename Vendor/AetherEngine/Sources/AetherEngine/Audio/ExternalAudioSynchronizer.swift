@@ -37,7 +37,7 @@ public enum ExternalAudioSynchronizer {
         url: URL,
         httpHeaders: [String: String] = [:]
     ) async throws -> ExternalAudioProbeResult {
-        try await Task.detached(priority: .userInitiated) {
+        try await BlockingWork.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let demuxer = Demuxer()
             defer { demuxer.close() }
@@ -195,7 +195,7 @@ public enum ExternalAudioSynchronizer {
         windowStart: Double,
         windowEnd: Double
     ) async throws -> ExternalAudioBandFeatures {
-        try await Task.detached(priority: .userInitiated) {
+        try await BlockingWork.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let demuxer = Demuxer()
             defer { demuxer.close() }

@@ -486,9 +486,11 @@ struct HLSLiveIngestRefusalTests {
         #expect(got.first == 0x47)
     }
 
-    @Test("live fMP4 EXT-X-MAP playlist falls back from managed ingest to nativeRemoteHLS instead of failing with unsupportedSegmentFormat")
+    @Test("live EXT-X-MAP playlist over MPEG-TS segments falls back from managed ingest to nativeRemoteHLS instead of failing with unsupportedSegmentFormat")
     @MainActor
     func liveEngineFallsBackToNativeRemoteHLSOnFMP4Playlist() async throws {
+        // fMP4 itself plays through the ingest since 7.79.0. What it still refuses is a playlist that
+        // declares an fMP4 init section over segments that are MPEG-TS.
         let fmp4Playlist = """
         #EXTM3U
         #EXT-X-VERSION:7
@@ -504,8 +506,10 @@ struct HLSLiveIngestRefusalTests {
             switch path {
             case "/live/nba.m3u8":
                 return .init(status: 200, body: Data(fmp4Playlist.utf8))
-            default:
+            case "/live/init.mp4":
                 return .init(status: 200, body: Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypiso5".utf8))
+            default:
+                return .init(status: 200, body: Self.segment(1))
             }
         })
         defer { origin.stop() }
@@ -522,6 +526,8 @@ struct HLSLiveIngestRefusalTests {
         let probe = try await engine.load(url: origin.url("/live/nba.m3u8"), options: options)
         #expect(probe == nil)
         #expect(engine.playbackBackend == .native)
+        // The loopback route is native too; this is what tells the fallback from an ingest that played.
+        #expect(engine.loadedOptions.nativeRemoteHLS)
         #expect(engine.errorInfo == nil)
     }
 }

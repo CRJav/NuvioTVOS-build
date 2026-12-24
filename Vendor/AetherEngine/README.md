@@ -108,6 +108,13 @@ Also available as a searchable site: **[aetherengine.superuser404.de](https://ae
 
 iOS 18, tvOS 18, macOS 15 and visionOS 1, built with Xcode 27 (Swift 6.4). Toolchains, CI and older OS versions: [Installation › Requirements](docs/installation.md#requirements).
 
+The versions CI builds and tests with (`.github/workflows/ci.yml`):
+
+| Tool | Version |
+| --- | --- |
+| Xcode | 27.0 |
+| Swift | 6.4 |
+
 ## Optional components
 
 Five components are only built when you turn on their package trait (a build switch you set on the package dependency):

@@ -1241,6 +1241,8 @@ The target is shown only for a hold the engine will actually end: after the sess
 
 **Picking the value.** About 2 s matches the software path. AVPlayer never buffers past its forward buffer, 4 s on the loopback, so a target closer than 1 s to it is lowered to 1 s under it and logged once per load. A target above the live cushion is never reached either, and then AVPlayer resumes first on every stall.
 
+Readings are throttled to 0.1 s of change. A reading goes out sooner when the target changes, when a figure appears or disappears, and when the fraction reaches 1.
+
 **On the software host** the fraction reaches 1 exactly when the pump resumes the clock. The reading the resume was granted on is published last, so a bar ends full. With a live cushion two conditions gate the resume, and the reading names whichever is further from its threshold, so `bufferedSeconds` and `targetSeconds` can switch between the audio lead and the cushion within one hold. Draw `fraction`, not the seconds. A source that ends during the hold resumes at once, whatever the fraction says.
 
 **What the host must do:** key the bar's visibility on `$playbackPhase` and its value on `fraction`. Fall back to an indeterminate spinner when `fraction` is nil. For a spoken status (VoiceOver), `fraction` changes in steps of at least 0.1 s of buffer, so announce on a coarser grid of your own.
@@ -1496,6 +1498,8 @@ A settings screen reads `AetherEngine.displayCapabilities` instead of guessing f
 | --- | --- |
 | `$audioTracks` | `[TrackInfo]`. Republished when `LoadOptions.confirmAtmos` confirms a track, and when the DTS:X decoder confirms the playing track as DTS:X (`isDTSX`). On `.remoteBypass`, see below. |
 | `$activeAudioTrackIndex` | The selected track's id. On `.remoteBypass`, the enabled item track's. |
+| `$externalAudioTracks`, `$activeExternalAudioTrackIndex` | The audio tracks found in `LoadOptions.externalAudio`, and the one playing. Empty and nil while the video's own audio plays. See [A separate audio source](#a-separate-audio-source). |
+| `currentExternalAudio`, `setExternalAudio(_:)`, `selectExternalAudioTrack(index:)`, `setExternalAudioOffset(_:)` | Read, attach, replace or detach the separate audio source, pick a track in it, and shift it in time. See [A separate audio source](#a-separate-audio-source). |
 | `selectAudioTrack(index:)` | Session-preserving reload, or an in-place switch on a software live session with a ring. `index` is `TrackInfo.id`. See [Switching audio tracks](#switching-audio-tracks). |
 | `audioShaping`, `setAudioShaping(_:)`, `$audioShapingState` | Shape the session's audio before it reaches the output (AE#923). See [Audio shaping](#audio-shaping). |
 | `normalizationGainDB`, `setNormalizationGain(_:)`, `normalizationGainReport` | Per-track loudness gain on audio-only sessions, lift included. See [Track loudness on audio-only sessions](#track-loudness-on-audio-only-sessions). |
@@ -1540,6 +1544,16 @@ It does nothing in these cases. Every refusal is logged, so a picker that does n
 - on a forward-only custom source (live ingest included), which cannot rebuild its pipeline, unless the software live route switches it in place (above). Otherwise a track change there is a fresh `load` naming the stream.
 - on a sequential origin (`$isSequentialOrigin`): a track change there is a fresh `load`, see [`sequentialOrigin`](#sequentialorigin).
 - on `.remoteBypass`, where AVPlayer owns the audio selection and the track list is informational. A different language there is a different URL.
+
+### A separate audio source
+
+`LoadOptions.externalAudio` takes an `ExternalAudioSource`: a second file or stream whose audio plays with the video's picture. It is for on-demand sources on the native loopback route only.
+
+- **`setExternalAudio(_:)`** attaches a source, replaces it, or detaches it with `nil`, at the current position. It rebuilds the session. On a live session, and for attaching on the software path, it throws `sessionNotReloadable(.externalAudioIsNativeOnly)`. A load that routes to the software path with a source set throws the same.
+- **`selectExternalAudioTrack(index:)`** picks another track by its `TrackInfo.id` in `$externalAudioTracks`. It does nothing without a source, for an unknown id and for the track already set.
+- **`setExternalAudioOffset(_:)`** moves the audio against the picture. Positive plays it later. The value is clamped to 120 s either way.
+- **`selectAudioTrack(index:)`** goes back to the video's own audio and drops the source.
+- **A source that cannot be used** falls back to the video's own audio, and `$externalAudioTracks` is empty. With no audio of its own to fall back to, the load fails.
 
 ### Audio shaping
 
@@ -2006,6 +2020,7 @@ If you need it, say so on the tracker instead of working around it.
 | `sourceVideoWidth`, `sourceVideoHeight`, `sourceVideoPixelAspectRatio` | The source's CODED size, and the multiplier that turns it into the presented one (`width * ratio`), read once from the probe. See note 1. |
 | `pictureInPictureActive` | Host-set. Keeps the pipeline and the loopback server alive across a background transition, and keeps the software path decoding video for the window. |
 | `needsForegroundVideoRestore` | True after the background policy actually released the video item (see [Background behaviour](#background-behaviour)). Before play, restore with `reloadAtCurrentPosition(applying:)` and choose the transport intent you want. False when video was retained, or after stop/load. |
+| `needsForegroundSessionRecovery` | True when the session needs `reloadAtCurrentPosition()` on the return to the foreground: `needsForegroundVideoRestore` is true, a recovery was held back while the app was inactive, or a loaded session has failed or was hit by a media services reset. |
 | `retainsVideoPipelineWhenBackgrounded` | Opt in to keeping a paused video pipeline through background suspension. Default false. Set before backgrounding. See [Background behaviour](#background-behaviour). |
 | `backgroundPlaybackEnabled`, `backgroundTeardownGraceSeconds` | Background audio policy. See note 2. |
 | `presentationAxisMap` | `PresentationAxisMap`: `sourceSeconds(forItemSeconds:)`, `itemSeconds(forSourceSeconds:)`, `shiftSeconds(atItemSeconds:)`, `seams` (each a `PresentationAxisMap.Seam` of `itemSeconds` and `shiftSeconds`), `isEmpty`. Readable off the main actor. See note 3. |
@@ -2829,7 +2844,7 @@ All fields default to safe values; the tables below are the full set. Options wi
 
 Every field is a `var`. All but three are also `init` parameters. The three exceptions are `sourceDiagnosticsContext`, `softwareDVRRetention` and `liveDVRByteBudget`: set them as properties after `LoadOptions(...)`.
 
-A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on a running session. `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `sourceDiagnosticsContext`, `heldSourceConnection`, `sharedOutputRole` and `decryption` identify the session and cannot be corrected (see [Correcting a `LoadOption`](#correcting-a-loadoption-without-restarting-the-item)).
+A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on a running session. `isLive`, `audioOnly`, `discImageHint`, `nativeRemoteHLS`, `sequentialOrigin`, `sourceDiagnosticsContext`, `heldSourceConnection`, `sharedOutputRole` and `decryption` identify the session and cannot be corrected (see [Correcting a `LoadOption`](#correcting-a-loadoption-without-restarting-the-item)).
 
 ### Source and network
 
@@ -2837,6 +2852,7 @@ A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on
 | --- | --- | --- |
 | `httpHeaders` | empty | Extra headers on every probe, range and segment fetch. On `nativeRemoteHLS` they go into the `AVURLAsset`, so IPTV origins that check headers work. Same-origin sidecar subtitle fetches inherit them unless overridden (see [External subtitle request headers](#external-subtitle-request-headers)). **Scoping differs by route**: see [`httpHeaders` scoping](#httpheaders-scoping). |
 | `sourceDiagnosticsContext` | nil | Optional opaque `SourceNetworkDiagnostics.Context`, kept by AVIO/HLS requests and internal reloads for host-side diagnostics. No effect on headers sent, request policy or playback. See [Source network events](#source-network-events). |
+| `discImageHint` | false | Open an HTTP(S) URL as a disc image although nothing in the URL says so, for a host that knows the file name is an ISO, IMG or UDF. Not used for live. A URL that turns out to be no disc opens as a normal stream. **Names the session.** |
 | `maxConcurrentSourceRequests` | nil | Most requests the reader may have open against this origin at once. See [`maxConcurrentSourceRequests`](#maxconcurrentsourcerequests). |
 | `sourceOpenPolicy` | `SourceOpenPolicy()` | HTTP VOD opening budgets: `firstByteTimeout` (15 s) and `sizeProbeTimeout` (25 s). See [`sourceOpenPolicy`](#sourceopenpolicy). |
 | `detourBlockBudgetSeconds` | nil | The longest one detour block fetch waits before the reader reconnects, for this load only. nil keeps 4 s. See [`detourBlockBudgetSeconds`](#detourblockbudgetseconds). |
@@ -2919,6 +2935,7 @@ Neither live startup option (`liveStartupGraceSeconds`, `liveStartupSingleSegmen
 | `preferredAudioLanguages` | empty | Audio pick for the first frame, from the engine's single probe. Ordered BCP-47 / ISO 639 tags; region and script are normalized and rank within one preference (#590). An explicit `audioSourceStreamIndex` still wins. |
 | `audioShaping` | `AudioShaping()` | Start the session with audio shaping in force (AE#923). Same value `setAudioShaping(_:)` reads and writes. |
 | `audioDelaySeconds` | 0 | Start the session with a lip-sync offset already in force; positive presents audio later. Same value `setAudioDelay(_:)` reads and writes, and a `reloadAtCurrentPosition(applying:)` can correct it. |
+| `externalAudio` | nil | An `ExternalAudioSource` whose audio plays instead of the video's own. On-demand, native loopback route only. See [A separate audio source](#a-separate-audio-source). |
 
 ### Subtitles and scrubbing
 
@@ -2970,6 +2987,7 @@ Neither live startup option (`liveStartupGraceSeconds`, `liveStartupSingleSegmen
 | `softwarePathHardwareDecode` | false | H.264 and HEVC on the software path decode through libavcodec's VideoToolbox hwaccel instead of on the CPU. See [Hardware decode for H.264 and HEVC](architecture-software.md#hardware-decode-for-h264-and-hevc). |
 | `transcodesVideoForAirPlayReceiver` | `false` | iOS: while a video receiver holds the wireless AirPlay route, a source it cannot be handed as it is (what the software host would draw, and AV1) is decoded here, encoded by the hardware encoder and served on the native route, so the receiver shows it. See [AirPlay and the software host](#airplay-and-the-software-host). |
 | `escalatesToSoftwarePath` | `true` | Whether a failing native session may be rebuilt once on the software path (AE#561). `false` surfaces the failure as `.error` instead, for a host with its own fallback ladder (AE#629). Correctable. See the note below. |
+| `reportsDecoderUnavailable` | false | Software path, VideoToolbox decoder only (not the dual-layer one). When the system keeps refusing the decoder (-12913 or -12911, at least 10 errors over at least 2 s with no picture between), the session fails with `.softwarePipelineFailed` and the underlying code -12913, and stops reading. For a host that runs several players at once and wants to say so. Off, those errors are only logged. |
 | `upscalesLowResolutionVideo` | false | Opt in to upscaling SDR video below 1080p to the display's native pixel size (#846). See [`upscalesLowResolutionVideo`](#upscaleslowresolutionvideo). |
 | `upscalesFullHDVideo` | false | Opt in to upscaling SDR 1080p video to the display with Lanczos-3. See [`upscalesFullHDVideo`](#upscalesfullhdvideo). |
 | `upscaleScaler` | `.automatic` | The scaler that upscale stage runs. `.lineArt` is a 2x line-art network for animation that also takes 1080p and 10-bit SDR (AE#1039). See [`upscaleScaler`](#upscalescaler). |
@@ -3606,6 +3624,12 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 
 | Type | Carries |
 | --- | --- |
+| `PlaybackState` | `.idle`, `.loading`, `.playing`, `.paused`, `.seeking`, `.ended`, `.error(String)`. Published by `$state`. |
+| `PlaybackPhase` | The cases of `PlaybackState` plus `.rebuffering` and `.stalled(reconnecting:)`. Published by `$playbackPhase`; see [`playbackPhase`](#playbackphase). |
+| `PlaybackBackend` | `.none`, `.native`, `.software`, `.audio`, and `.aether`, which is no longer used. Published by `playbackBackend`, for overlays only; branch on `videoRoute`. |
+| `PlaybackClock` | The fast-moving times (`currentTime`, `sourceTime` and the like) as an object of its own, `engine.clock`, so only views that show time redraw with it. |
+| `VideoFormat` | `.sdr`, `.hdr10`, `.hdr10Plus`, `.dolbyVision`, `.hlg`. Published by `$videoFormat`. |
+| `DolbyVisionFoldState` | `.notBuilt`, `.notApplicable`, `.off(OffReason)`, `.active`, `.paused(PauseReason)`, `.failed`. `OffReason` is `.loadOption`, `.liveSource`, `.enhancementRouteTap` or `.separateAudioSource`; `PauseReason` is `.displayWithoutDolbyVision`. Published by `$dolbyVisionFoldState`. |
 | `SourceProbe` | `url`, `durationSeconds`, `containerFormat`, `videoFormat`, `videoCodecID` / `videoCodecName`, `videoWidth` / `videoHeight`, `videoFrameRate`, `isDolbyVision`, `dvProfile`, `dvBLCompatID`, `carriesHDR10PlusMetadata`, `carriesHDRVividMetadata`, `dolbyVisionEnhancementLayer`, `discTitles`, `selectedDiscTitleID`, `discChapters`, `audioTracks`, `subtitleTracks`, `metadata`, `isLive`, `videoStreamFormat` (the same `VideoStreamFormat` a session publishes as `$sourceVideoStreamFormat`). See below. |
 | `DolbyVisionEnhancementLayer` | `.fel` (the residual changes the picture; only the dual-layer route shows it) or `.mel` (the residual is empty; the base layer and RPU are the picture). Returned by `probeDolbyVisionEnhancementLayer`, and in `SourceProbe.dolbyVisionEnhancementLayer` by a probe asked for `.dolbyVisionEnhancementLayer`. |
 | `TrackInfo` | See [`TrackInfo`](#trackinfo). |
@@ -3624,7 +3648,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `RecordingFailure` | `.unsupportedRoute(VideoRoute)`, `.notLive`, `.alreadyRecording(URL)`, `.cannotCreateFile(String)`, `.noStreamsToCopy`, `.diskFull(bytesWritten:)`, `.writeFailed(String)`, `.writeTooSlow(bytesWritten:queuedBytesDropped:)`. The first five are thrown out of `startRecording(to:)`; the last three arrive through `$recordingState`. |
 | `TitleInfo` | `id` (0-based, longest first; id 0 is the main feature and the key for `selectTitle`), `name`, `durationSeconds`, `chapterCount`, `playlist` (Blu-ray: the `.mpls` file name, e.g. "00800.mpls"), `titleSet` (DVD: the `NN` of `VTS_NN`), `clips` and `streams` (Blu-ray, AE#1172). See note 1. |
 | `DiscClipInfo` | One PlayItem of a Blu-ray playlist: `clipID` ("00001"), `inTicks` / `outTicks` (`IN_time` / `OUT_time` on the clip's clock, 45 kHz), `stcID`, `connectionCondition` (1 a plain cut, 5 and 6 seamless), and `durationSeconds`. |
-| `DiscStreamInfo` | One STN stream: `kind` (`.video`, `.audio`, `.subtitle`, `.interactiveGraphics`), `pid`, `codingType` (the STN `stream_coding_type`), `codec` (the libavcodec name `TrackInfo.codec` uses, nil for IG and MVC), `language` (ISO 639-2, nil when unset or "und"). |
+| `DiscStreamInfo` | One STN stream: `kind` (a `DiscStreamInfo.Kind`: `.video`, `.audio`, `.subtitle`, `.interactiveGraphics`), `pid`, `codingType` (the STN `stream_coding_type`), `codec` (the libavcodec name `TrackInfo.codec` uses, nil for IG and MVC), `language` (ISO 639-2, nil when unset or "und"). |
 | `ChapterInfo` | `id`, `name`, `startSeconds`, `durationSeconds`. The two publishers use different time axes. See note 2. |
 | `AudioShaping` | `maxChannels` (nil or 1...8, never upmixes), `dialogueGainDB` (0...`maxDialogueGainDB`, 12), `compressor`, `loudnessTargetLUFS` (nil or within `loudnessTargetRange`, -36...-12; raises by at most `maxLoudnessGainDB`, 18 dB), `lfeMixDB` (nil or within `lfeMixRange`, -20...+10; the LFE level in a fold that drops it), `clamped`, `isActive`, `summary` (the wording the engine's log uses). |
 | `AudioShaping.Compressor` | `thresholdDB` (clamped to -60...0 dBFS), `ratio` (1...20), `makeupGainDB` (0...24 dB), `attackMilliseconds` (0.1...200), `releaseMilliseconds` (10...2000), `kneeDB` (0...18); a non-finite value reads back as a neutral default. `clamped`, and the `night` preset (-30 dB, 4:1, +10 dB makeup, 5 ms attack, 250 ms release, 6 dB knee). |

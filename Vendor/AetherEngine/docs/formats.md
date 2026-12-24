@@ -556,7 +556,7 @@ The per-mode read does not exist on macOS at all (`API_UNAVAILABLE(macos)`). The
 
 A host that knows the hardware claims Dolby Vision with `LoadOptions.panelPresentsDolbyVision`. For the failures AVPlayer reports as an item failure, a wrong claim costs one in-place fallback to the media playlist, not the item (AE#493).
 
-The claim does not pick the packaging of a Profile 5, 8.1 or 8.4 source. 6.72.0 gave the non-DV branch its `dvcC` back and 6.73.0 its `SUPPLEMENTAL-CODECS`, so those three serve byte-identical manifests and segments with and without the claim. Profile 7 joined the three once it was converted on every display. What the claim changes is the published `videoFormat`, the criteria request and the HDR readiness that rides along. AV1 Dolby Vision is still gated on the claim.
+The claim does not pick the packaging of a Profile 5 source, and on the default route it does not change the sample entry or the Dolby Vision record of a Profile 8.1, 8.4 or converted Profile 7 source: 6.72.0 gave the non-DV branch its record back. What it does add to those three is the `SUPPLEMENTAL-CODECS` entry, which is written only when the session presents Dolby Vision (the display reports it, or the host claims it). The claim also changes the published `videoFormat`, the criteria request and the HDR readiness that rides along. AV1 Dolby Vision is still gated on the claim.
 
 On tvOS that leaves a gap. The `-15628` that an HDR10-only panel showed on the DV packaging in May 2026 (AE#4) is a stall, not an item failure. That packaging now reaches the panel with or without the claim, and the stall did not reproduce on tvOS 26.6. On tvOS, DV composition on a panel without Dolby Vision is what `forceDolbyVisionOnNonDVDisplay` is for (AE#455).
 
@@ -609,7 +609,7 @@ For DV streams the demuxer surfaces the source's `AVDOVIDecoderConfigurationReco
 | Profile | Base layer | Served as |
 | --- | --- | --- |
 | HEVC 5 | None (IPT-PQ) | `dvh1.05.<dvLevel>`, on every display |
-| HEVC 8.1 / 8.4 | HDR10 / HLG | `hvc1` + `dvh1.08` in `SUPPLEMENTAL-CODECS`, on every display |
+| HEVC 8.1 / 8.4 | HDR10 / HLG | `hvc1` + `dvvC` on every display, plus `dvh1.08` in `SUPPLEMENTAL-CODECS` when the session presents Dolby Vision |
 | HEVC 7 | HDR10 + enhancement layer | Converted to 8.1 (default), curve fold, or dual-layer composition |
 | HEVC 8.2, AV1 10.2 | SDR Rec.709 | Plain base layer, no Dolby Vision |
 | AV1 10.0 | None | `dav1.10.<dvLevel>` |
@@ -626,15 +626,16 @@ Profile 5 (DV-only, IPT-PQ, no base layer) emits a bare `dvh1.05.<dvLevel>` code
 
 #### Profiles 8.1 and 8.4
 
-Profiles 8.1 / 8.4 (HDR10- / HLG-compatible base) emit `hvc1.2.4.L<level>` as the primary `CODECS` tag. The muxer writes the `dvvC` box, and the variant carries `dvh1.08.<dvLevel>/db1p` (8.1) or `/db4h` (8.4) in `SUPPLEMENTAL-CODECS`. That is what makes AVKit engage DV on a display that can present it.
+Profiles 8.1 / 8.4 (HDR10- / HLG-compatible base) emit `hvc1.2.4.L<level>` as the primary `CODECS` tag. The muxer writes the `dvvC` box, and when the session presents Dolby Vision the variant also carries `dvh1.08.<dvLevel>/db1p` (8.1) or `/db4h` (8.4) in `SUPPLEMENTAL-CODECS`. That is what makes AVKit engage DV on a display that can present it.
 
-Both are emitted on every display, not only a DV-capable one:
+The two are not gated alike:
 
-- The pairing is what the authoring spec asks for.
-- It lets a client that does not know `dvh1` read the base layer instead of failing, and the loopback master reaches AirPlay receivers that are exactly that client.
-- It makes AVPlayer put the RPU on the pixels wherever it has to convert the base layer, which on tvOS is every HDR source while the panel is not in HDR mode.
+- **`dvvC`** is written on every display. It makes AVPlayer put the RPU on the pixels wherever it has to convert the base layer, which on tvOS is every HDR source while the panel is not in HDR mode.
+- **`SUPPLEMENTAL-CODECS`** is written only when the session presents Dolby Vision: the display reports it, or the host claims it with `LoadOptions.panelPresentsDolbyVision`. On a panel without Dolby Vision the entry did nothing (AVPlayer resolved the item as HDR10 with and without it).
 
-Older releases stripped it, because of an `-11868` measured on tvOS 26.0 that does not reproduce on 26.6. On a panel that is already in HDR, the base layer plays as plain HDR10 / HLG either way (AE#493).
+The `hvc1` primary lets a client that does not know `dvh1` read the base layer instead of failing, and the loopback master reaches AirPlay receivers that are exactly that client.
+
+Older releases stripped the `dvvC` box on a display without Dolby Vision, because of an `-11868` measured on tvOS 26.0 that does not reproduce on 26.6. On a panel that is already in HDR, the base layer plays as plain HDR10 / HLG either way (AE#493).
 
 #### Profile 8.1 on a non-DV display: `forceDolbyVisionOnNonDVDisplay`
 

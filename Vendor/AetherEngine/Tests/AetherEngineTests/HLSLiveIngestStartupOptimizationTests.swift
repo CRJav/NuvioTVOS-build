@@ -1168,13 +1168,15 @@ struct HLSLiveIngestStartupOptimizationTests {
         }
 
         // 2. Engine-built live HLS reroute (AE#678): failed load closes both the engine-built main
-        // ingest reader and its companion audio reader before throwing.
+        // ingest reader and its companion audio reader before throwing. The init section answers 404, which
+        // is terminal (`playlistUnreachable`): the carriage refusal of part 1 would not fail this load, the
+        // engine takes it to native remote HLS instead.
         do {
             let origin = try #require(GatedHLSOrigin(
                 routes: [
                     "/master.m3u8": .init(status: 200, body: Self.demuxedMasterPlaylist),
                     "/video.m3u8": .init(status: 200, body: fmp4VideoPlaylist),
-                    "/init.mp4": .init(status: 200, body: initSection),
+                    "/init.mp4": .init(status: 404, body: Data()),
                     "/v1.m4s": .init(status: 200, body: tsUnderMap),
                     "/audio.m3u8": .init(status: 200, body: Self.liveTwoSegmentAudioPlaylist),
                     "/a1.ts": .init(status: 200, body: audioSeg),
@@ -1198,6 +1200,8 @@ struct HLSLiveIngestStartupOptimizationTests {
             let engineIngest = try #require(engine.customReader as? HLSLiveIngestReader)
             #expect(engineIngest.isIngestClosed)
             #expect(engineIngest.bufferedByteCount == 0)
+            let companion = try #require(engineIngest.companionAudioReader as? HLSLiveIngestReader)
+            #expect(companion.isIngestClosed)
         }
 
         // 3. HLSVideoEngine with video-only main (no muxed audio fallback) and unusable companion

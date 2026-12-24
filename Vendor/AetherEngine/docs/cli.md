@@ -1057,8 +1057,8 @@ See [dolby-vision-fel.md](dolby-vision-fel.md).
 
 **`--assert-dv`** sets `LoadOptions.panelPresentsDolbyVision` (AE#493), the host's claim that its display presents Dolby Vision. macOS has no per-mode display capability API, so a Mac run reports a Dolby Vision source as `effective-format=hdr10` at load, even though AVFoundation applies its RPU. At `readyToPlay` the published `videoFormat` moves to `dolbyVision` for any Profile 5, 8.1 or 7 the engine served with its record (AE#515, Sodalite#268). The flag sets that label from the start and moves the tvOS criteria request.
 
-- It does not change the packaging of a Profile 5 / 8.1 / 8.4 source. Those carry their `dvcC` and `SUPPLEMENTAL-CODECS` on every display since 6.72.0 / 6.73.0.
-- Profile 7 and AV1 Dolby Vision are still gated on it.
+- It does not change the packaging of a Profile 5 source. A Profile 8.1, 8.4 or converted Profile 7 source carries its Dolby Vision record on every display, and its `SUPPLEMENTAL-CODECS` only with this claim or a Dolby Vision display.
+- AV1 Dolby Vision is still gated on it.
 - A wrong claim costs one in-place media-playlist fallback, not the item.
 
 ### Upscaling (`--upscale`)

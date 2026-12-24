@@ -5095,6 +5095,10 @@ final class SoftwarePlaybackHost {
             case .pauseForRebuffer:
                 // Clock first, flag second, as in the DVR feeder: the flag hops to the main actor.
                 aOut.pause()
+                // The hold itself, in the loop and in `diag`: `syncRebufferingState` reads it back from
+                // there on the next pass, and without it nothing ever reaches the resume below.
+                rebuffering = true
+                _ = diag?.setRebuffering(true, generation: parkedSeekGeneration)
                 publishRebufferProgress(AudioLookaheadPolicy.rebufferProgress(
                     lastFedAudioPTS: lastEnqueuedAudioPtsSec, clockSeconds: aOut.currentTimeSeconds),
                     flag: true)
@@ -5105,6 +5109,8 @@ final class SoftwarePlaybackHost {
                 )
             case .resume:
                 aOut.setRate(currentRate())
+                rebuffering = false
+                _ = diag?.setRebuffering(false, generation: parkedSeekGeneration)
                 publishRebufferProgress(AudioLookaheadPolicy.rebufferProgress(
                     lastFedAudioPTS: lastEnqueuedAudioPtsSec, clockSeconds: aOut.currentTimeSeconds),
                     flag: false)

@@ -122,13 +122,14 @@ struct DolbyVisionProfile7BaseLayerOptionTests {
             == DualLayerRouteDecision.isBuiltIn)
     }
 
-    private func loadNative(profile: UInt8, compat: UInt8, handling: DolbyVisionHandling)
-        async throws -> AetherEngine {
+    private func loadNative(profile: UInt8, compat: UInt8, handling: DolbyVisionHandling,
+                            panelPresentsDolbyVision: Bool = false) async throws -> AetherEngine {
         let engine = try AetherEngine()
         let data = try SupersededProbeGeometryTests.dolbyVisionRecordOverHDR10(profile: profile, blCompatID: compat)
         _ = try await engine.load(
             source: .custom(DataIOReader(data: data), formatHint: "mp4"),
-            options: LoadOptions(dolbyVisionHandling: handling, autoplay: false))
+            options: LoadOptions(dolbyVisionHandling: handling,
+                                 panelPresentsDolbyVision: panelPresentsDolbyVision, autoplay: false))
         return engine
     }
 
@@ -153,7 +154,10 @@ struct DolbyVisionProfile7BaseLayerOptionTests {
 
     @Test("A Profile 8.1 source keeps its Dolby Vision route")
     func profile81KeepsDolbyVision() async throws {
-        let engine = try await loadNative(profile: 8, compat: 1, handling: .baseLayerOnlyForProfile7)
+        // SUPPLEMENTAL-CODECS is written only when the session presents Dolby Vision, and the test host has no
+        // such display. Both loads claim one, so the second proves `.baseLayerOnly` is what drops the entry.
+        let engine = try await loadNative(profile: 8, compat: 1, handling: .baseLayerOnlyForProfile7,
+                                          panelPresentsDolbyVision: true)
         defer { engine.stop() }
         #expect(engine.sourceDVProfile == 8)
         #expect(engine.nativeVideoSession?.dolbyVisionHandling == .automatic)
@@ -161,7 +165,8 @@ struct DolbyVisionProfile7BaseLayerOptionTests {
         // The master keeps the Dolby Vision SUPPLEMENTAL-CODECS that `.baseLayerOnly` drops. videoFormat is
         // left out: the fixture's HDR10+ upgrades it whenever its T.35 arrives, so it reads by timing.
         #expect(engine.nativeVideoSession?.masterCarriesSupplementalCodecs == true)
-        let baseLayer = try await loadNative(profile: 8, compat: 1, handling: .baseLayerOnly)
+        let baseLayer = try await loadNative(profile: 8, compat: 1, handling: .baseLayerOnly,
+                                             panelPresentsDolbyVision: true)
         defer { baseLayer.stop() }
         #expect(baseLayer.nativeVideoSession?.masterCarriesSupplementalCodecs == false)
     }

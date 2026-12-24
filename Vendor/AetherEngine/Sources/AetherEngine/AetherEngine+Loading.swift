@@ -1705,8 +1705,10 @@ extension AetherEngine {
                 catch { session.stop(reason: .loadFailed); throw error }
             }.value
         }
-        // Do not read or wait on a newer load's display-switch observation.
-        guard !Task.isCancelled, loadGeneration == generation else {
+        // Do not read or wait on a newer load's display-switch observation. The generation alone decides:
+        // a cancelled `load()` ends its own (`abandonCancelledLoad`), and a rebuild whose caller cancelled
+        // has already torn the old session down and must finish (audit LIF-204).
+        guard loadGeneration == generation else {
             session.stop(reason: .sourceChanged)
             throw CancellationError()
         }
@@ -1752,7 +1754,7 @@ extension AetherEngine {
                 category: .session)
             await displayCriteria.waitForSwitch(consumesRecord: false, settleCap: .awaitObservedEnd,
                                                 isCurrent: { self.loadGeneration == generation })
-            guard !Task.isCancelled, loadGeneration == generation, nativeVideoSession === session else {
+            guard loadGeneration == generation, nativeVideoSession === session else {
                 if nativeVideoSession === session {
                     nativeVideoSession = nil
                     session.stop(reason: .sourceChanged)

@@ -287,6 +287,69 @@ Bitmap subtitles (subtitles stored as images) are turned into text by OCR. Each 
 | AVFoundation | System | AVPlayer + AVDisplayManager (native path); AVSampleBufferDisplayLayer + AVSampleBufferRenderSynchronizer (software path). |
 | CoreMedia | System | Sample descriptions, format-description tagging, CMTimebase. |
 
+## Internal limits
+
+Fixed bounds inside the engine that a log line or a bug report can run into. None of them is an option. `DocumentedConstantsTests` compares most of these numbers with their constants in the source, so change both together.
+
+### Segment production
+
+**Parking in front of kept segments** (`HLSSegmentProducer.residentRunMinimumDepth`). After a restart, the segments ahead may still be in the cache, written on the same time axis. The pump parks only when the run reaches at least 8 segments past its head, or runs to the end of the plan. A shorter run is cut again.
+
+### Live reconnects
+
+**Overlap check** (`LivePacketReplayGuard`). After a reconnect a live origin can send packets a second time. Possible repeats are held until later packets settle it. Quarantine is bounded to 96 MiB and 10,000 packets, on both the native and the software path. Past either bound the check gives up on that overlap.
+
+**Prefetch** (`HLSLiveIngestReader.maxConcurrentSegmentFetches`). Live HLS ingest keeps up to 4 segments in flight and passes them on in playlist order. A limit on requests to the origin lowers that number, never below one.
+
+### Display switch
+
+**A stuck switch flag** (`DisplayCriteriaController.endedSwitchFlagGraceMs`). tvOS can go on reporting a display mode switch as in progress after it posted the end. The start then watches for a second switch until one second after the recorded end. It goes on at once when the flag clears, waits for a second switch if one starts, and otherwise treats the flag as stuck.
+
+### Item diagnostic reads
+
+The AVPlayer item's logs and counters are read off the main thread, because a stuck media server can block such a read (`ItemDiagnosticReadPool`, `AVPlayerItemDiagnostics`).
+
+- The process runs at most **two concurrent diagnostic reads**. If both are stuck, diagnostics wait and playback does not.
+- An item being let go gets one last read of its counters. The queue keeps **one pending retirement
+read**, the newest; older ones finish with the counters they had.
+- The running access log prints at most five entries per item. The dump after a failure prints them all.
+
+### H.264 timestamp repair in MP4
+
+Some writers leave out the composition offsets, so every picture claims to be shown in the order it was decoded. The engine rebuilds the order from the bitstream.
+
+**Whole file** (`H264CompositionOffsetRepair`):
+
+- The decision is made on the first 12 pictures. If those never reorder and all have equal decode and presentation times, the sample can grow to up to
+**48 pictures**.
+- When the decode times are rebuilt from the nominal frame rate, the shift taken from the stream's start time is clamped to **16 pictures**, so a bad header cannot pull the picture off its audio.
+- After a seek in a file whose decode times were rebuilt that way, the landing is placed from the first **8 pictures**, not from the keyframe alone.
+
+**Later parts of a file** (`H264PartialCompositionRepair`), where only some sequences lack the offsets:
+
+- A picture may sit up to **16 pictures** from its own slot.
+- At most **1024 interleaved packets and
+32 MiB** are held while a picture waits.
+- A sequence has to show its reordering within **64 pictures**.
+
+Outside these bounds the packets are passed on as they arrived, and the next sequence is tried again.
+
+### HDR10 static metadata
+
+`HDR10StaticMetadataSEI.keyFramesToScan`. For HDR10 on the software path's VideoToolbox decoder, the mastering display and content light values come from the container, then from the codec configuration (`hvcC` or `av1C`), then from the first 3 key frames. The scan stops as soon as both values are known.
+
+### Tone map
+
+The tone map (`BT2390ToneCurve`) leaves everything below its knee unchanged. A 1000 nit source to a 600 nit target starts rolling off at 464 nit.
+
+The HDR10 probe (`AETHER_HDR10_PROBE`, a development aid that is off unless set) has a `chain+tonemap` mode. It maps to `AETHER_HDR10_PROBE_TARGET` nit (600 by default).
+
+### Frames on the GPU
+
+**Frame pipeline** (`PipelinedFrameStage`). The per-frame GPU stages of the software path run in this pipeline. It keeps up to two frames on the GPU at once and delivers them in order. After a decoder flush or drain the host waits for the frames still in flight; `settle()` gives up after 0.5 s and logs how many were left.
+
+**10-bit AV1 conversion** (`GPUFrameConverter`). It runs in such a pipeline during playback. Every 240 frames the converter logs `[GPUFrameConverter] last 240 frames`, followed by the average encode time, GPU time and time the decoder thread was held.
+
 ## Where to read next
 
 - [architecture-native.md](architecture-native.md): the native AVPlayer route in depth, its variants, backgrounding, Now Playing, source connections and live sources.

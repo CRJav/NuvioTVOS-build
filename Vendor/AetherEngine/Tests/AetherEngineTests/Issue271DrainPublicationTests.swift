@@ -171,6 +171,10 @@ struct Issue271DrainPublicationTests {
         let packetA = Data("0,0,Default,,0,0,0,,first".utf8)
         let packetB = Data("1,0,Default,,0,0,0,,late".utf8)
         store.append(streamIndex: streamIndex, ptsSeconds: 30, durationSeconds: 10, payload: packetA)
+        // The reader has read from 0 to the packet. AE#1104 holds a first tick whose ground in front of
+        // the first packet is unread, and this test is about the append, not about that hold.
+        store.noteHarvestAnchor(.prefetch, at: 0)
+        store.noteHarvestProgress(.prefetch, through: 30)
 
         let engine = try AetherEngine()
         engine.loadedURL = URL(string: "https://s/movie.mkv")!
