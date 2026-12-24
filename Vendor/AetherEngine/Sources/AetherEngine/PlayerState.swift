@@ -1238,6 +1238,13 @@ public struct LoadOptions: Sendable, Equatable {
     /// window length outright). nil keeps the demuxer's own value. Default nil.
     public var declaredDurationSeconds: Double? = nil
 
+    /// Remote HLS bypass, VOD only: when the item's duration is not finite (an open-ended playlist
+    /// with no end tag, such as a recording still being written), `duration` follows the media
+    /// instead of staying 0. It is the largest of the item's seekable end and the buffered position
+    /// seen so far, and it never shrinks. A finite item duration or `declaredDurationSeconds` wins
+    /// as before; live sessions and the other routes are unaffected. Default false.
+    public var openEndedDurationFollowsMedia: Bool = false
+
     /// Caller-bounded demux probe budget in bytes, mapped to `AVFormatContext.probesize` for the main playback open. nil keeps the engine default (50 MB). A smaller value speeds `find_stream_info` on slow remote sources whose sparse streams (PGS, mjpeg cover art) would otherwise read to the full budget. An over-tight budget fails OPEN only while some stream resolves inside it: `find_stream_info` then returns success with a logged warning, and the session loads with late-resolving tracks silently missing. When NO stream resolves inside the budget it returns an error (`-1`, rendered "Operation not permitted") and the load throws. `[Demuxer] open timings` prints the connect / open_input / find_stream_info split of every open, which is the measurement to take before and after tightening it (AE#678). The value is written to the context verbatim (FFmpeg's AVOption floor of 32 is bypassed), so validate track presence after load if you set this aggressively. The routing `probe(url:)` API and still extraction keep the full budget; the embedded subtitle side-demuxer caps its own probe (it only needs codec ids, not resolved sparse tracks) and tightens to this value when it is smaller (#76). Default nil (#68).
     public var probesize: Int64?
 

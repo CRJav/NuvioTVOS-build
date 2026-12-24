@@ -221,7 +221,8 @@ final class HeldSourceConnection: @unchecked Sendable {
             }
             // 2.4 T36 (R8-1): the final head (a refusal included); header keys are lowercased.
             sourceTrace.record(.response, originalURL: source, url: target, status: head.status,
-                               retryAfter: head.headers["retry-after"])
+                               retryAfter: head.headers["retry-after"],
+                               transferEncoding: head.headers["transfer-encoding"]) // 2.4 T61
             if Self.redirectLocation(head) != nil { throw ConnectionError.tooManyRedirects }
             respondedBy = target
             guard let response = Self.makeResponse(head, url: target) else {
@@ -615,7 +616,20 @@ final class ChunkedBodyDecoder {
                 if line.isEmpty { state = .done }
             }
         }
+        rebase()
         return out.isEmpty ? nil : out
+    }
+
+    /// 2.4 T61: Data.removeFirst is the stdlib slice (Data has no own removeFirst), so append grew
+    /// one storage by every byte fed; a held live chunked body kept ~1 byte per byte fetched until
+    /// the connection ended (device check 4 G4, jetsam at ~2 GB). Re-basing drops the consumed
+    /// bytes; the copy is small because a feed is at most one read's `limit` bytes.
+    private func rebase() {
+        if buffer.isEmpty {
+            buffer = Data()
+        } else if buffer.startIndex != 0 {
+            buffer = buffer.withUnsafeBytes { Data($0) }
+        }
     }
 
     /// The next CRLF-terminated line, nil while there is not one yet. Only the first

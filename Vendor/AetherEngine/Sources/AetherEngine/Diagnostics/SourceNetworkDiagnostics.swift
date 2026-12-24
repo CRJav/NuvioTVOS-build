@@ -82,12 +82,15 @@ public enum SourceNetworkDiagnostics {
         public let context: Context?
         /// The response's `Retry-After` header, verbatim (`.response` from a URLSession task or a held connection).
         public let retryAfter: String?
+        /// 2.4 T61: the response's `Transfer-Encoding` header, verbatim (`.response` only).
+        public let transferEncoding: String?
 
         init(requestID: UUID, role: Role, phase: Phase, originalURL: URL?, url: URL?,
              status: Int?, urlErrorCode: Int?, bytes: Int64, elapsedMilliseconds: Int,
              dnsMilliseconds: Int? = nil, connectMilliseconds: Int? = nil,
              tlsMilliseconds: Int? = nil, responseMilliseconds: Int? = nil,
-             reusedConnection: Bool? = nil, context: Context? = nil, retryAfter: String? = nil) {
+             reusedConnection: Bool? = nil, context: Context? = nil, retryAfter: String? = nil,
+             transferEncoding: String? = nil) {
             self.requestID = requestID
             self.role = role
             self.phase = phase
@@ -104,6 +107,7 @@ public enum SourceNetworkDiagnostics {
             self.reusedConnection = reusedConnection
             self.context = context
             self.retryAfter = retryAfter
+            self.transferEncoding = transferEncoding
         }
     }
 
@@ -136,18 +140,19 @@ public enum SourceNetworkDiagnostics {
 
         /// 2.4 T36 (R8-1): `retryAfter` carries a non-URLSession response head's `Retry-After`.
         func record(_ phase: Phase, originalURL: URL, url: URL, status: Int? = nil,
-                    bytes: Int64 = 0, error: Error? = nil, retryAfter: String? = nil) {
+                    bytes: Int64 = 0, error: Error? = nil, retryAfter: String? = nil,
+                    transferEncoding: String? = nil) {
             handler?(Event(requestID: id, role: role, phase: phase,
                            originalURL: originalURL, url: url, status: status,
                            urlErrorCode: urlErrorCode(error), bytes: bytes,
                            elapsedMilliseconds: Int(max(0, ProcessInfo.processInfo.systemUptime - start) * 1_000),
-                           context: context, retryAfter: retryAfter))
+                           context: context, retryAfter: retryAfter, transferEncoding: transferEncoding))
         }
 
         private func event(_ phase: Phase, task: URLSessionTask, url: URL? = nil,
                            status: Int? = nil, error: Error? = nil,
                            transaction: URLSessionTaskTransactionMetrics? = nil,
-                           retryAfter: String? = nil) -> Event {
+                           retryAfter: String? = nil, transferEncoding: String? = nil) -> Event {
             func milliseconds(_ start: Date?, _ end: Date?) -> Int? {
                 guard let start, let end else { return nil }
                 return Int(max(0, end.timeIntervalSince(start)) * 1_000)
@@ -162,7 +167,7 @@ public enum SourceNetworkDiagnostics {
                   tlsMilliseconds: milliseconds(transaction?.secureConnectionStartDate, transaction?.secureConnectionEndDate),
                   responseMilliseconds: milliseconds(transaction?.requestStartDate, transaction?.responseStartDate),
                   reusedConnection: transaction?.isReusedConnection,
-                  context: context, retryAfter: retryAfter)
+                  context: context, retryAfter: retryAfter, transferEncoding: transferEncoding)
         }
         /// `.started` for `task`; call right before `task.resume()`.
         func started(task: URLSessionTask) {
@@ -174,7 +179,8 @@ public enum SourceNetworkDiagnostics {
         }
         func response(task: URLSessionTask, response: URLResponse) {
             handler?(event(.response, task: task, url: response.url, status: (response as? HTTPURLResponse)?.statusCode,
-                           retryAfter: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")))
+                           retryAfter: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"),
+                           transferEncoding: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Transfer-Encoding")))
         }
         func redirect(task: URLSessionTask, response: HTTPURLResponse, request: URLRequest) {
             handler?(event(.redirect, task: task, url: request.url, status: response.statusCode))

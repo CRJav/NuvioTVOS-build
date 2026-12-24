@@ -1,0 +1,34 @@
+name: engine-tests
+
+# Runs the player engine's own tests on macOS. Builds no app. Manual start only.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "swift test --filter value; empty runs every test"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: Vendor/AetherEngine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tests
+        run: swift build --build-tests
+      - name: Run tests
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            swift test --skip-build --filter "$FILTER"
+          else
+            bash Scripts/ci-hang-watchdog.sh 10 swift test --skip-build
+          fi

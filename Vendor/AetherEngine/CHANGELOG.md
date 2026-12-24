@@ -10,6 +10,17 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **`LoadOptions.openEndedDurationFollowsMedia` gives an open-ended VOD playlist a duration (Nuvio
+  host patch).** On the remote HLS bypass, a VOD playlist with no end tag (a recording still being
+  written) has an indefinite item duration, so `duration` stayed 0: the host showed no time line, and
+  a seek clamped to 0, the start. With the option on, `duration` follows the item's seekable end and
+  the buffered position and only grows. A finite item duration or `declaredDurationSeconds` still
+  wins. While it drives `duration`, a wait at the growing edge is not read as the end of the media:
+  no tail-park end, no rewind on play, no end park on a seek. Default false, which leaves every
+  session as before.
+
 ### Fixed
 
 - **A pump restart no longer forgets that the relaxed QoS class is too slow (AE#850 follow-up, Nuvio

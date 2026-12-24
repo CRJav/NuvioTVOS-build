@@ -2666,7 +2666,7 @@ A failed live start keeps `PlaybackErrorKind.liveSourceUnavailable`, with its or
 - The byte count excludes bytes discarded by a background drain.
 - An open that fails after a response head arrived reports the hop that answered (the redirect target, not the original URL) and that head's status.
 
-**A [`heldSourceConnection`](#heldsourceconnection) read** is traced as `PersistentRead`: `started` before it connects (each reconnect is a new `started`), `redirect` per hop, `response` at the final head (with `retryAfter`), and one `completed` or `abandoned` at its end. Its `originalURL` is always the source URL.
+**A [`heldSourceConnection`](#heldsourceconnection) read** is traced as `PersistentRead`: `started` before it connects (each reconnect is a new `started`), `redirect` per hop, `response` at the final head (with `retryAfter` and `transferEncoding`, both verbatim header values; a URLSession `response` carries them too), and one `completed` or `abandoned` at its end. Its `originalURL` is always the source URL.
 
 AVPlayer's own internal network requests are not exposed, and a source path without instrumentation or captured context cannot be attributed by this API.
 
@@ -2843,6 +2843,7 @@ A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on
 | `heldSourceConnection` | false | Ask the source **once** and pull it, instead of asking again every 8 to 16 MB of drain (AE#377). **Names the session.** See [`heldSourceConnection`](#heldsourceconnection). |
 | `sequentialOrigin` | false | Declare an origin that fakes its range answers: one long-lived unranged GET, no ranged probes, a non-seekable byte source (pb). See [`sequentialOrigin`](#sequentialorigin). |
 | `declaredDurationSeconds` | nil | Trusted duration, overriding the container's. Required together with `sequentialOrigin` on VOD, where the tail read is gone. |
+| `openEndedDurationFollowsMedia` | false | Remote HLS bypass, VOD only. When the item's duration is not finite (an open-ended playlist with no end tag, such as a recording still being written), `duration` is the furthest of the item's seekable end and the buffered position seen so far, and never shrinks. Without it `duration` stays 0 there, so `canSeek` is false and a seek clamps to 0. A finite item duration or `declaredDurationSeconds` wins. While it drives `duration`, the end-of-media rules (rewind before play, end park on a seek, the tail-park end) treat the item like live, since a wait at the growing edge is not the end. Live sessions and other routes are unaffected. |
 | `probesize`, `maxAnalyzeDuration` | nil | Caller-bounded open-time probe budget (defaults 50 MiB / 60 s on VOD, 50 MiB / 15 s on live). `probesize` is in bytes, `maxAnalyzeDuration` in **microseconds** (60 s is `60_000_000`). See the note below. |
 | `skipsContainerAttachments` | false | Never read a Matroska source's attached files (AE#956). See [`skipsContainerAttachments`](#skipscontainerattachments). |
 | `readsContainerAttachmentsAtOpen` | false | Read a Matroska source's attached files while it opens, before the first frame, instead of after it (AE#1129). See [`readsContainerAttachmentsAtOpen`](#readscontainerattachmentsatopen). |

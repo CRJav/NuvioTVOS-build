@@ -737,6 +737,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // detour block, a size probe), so this is "wait for the short thing", not "give up". Generous
     // on purpose: overrunning the budget costs one extra request against the origin, while
     // refusing the pump costs the session.
+    // 2.4 T58: the pump now waits `sourceOpenPolicy.pumpSlotWait` (default this value, literal in
+    // SourceOpenPolicy.init); glass Multiview tiles pass 0.
     static let pumpSlotWaitSeconds: TimeInterval = 10
     // #377: a probe or detour block waits far less. Both have serial fallbacks and both run while
     // the consumer is waiting, so queueing them behind a 32 MB range would be felt as a stall.
@@ -4488,9 +4490,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // path that must never be refused a slot for long: it is the main line, and everything
         // else holding a slot is short (a 4 MB detour block, a probe). A generous budget here
         // means "wait for the short thing to finish", not "give up".
+        // 2.4 T58: the wait is the load's `pumpSlotWait` (default `pumpSlotWaitSeconds`, 10 s; a
+        // Multiview tile passes 0 and goes on the link at once, un-granted, under `.allow`).
         let requestURLForBudget = request.url ?? url
         let ticket = OriginRequestBudget.shared.acquire(
-            for: requestURLForBudget, label: "\(label)#\(openDiagnosticID) pump", timeout: Self.pumpSlotWaitSeconds,
+            for: requestURLForBudget, label: "\(label)#\(openDiagnosticID) pump", timeout: sourceOpenPolicy.pumpSlotWait,
             shouldAbort: { [weak self] in self?.isClosed ?? true })
         // Audit DMX-112: a pump torn down while parked for its slot leaves without a transfer.
         if ticket == nil, isClosed { return }

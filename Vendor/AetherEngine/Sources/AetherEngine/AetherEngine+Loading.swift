@@ -678,6 +678,21 @@ extension AetherEngine {
             videoReadyForDisplay: host.$isVideoReadyForDisplay,
             storeIn: &nativeCancellables
         )
+        // An open-ended VOD playlist reads an indefinite item duration, which the sink above never
+        // writes; opted in, the duration follows what the item can seek to. Not subscribed otherwise.
+        if options.openEndedDurationFollowsMedia, !options.isLive {
+            host.$seekableEnd
+                .sink { [weak self] end in
+                    self?.followOpenEndedMediaDuration(host: host, seekableEnd: end)
+                }
+                .store(in: &nativeCancellables)
+            host.$isReady
+                .filter { $0 }
+                .sink { [weak self] _ in
+                    self?.followOpenEndedMediaDuration(host: host, ready: true)
+                }
+                .store(in: &nativeCancellables)
+        }
         // Track AVPlayer's REAL transport state. Eager .playing caused a ~10 s black screen during Jellyfin transcode spin-up.
         host.$timeControlStatus
             .sink { [weak self] status in
@@ -3924,6 +3939,31 @@ extension AetherEngine {
         let anchor = pendingRecoverySeekClockTarget ?? rendered
         let end = NativeAVPlayerHost.contiguousBufferedEnd(ranges: ranges, now: anchor)
         clock.bufferedPosition = max(clock.currentTime, end)
+        if loadedOptions.openEndedDurationFollowsMedia, let host = nativeHost {
+            followOpenEndedMediaDuration(host: host)
+        }
+    }
+
+    /// True while `openEndedDurationFollowsMedia` drives `duration`: the item has no end yet, so the
+    /// end-of-media rules (rewind before play, end park on seek, the tail-park end) treat it like live.
+    /// A wait at the growing edge is not the end of the media.
+    var mediaEndIsOpen: Bool {
+        loadedOptions.openEndedDurationFollowsMedia && !isLive && videoRoute == .remoteBypass
+            && (nativeHost.map { $0.isReady && $0.duration == 0 } ?? false)
+    }
+
+    /// `LoadOptions.openEndedDurationFollowsMedia`: once readiness has found the item's duration not
+    /// finite (the host publishes 0), `duration` ratchets up to the item's seekable end or the
+    /// buffered position, whichever is further. Takes the values a `@Published` sink delivers, since
+    /// the sink runs before the host's property is set.
+    func followOpenEndedMediaDuration(host: NativeAVPlayerHost, ready: Bool? = nil, seekableEnd: Double? = nil) {
+        guard loadedOptions.openEndedDurationFollowsMedia, !isLive, videoRoute == .remoteBypass,
+              nativeHost === host, ready ?? host.isReady, host.duration == 0 else { return }
+        if let declared = loadedOptions.declaredDurationSeconds, declared > 0 { return }
+        let end = seekableEnd ?? host.seekableEnd
+        let buffered = clock.bufferedPosition
+        let reach = max(end.isFinite ? end : 0, buffered.isFinite ? buffered : 0)
+        if reach > duration { duration = reach }
     }
 }
 

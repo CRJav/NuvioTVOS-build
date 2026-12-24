@@ -7770,7 +7770,7 @@ public final class AetherEngine: ObservableObject {
         // first, then resume. `.ended` is excluded (see shouldRewindBeforePlay): it stays terminal so a
         // play press racing the host end card does not silently revive a finished session (#63).
         if Self.shouldRewindBeforePlay(
-            state: state, currentTime: currentTime, duration: duration, isLive: isLive
+            state: state, currentTime: currentTime, duration: duration, isLive: isLive || mediaEndIsOpen
         ) {
             Task { @MainActor in
                 await self.seek(to: 0)
@@ -8742,7 +8742,7 @@ resumeOverride: selection.resumePosition,
         // AetherEngine#164: a VOD scrubbed to its final frame is parked, not playing. Override the
         // reconcile's `.playing` with an honest `.paused` (non-terminal, so the scrubber stays live and
         // `play()` can rewind + replay). `.ended` stays reserved for organic completion (#63).
-        if let parked = Self.seekEndParkState(target: target, duration: duration, isLive: isLive) {
+        if let parked = Self.seekEndParkState(target: target, duration: duration, isLive: isLive || mediaEndIsOpen) {
             state = parked
         }
         // #394 follow-up: the audio host writes the buffering level only on its own rebuffer edges, and a
