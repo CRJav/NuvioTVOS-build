@@ -23,6 +23,15 @@ the public-API contract.
 
 ### Fixed
 
+- **A live source that repeats itself after a reconnect is played once with bridged audio too (#715 and
+  #747 follow-up, Nuvio host patch).** The overlap check left bridged audio out because a bridge runs on
+  a clock of its own. It compares source packets, though, before the bridge is fed: a repeated packet
+  never reaches the bridge, whose sample clock goes on into the first new one. A channel whose sound is
+  re-encoded (HE-AAC in MPEG-TS) therefore played the resent stretch, about 27 s, a second time. The
+  match rule is the one copied audio has. Where copied audio reopens the source because a confirmed
+  overlap broke off, bridged audio hands every packet to the ordinary rebase, as before, and an engine
+  reopen with bridged audio still starts the history over. Side audio stays excluded.
+  `LiveSourceReplayTests`.
 - **A pump restart no longer forgets that the relaxed QoS class is too slow (AE#850 follow-up, Nuvio
   host patch).** The verdict "`.utility` produced below real time" was kept on the producer, and a
   seek or a revive builds a new producer. Each restart of a heavy session (TrueHD

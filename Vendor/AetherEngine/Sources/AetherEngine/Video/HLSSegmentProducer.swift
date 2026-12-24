@@ -681,7 +681,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
               configuredAudioSourceStreamIndex == predecessor.configuredAudioSourceStreamIndex,
               audioConfig?.sourceTimeBase.num == predecessor.audioConfig?.sourceTimeBase.num,
               audioConfig?.sourceTimeBase.den == predecessor.audioConfig?.sourceTimeBase.den else { return }
-        liveReplayGuard = (predecessor.interruptedReplayHistory ?? predecessor.liveReplayGuard).sourceContinuation()
+        // A bridge restarts its clock with the new producer, so a reopen with bridged audio starts
+        // the history over and leaves the seam to the ordinary rebase.
+        if audioConfig?.bridge == nil {
+            liveReplayGuard = (predecessor.interruptedReplayHistory ?? predecessor.liveReplayGuard).sourceContinuation()
+        }
         lastVideoSourceDts = predecessor.lastVideoSourceDts
         lastAudioSourceDts = predecessor.lastAudioSourceDts
         EngineLog.emit("[HLSSegmentProducer] live source replay history continued: entries=\(liveReplayGuard.historyEntryCount)",

@@ -44,7 +44,9 @@ extension HLSSegmentProducer {
             forwardUnverifiedDamagedBoundary()
             return
         }
-        if let evidence = liveReplayGuard.confirmedPrefix {
+        // Bridged audio never asks for a fresh source here: an overlap that does not complete goes
+        // to the ordinary rebase with every packet, as it did before bridged audio was checked.
+        if audioConfig?.bridge == nil, let evidence = liveReplayGuard.confirmedPrefix {
             let code: String = switch reason {
             case let value where value.hasPrefix("track diverged"): "track_diverged"
             case "source read failed before overlap was confirmed": "read_failed"
@@ -133,9 +135,11 @@ extension HLSSegmentProducer {
 
     func liveReplaySample(packet: UnsafeMutablePointer<AVPacket>, origin: PacketOrigin)
         -> LiveReplaySample? {
-        // Only the single-demuxer stream-copy path has one source timeline for both tracks.
-        // Side audio and bridged audio have independent clocks; the existing rebase owns them.
-        guard isLive, sideAudioDemuxer == nil, audioConfig?.bridge == nil,
+        // Only the single-demuxer path has one source timeline for both tracks; side audio has a
+        // clock of its own and stays with the existing rebase. A bridge does not matter here: these
+        // are the SOURCE packets, read before `bridge.feed`. A repeated one never reaches the bridge,
+        // so its free-running clock goes on from the last played sample to the first new one.
+        guard isLive, sideAudioDemuxer == nil,
               packet.pointee.dts != Int64.min, packet.pointee.pts != Int64.min,
               packet.pointee.size > 0, let bytes = packet.pointee.data else { return nil }
         let stream: LivePacketReplayGuard.Stream
