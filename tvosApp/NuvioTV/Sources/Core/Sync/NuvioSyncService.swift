@@ -3289,14 +3289,12 @@ final class NuvioAPIClient {
     }
 
     fileprivate func pullProfiles(session: AuthSession) async throws -> [RemoteProfile] {
-        let rows: LossyRows<RemoteProfile> = try await rpcRows(
-            "sync_pull_profiles",
-            session: session,
-            params: [:]
-        )
-        if rows.rawCount > 0, rows.elements.isEmpty {
-            throw AuthError(message: "The profile response was not in a supported format.")
-        }
+        let data = try await rpcData("sync_pull_profiles", session: session, params: [:])
+        let profiles = try Self.profiles(fromRows: data)
+        // 2.4 T90: only a measurement for Export Diagnostics; `profiles` does not depend on it.
+        let rowIds = Self.profileRowIds(fromRows: data)
+        let account = "\(AuthConfig.backendIdentity)\n\(session.userId)"
+        await MainActor.run { ProfileRowIdCheck.note(rowIds, account: account) }
 
         // Profile rows intentionally exclude PIN secrets. Android obtains the
         // protection flags from this dedicated RPC, then verifies entered PINs
@@ -3311,13 +3309,27 @@ final class NuvioAPIClient {
             let locks = Dictionary(uniqueKeysWithValues: lockRows.elements.map {
                 ($0.profileIndex, $0.pinEnabled)
             })
-            return rows.elements.map { profile in
+            return profiles.map { profile in
                 profile.withPinEnabled(locks[profile.profileIndex] ?? profile.pinEnabled)
             }
         } catch {
             print("Nuvio profile lock sync failed; preserving the last known lock state: \(error.localizedDescription)")
-            return rows.elements
+            return profiles
         }
+    }
+
+    /// The profiles in a `sync_pull_profiles` reply. A row that cannot be read is dropped; none readable is an error.
+    static func profiles(fromRows data: Data) throws -> [RemoteProfile] {
+        let rows = try makeDecoder().decode(LossyRows<RemoteProfile>.self, from: data)
+        if rows.rawCount > 0, rows.elements.isEmpty {
+            throw AuthError(message: "The profile response was not in a supported format.")
+        }
+        return rows.elements
+    }
+
+    /// The row ids in the same reply (2.4 T90), read apart from the profiles. Never fails.
+    static func profileRowIds(fromRows data: Data) -> [ProfileRowIdReading] {
+        (try? makeDecoder().decode(LossyRows<ProfileRowIdReading>.self, from: data))?.elements ?? []
     }
 
     fileprivate func verifyProfilePin(

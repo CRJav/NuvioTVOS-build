@@ -2901,17 +2901,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
             resolveUnlabelledTrueHDAtmos(
                 audioStream: audioStream, audioDemuxer: audioDem, streamIndex: audioStreamIndex)
             let compat = AudioCodecCompat.from(codecID)
-            // HE-AAC needs bridging only when there is no ASC (live ADTS/MPEG-TS): synthesized ASC
+            // HE-AAC needs bridging when there is no ASC (live ADTS/MPEG-TS): synthesized ASC
             // would declare LC at the SBR output rate, decoded as garbage by AudioToolbox (-11821).
-            // Movie containers already carry a correct ASC so stream-copy works (AetherEngine#33).
+            // Movie containers carry a correct ASC so stream-copy works (AetherEngine#33), unless the
+            // file was remuxed from ADTS: its ASC says LC and hides the SBR, which fMP4 may not do.
             let acpForHE = audioStream.pointee.codecpar.pointee
             let hasASC = acpForHE.extradata != nil && acpForHE.extradata_size > 0
-            let isHEAAC = acpForHE.codec_id == AV_CODEC_ID_AAC
-                && Self.aacRequiresBridge(
-                    profile: acpForHE.profile,
-                    frameSize: acpForHE.frame_size,
-                    hasASC: hasASC
-                )
+            let isHEAAC = Self.aacRequiresBridge(UnsafePointer(audioStream.pointee.codecpar))
+            let heAACReason = hasASC
+                ? "its config record does not signal SBR" : "ADTS stream-copy would mis-signal SBR"
             // AE#764: CoreMedia refuses a FLAC min_blocksize under 192 and hangs on frames smaller than the
             // field claims, so a stream with small blocks cannot be copied, only decoded.
             let flacBlocksTooSmall = compat == .flac
@@ -2947,7 +2945,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 bridgePreferred = true
                 EngineLog.emit(
                     isHEAAC
-                        ? "[HLSVideoEngine] audio: HE-AAC (profile=\(acpForHE.profile) frameSize=\(acpForHE.frame_size)), ADTS stream-copy would mis-signal SBR, bridging instead"
+                        ? "[HLSVideoEngine] audio: HE-AAC (profile=\(acpForHE.profile) frameSize=\(acpForHE.frame_size)), \(heAACReason), bridging instead"
                         : "[HLSVideoEngine] audio: codec=\(compat) (bridge required), decoding + "
                           + (Self.spatialRenderingLayout(
                                 rendering: objectAudioRendering(for: acpForHE.codec_id), codecID: acpForHE.codec_id,

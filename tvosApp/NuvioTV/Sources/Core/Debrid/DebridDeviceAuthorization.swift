@@ -90,7 +90,13 @@ enum DebridCredentials {
     }
 
     @discardableResult
-    static func save(_ token: String, for provider: DebridAccountProvider, store: UserDefaults) -> Bool {
+    static func save(
+        _ token: String,
+        for provider: DebridAccountProvider,
+        store: UserDefaults,
+        profileScope: String? = nil,
+        keychain: ProviderCredentialKeychain = SystemProviderCredentialKeychain.shared
+    ) -> Bool {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String
         switch provider {
@@ -98,28 +104,57 @@ enum DebridCredentials {
         case .premiumize: key = SettingsKey.premiumizeAccessToken
         case .realDebrid: key = SettingsKey.realDebridAccessToken
         }
-        guard ProviderCredentialStore.set(value, forKey: key, in: store) else { return false }
+        guard ProviderCredentialStore.set(
+            value,
+            forKey: key,
+            in: store,
+            profileScope: profileScope,
+            keychain: keychain
+        ) else { return false }
 
         // Keep the legacy selected-provider value in step with a new device
         // connection so stream resolution works immediately.
         store.set(provider.debridKind.rawValue, forKey: SettingsKey.debridProvider)
-        _ = ProviderCredentialStore.set(value, forKey: SettingsKey.debridApiKey, in: store)
+        _ = ProviderCredentialStore.set(
+            value,
+            forKey: SettingsKey.debridApiKey,
+            in: store,
+            profileScope: profileScope,
+            keychain: keychain
+        )
         return true
     }
 
-    static func remove(provider: DebridAccountProvider, store: UserDefaults) {
+    /// Disconnects a service, also when the Keychain refuses to delete its key.
+    /// `ProviderCredentialStore.set` then marks the key as cleared, which stops
+    /// every read of it, and tries the deletion again later.
+    static func remove(
+        provider: DebridAccountProvider,
+        store: UserDefaults,
+        profileScope: String? = nil,
+        keychain: ProviderCredentialKeychain = SystemProviderCredentialKeychain.shared
+    ) {
+        func clear(_ key: String) -> Bool {
+            ProviderCredentialStore.set(nil, forKey: key, in: store, profileScope: profileScope, keychain: keychain)
+        }
+
         let key: String
         switch provider {
         case .torbox: key = SettingsKey.torboxAccessToken
         case .premiumize: key = SettingsKey.premiumizeAccessToken
         case .realDebrid: key = SettingsKey.realDebridAccessToken
         }
-        guard ProviderCredentialStore.set(nil, forKey: key, in: store) else { return }
+        var deleted = clear(key)
 
         let selected = DebridProviderKind(settingsValue: store.string(forKey: SettingsKey.debridProvider))
-        guard selected == provider.debridKind else { return }
-        _ = ProviderCredentialStore.set(nil, forKey: SettingsKey.debridApiKey, in: store)
-        store.set(DebridProviderKind.none.rawValue, forKey: SettingsKey.debridProvider)
+        if selected == provider.debridKind {
+            // The older single-key slot holds the selected service's key too.
+            deleted = clear(SettingsKey.debridApiKey) && deleted
+            store.set(DebridProviderKind.none.rawValue, forKey: SettingsKey.debridProvider)
+        }
+        // A refused deletion sends no change notice of its own. Without one,
+        // Settings keeps showing the service and the account keeps its key.
+        if !deleted { ProviderCredentialStore.notifyChanged() }
     }
 }
 

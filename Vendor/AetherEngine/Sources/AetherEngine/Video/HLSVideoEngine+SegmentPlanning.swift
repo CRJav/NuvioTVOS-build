@@ -963,12 +963,22 @@ extension HLSVideoEngine {
         return true
     }
 
-    /// HE-AAC (SBR, profile=4) and HE-AACv2 (PS, profile=28) stream-copy cleanly when an ASC is present (MP4 esds, MKV CodecPrivate). Bridge only when ASC is absent (live ADTS/MPEG-TS): the synthesized 2-byte ASC declares LC at the SBR output rate, which AudioToolbox decodes as garbage (-11821; device repro: NBC HE-AAC). frameSize=2048 also flags SBR.
+    /// HE-AAC (SBR, profile=4) and HE-AACv2 (PS, profile=28) stream-copy cleanly when an ASC is present that signals SBR (MP4 esds, MKV CodecPrivate; one that does not is the codecpar overload's case). Bridge here when ASC is absent (live ADTS/MPEG-TS): the synthesized 2-byte ASC declares LC at the SBR output rate, which AudioToolbox decodes as garbage (-11821; device repro: NBC HE-AAC). frameSize=2048 also flags SBR.
     static func aacRequiresBridge(profile: Int32, frameSize: Int32, hasASC: Bool) -> Bool {
         guard !hasASC else { return false }
         return profile == 4        // FF_PROFILE_AAC_HE
             || profile == 28       // FF_PROFILE_AAC_HE_V2
             || frameSize == 2048   // SBR doubles the LC frame to 2048 samples
+    }
+
+    /// The route decision for a source track: no record at all (above), or a record that hides the SBR its
+    /// frames carry (`AACAudioSpecificConfig.leavesSBRUnsignalled`, a transport stream remuxed to a file).
+    static func aacRequiresBridge(_ codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
+        let par = codecpar.pointee
+        guard par.codec_id == AV_CODEC_ID_AAC else { return false }
+        return aacRequiresBridge(profile: par.profile, frameSize: par.frame_size,
+                                 hasASC: par.extradata != nil && par.extradata_size > 0)
+            || AACAudioSpecificConfig.leavesSBRUnsignalled(codecpar)
     }
 
     /// AE#187 defense-in-depth: strip a zero-sample `sdtp` box from the video track's `stbl` in the captured init.

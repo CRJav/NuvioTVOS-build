@@ -752,12 +752,14 @@ final class LiveTVGlassWatchLoopState {
     let watch = LiveTVGlassStallWatch()
     let noBytes = LiveTVGlassNoBytesDetector()
     let frames = LiveTVGlassFrameCounter()
+    var still = LiveTVGlassStillWatch() // 2.4 T95: trace lines only
     var watchedKey: String?
 
     func reset() {
         watch.reset()
         noBytes.reset()
         frames.reset()
+        still = LiveTVGlassStillWatch()
         watchedKey = nil
     }
 }

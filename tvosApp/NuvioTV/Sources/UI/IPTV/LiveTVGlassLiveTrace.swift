@@ -132,6 +132,22 @@ enum LiveTVGlassLiveTrace {
         log("memprobe " + kept.joined(separator: " ") + " open=\(open)")
     }
 
+    /// 2.4 T95: how far the engine has cut the open glass stream.
+    static let cutEdge = LiveTVGlassCutEdge()
+
+    /// 2.4 T95: every engine line, on engine threads. Only while a glass stream is open with the switch on; a film, a
+    /// recording or the switch off stops at the first two checks.
+    static func noteEngineLine(_ line: String) {
+        guard openStreamCount() > 0, LiveTVGlassSwitch.isOn(in: ProfileSettings.current) else { return }
+        cutEdge.note(engineLine: line, nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1_000))
+        if let event = LiveTVGlassTraceDetail.event(engineLine: line) { log(event) }
+    }
+
+    /// 2.4 T95: one second of a still picture (`LiveTVGlassStillWatch.event`), with the `open=` count as `memprobe`.
+    static func noteStill(_ event: String) {
+        log("\(event) open=\(openStreamCount())")
+    }
+
     /// 2.4 T41 (A2): every 30 s, a memory line while a glass stream is open; the handler captures nothing.
     @MainActor
     private static func startMemoryTimer() {
@@ -416,6 +432,11 @@ enum LiveTVGlassLiveTrace {
     private static func appendLocked(_ line: Line) {
         state.lines.append(line)
         state.bytes += line.text.utf8.count + 1
+        // 2.4 T95: a line of a kind with its own places pushes out the oldest of that kind, not an open or a stop.
+        if LiveTVGlassTraceDetail.of(traceLine: line.text) != nil {
+            state.lines = LiveTVGlassTraceDetail.pruned(state.lines) { $0.text }
+            state.bytes = state.lines.reduce(0) { $0 + $1.text.utf8.count + 1 }
+        }
         trimLocked()
     }
 
@@ -458,7 +479,8 @@ enum LiveTVGlassLiveTrace {
             lines.append(Line(timestamp: Date(timeIntervalSince1970: TimeInterval(ms) / 1_000), text: body))
         }
         state.fileLineCount = lines.count
-        return Array(lines.suffix(maximumLines))
+        // 2.4 T95: the file keeps every line until its next rewrite, so the places are counted here too.
+        return Array(LiveTVGlassTraceDetail.pruned(lines) { $0.text }.suffix(maximumLines))
     }
 
     private static func encode(_ line: Line) -> String {

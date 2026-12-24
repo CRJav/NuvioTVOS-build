@@ -10,7 +10,7 @@ import Foundation
 enum LiveTVGlassAudioPath {
     /// Decoded to PCM: a playback-speed change works.
     case pcm
-    /// A Dolby/DTS-family track sent as a bitstream (tvOS: AetherEngine `.streamCopy`): it never changes speed.
+    /// A Dolby track sent as a bitstream (tvOS: AetherEngine `.streamCopy` of AC-3 or E-AC-3): it never changes speed.
     case passthrough
 }
 
@@ -67,6 +67,17 @@ enum LiveTVGlassTuneInRules {
               let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0 else { return playerAheadMs }
         let ahead = liveEdgeSec + HOLD_BACK_TARGET_DURATIONS * targetDurationSec - positionSec
         return max(playerAheadMs, Int64((ahead * 1_000).rounded()))
+    }
+
+    /// Device check 6, 106-6 (a): AetherEngine also copies AAC, FLAC and ALAC unchanged into its stream (`.streamCopy`),
+    /// but the system decodes those to PCM, so a speed change works. Only Dolby is passed through; DTS and TrueHD are
+    /// never copied. A copied track whose codec is not known counts as Dolby, so its speed is left alone.
+    static func audioPath(copiedUnchanged: Bool, codec: String?) -> LiveTVGlassAudioPath {
+        guard copiedUnchanged else { return .pcm }
+        switch codec?.lowercased() {
+        case nil, "", "ac3", "eac3": return .passthrough
+        default: return .pcm
+        }
     }
 
     /// Android `catchUpMethodFor`: `enabled` is the setting, `path` the selected audio track's path.
@@ -141,6 +152,8 @@ final class LiveTVGlassTuneInRuntime {
     // 2.4 T11: the rejoin watch (Android `:79-120`).
     var rejoinDone = false
     var rejoinResolved = false
+    /// 2.4 T93: names this tune-in in `LiveTVGlassRejoinLast`.
+    var rejoinTuneIn = UUID()
     /// Uptime (ms) this tune-in was first seen: the watch's fast 10 s polling lasts 3 minutes from here.
     var generationSeenAtMs: Int64 = 0
     /// Every address this device had during the tune-in (sampled at each open and each poll); the IP rule's own set.
@@ -198,6 +211,7 @@ final class LiveTVGlassTuneInRuntime {
         readySinceMs = 0
         rejoinDone = false
         rejoinResolved = false
+        rejoinTuneIn = UUID()
         catchUpDone = false
         fast = false
         seekResultLogAtMs = 0

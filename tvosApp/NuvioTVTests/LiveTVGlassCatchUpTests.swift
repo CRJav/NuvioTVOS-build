@@ -42,6 +42,29 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         XCTAssertEqual(downloadedMs(player: 4_000, position: 60, edge: 10), 4_000)
     }
 
+    /// Device check 6, 106-6 (a), ESPN Deportes: AAC copied unchanged got Dolby's jump rule and never sped up.
+    func testCopiedAudioTheSystemDecodesSpeedsUp() {
+        for codec in ["aac", "AAC", "flac", "alac"] {
+            let path = Rules.audioPath(copiedUnchanged: true, codec: codec)
+            XCTAssertEqual(Rules.catchUpMethodFor(enabled: true, path: path), .speed, codec)
+        }
+    }
+
+    /// Dolby sent as it is never changes speed, nor does a copied track whose codec is not known.
+    func testCopiedDolbyNeverChangesSpeed() {
+        for codec in ["ac3", "eac3", "EAC3", "", nil] {
+            let path = Rules.audioPath(copiedUnchanged: true, codec: codec)
+            XCTAssertEqual(Rules.catchUpMethodFor(enabled: true, path: path), .seek, codec ?? "nil")
+        }
+    }
+
+    /// Dolby or MP2 that the engine decodes or re-encodes is unchanged: it speeds up, as ESPN8 did in the check.
+    func testAudioThatIsNotCopiedStillSpeedsUp() {
+        for codec in ["ac3", "mp2", nil] {
+            XCTAssertEqual(Rules.audioPath(copiedUnchanged: false, codec: codec), .pcm)
+        }
+    }
+
     func testPauseStillStopsAStart() {
         XCTAssertEqual(Rules.catchUpSampleStep(startsNow: true, sinceWindowStartMs: 0, pausedSinceOpen: true), .skipPaused)
     }

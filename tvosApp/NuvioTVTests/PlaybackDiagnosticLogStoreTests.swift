@@ -181,6 +181,31 @@ final class PlaybackDiagnosticLogStoreTests: XCTestCase {
         XCTAssertTrue(json.contains("509"))
     }
 
+    /// 2.4 T93 (device check 6, 106-6a): a preview's log lines pushed the Rejoin decision out of the export's 120.
+    func testTheLastRejoinDecisionOutlivesTheLog() throws {
+        let logStore = PlaybackDiagnosticLogStore()
+        let last = LiveTVGlassRejoinLast()
+        let store = PlaybackDiagnosticsSnapshotStore()
+        XCTAssertNil(store.makeExportReport(logStore: logStore, rejoinLast: last).lastRejoin)
+
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        last.note(
+            .decision(.rejoin, rule: .ip, aheadSec: 18, needSec: 15, clients: 2, own: 1, other: 1), tuneIn: UUID(), at: at
+        )
+        for index in 0..<200 { logStore.append(source: "AetherEngine", message: "line \(index)") }
+        let report = store.makeExportReport(logStore: logStore, rejoinLast: last)
+        XCTAssertEqual(report.recentLogs.count, PlaybackDiagnosticsSnapshotStore.maximumExportedLogs)
+        XCTAssertEqual(report.lastRejoin, [
+            .init(
+                timestamp: at, source: "LiveTVGlassRejoin",
+                message: "decision=REJOIN rule=ip ahead=18s need=over 15s clients=2 ownClients=1 otherClients=1"
+            )
+        ])
+        // It also outlives the trimming of a report that is too big.
+        let trimmed = try XCTUnwrap(report.encoded(maxBytes: 1_500))
+        XCTAssertTrue(String(decoding: trimmed, as: UTF8.self).contains("decision=REJOIN"))
+    }
+
     /// Lines that can't hold an HTTP error skip the regexes; the ones that
     /// can still extract as before, and the summary is the sanitized line, not sanitized again.
     func testHTTPErrorPreCheckSkipsOrdinaryLinesAndKeepsMatches() {

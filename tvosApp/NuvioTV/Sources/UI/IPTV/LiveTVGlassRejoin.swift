@@ -50,6 +50,74 @@ struct LiveTVGlassRejoinClientSplit: Equatable {
     var rule: LiveTVGlassRejoinRule = .time
 }
 
+/// 2.4 T93: one thing Rejoin did, for the export's `lastRejoin`. Numbers and fixed words only, so no address, channel or
+/// client can get in.
+enum LiveTVGlassRejoinNote {
+    case idle(aheadSec: Int64, needSec: Int64)
+    case paused
+    /// `clients`, `own`, `other` nil = not read or not told apart; `rule` nil = no rule applied.
+    case decision(
+        LiveTVGlassRejoinDecision, rule: LiveTVGlassRejoinRule?, aheadSec: Int64, needSec: Int64, clients: Int?, own: Int?, other: Int?
+    )
+    case playbackChanged
+    case reopening(retry: Bool)
+    case reopened(LiveTVGlassReopenOutcome)
+
+    /// Which of the export's three lines this replaces: the watch, the decision or the reopen.
+    var line: Int {
+        switch self {
+        case .idle, .paused: return 0
+        case .decision: return 1
+        case .playbackChanged, .reopening, .reopened: return 2
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .idle(let ahead, let need):
+            return "watch=idle ahead=\(ahead)s need=over \(need)s"
+        case .paused:
+            return "watch=suspended reason=viewer paused"
+        case .decision(let decision, let rule, let ahead, let need, let clients, let own, let other):
+            let count = { (value: Int?) in value.map(String.init) ?? "unreadable" }
+            return "decision=\(decision.rawValue) rule=\(rule?.rawValue.lowercased() ?? "unknown") ahead=\(ahead)s need=over \(need)s"
+                + " clients=\(count(clients)) ownClients=\(count(own)) otherClients=\(count(other))"
+        case .playbackChanged:
+            return "reopen=not started reason=playback changed"
+        case .reopening(let retry):
+            return "reopen=\(retry ? "retry" : "attempt")"
+        case .reopened(let outcome):
+            return "reopen=done outcome=\(outcome.rawValue)"
+        }
+    }
+}
+
+/// 2.4 T93: the last tune-in's Rejoin lines, apart from the 120-line log (device check 6: a preview pushed them out). At
+/// most three, each the newest of its kind; the first note of another tune-in drops the old ones. Memory only.
+final class LiveTVGlassRejoinLast: @unchecked Sendable {
+    static let shared = LiveTVGlassRejoinLast()
+
+    private let lock = NSLock()
+    private var tuneIn: UUID?
+    private var lines: [Int: (at: Date, text: String)] = [:]
+
+    func note(_ note: LiveTVGlassRejoinNote, tuneIn: UUID, at: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        if self.tuneIn != tuneIn {
+            self.tuneIn = tuneIn
+            lines.removeAll()
+        }
+        lines[note.line] = (at, note.text)
+    }
+
+    func exportLines() -> [(at: Date, text: String)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.sorted { $0.key < $1.key }.map { $0.value }
+    }
+}
+
 /// Android `RejoinReopenSteps`: the player-side steps of the reopen loop, so the loop's rules can be run without a player.
 @MainActor
 protocol LiveTVGlassRejoinReopenSteps: AnyObject {
@@ -70,6 +138,10 @@ protocol LiveTVGlassRejoinReopenSteps: AnyObject {
 enum LiveTVGlassRejoin {
     /// Rejoin only when the player started with more than this much buffered, in seconds.
     static let REJOIN_MIN_BUFFER_SEC: Int64 = 15
+    /// 2.4 T93 (tvOS only): the least a reopen must be able to gain, in seconds. A source that delivers in lumps moves the
+    /// reading by up to this much with nothing gained (device check 6: 13.9 to 19.6 s within one 6 s lump), and the reopen
+    /// costs a break of 2 s and more.
+    static let REJOIN_MIN_GAIN_SEC: Int64 = 6
     /// The pause between closing the stream and reopening it, in ms.
     static let REJOIN_BREAK_MS: Int64 = 2_000
     /// Dispatcharr clients on the channel (this one included) needed before a rejoin helps: someone else holds it.
@@ -98,19 +170,29 @@ enum LiveTVGlassRejoin {
     static let MIN_OWN_OPEN_GAP_SEC = 2.0
     static let LIMIT_READ_RETRY_MS: Int64 = 60_000
 
+    /// 2.4 T93 (review 14, 1): a rejoin needs more than this ahead. AetherEngine starts a reopened stream at least its
+    /// hold-back (3 target durations) behind the newest segment, so only what lies beyond that can be gained. Never under
+    /// Android's 15 s: with a 3 s target duration it is 15, with 5 s it is 21. No target duration: 15.
+    static func rejoinMinAheadSec(targetDurationSec: Double?) -> Int64 {
+        guard let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0 else { return REJOIN_MIN_BUFFER_SEC }
+        let holdBack = Int64((LiveTVGlassTuneInRules.HOLD_BACK_TARGET_DURATIONS * targetDurationSec).rounded(.up))
+        return max(REJOIN_MIN_BUFFER_SEC, holdBack + REJOIN_MIN_GAIN_SEC)
+    }
+
     /// Android `rejoinDecision`: reopen the stream once so it starts about 5 s behind. `clientCount` nil = unreadable;
-    /// `providerMaxConnections` nil = unknown.
+    /// `providerMaxConnections` nil = unknown. `minAheadSec`: `rejoinMinAheadSec` (2.4 T93).
     static func rejoinDecision(
         enabled: Bool,
         alreadyRejoinedThisTune: Bool,
         bufferAheadSec: Int64,
         clientCount: Int?,
         providerMaxConnections: Int?,
-        limitMustBeKnown: Bool = false
+        limitMustBeKnown: Bool = false,
+        minAheadSec: Int64 = REJOIN_MIN_BUFFER_SEC
     ) -> LiveTVGlassRejoinDecision {
         if !enabled { return .skipSettingOff }
         if alreadyRejoinedThisTune { return .skipAlreadyDone }
-        if bufferAheadSec <= REJOIN_MIN_BUFFER_SEC { return .skipBufferSmall }
+        if bufferAheadSec <= minAheadSec { return .skipBufferSmall }
         if let max = providerMaxConnections, max <= 1 { return .skipOneStreamProvider }
         if providerMaxConnections == nil && limitMustBeKnown { return .skipLimitUnreadable }
         guard let clientCount else { return .skipClientsUnknown }
@@ -129,7 +211,8 @@ enum LiveTVGlassRejoin {
         providerMaxConnections: Int?,
         limitMustBeKnown: Bool = false,
         ipAddresses: [String?] = [],
-        ownAddresses: Set<String> = []
+        ownAddresses: Set<String> = [],
+        minAheadSec: Int64 = REJOIN_MIN_BUFFER_SEC
     ) -> LiveTVGlassRejoinDecision {
         let others = connectedAtEpochSec.flatMap {
             rejoinOtherClients(
@@ -146,7 +229,8 @@ enum LiveTVGlassRejoin {
             bufferAheadSec: bufferAheadSec,
             clientCount: others.map { $0 + 1 },
             providerMaxConnections: providerMaxConnections,
-            limitMustBeKnown: limitMustBeKnown
+            limitMustBeKnown: limitMustBeKnown,
+            minAheadSec: minAheadSec
         )
     }
 
@@ -158,10 +242,11 @@ enum LiveTVGlassRejoin {
         bufferAheadSec: Int64,
         sinceLastPollMs: Int64?,
         pausedSinceOpen: Bool = false,
-        wasLow: Bool = false
+        wasLow: Bool = false,
+        minAheadSec: Int64 = REJOIN_MIN_BUFFER_SEC
     ) -> LiveTVGlassRejoinWatchStep {
         if pausedSinceOpen { return .pausedByUser }
-        let minAhead = REJOIN_MIN_BUFFER_SEC + (wasLow ? REJOIN_RESUME_HYSTERESIS_SEC : 0)
+        let minAhead = minAheadSec + (wasLow ? REJOIN_RESUME_HYSTERESIS_SEC : 0)
         if bufferAheadSec <= minAhead { return .bufferLow }
         let interval = sinceTuneInMs < REJOIN_FAST_POLL_WINDOW_MS ? REJOIN_POLL_MS : REJOIN_SLOW_POLL_MS
         if let sinceLastPollMs, sinceLastPollMs < interval { return .wait }
@@ -174,7 +259,8 @@ enum LiveTVGlassRejoin {
         alreadyRejoinedThisTune: Bool,
         bufferAheadSec: Int64,
         providerMaxConnections: Int?,
-        limitMustBeKnown: Bool = false
+        limitMustBeKnown: Bool = false,
+        minAheadSec: Int64 = REJOIN_MIN_BUFFER_SEC
     ) -> Bool {
         rejoinDecision(
             enabled: enabled,
@@ -182,7 +268,8 @@ enum LiveTVGlassRejoin {
             bufferAheadSec: bufferAheadSec,
             clientCount: REJOIN_MIN_CLIENTS,
             providerMaxConnections: providerMaxConnections,
-            limitMustBeKnown: limitMustBeKnown
+            limitMustBeKnown: limitMustBeKnown,
+            minAheadSec: minAheadSec
         ) == .rejoin
     }
 

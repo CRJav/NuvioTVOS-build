@@ -331,6 +331,105 @@ final class ProviderCredentialSyncTests: XCTestCase {
         }
     }
 
+    // MARK: Disconnecting a debrid service while the Keychain refuses to delete
+
+    private func connect(_ provider: DebridAccountProvider, _ token: String) -> Bool {
+        DebridCredentials.save(token, for: provider, store: store, profileScope: profileScope, keychain: keychain)
+    }
+
+    private func disconnect(_ provider: DebridAccountProvider) {
+        DebridCredentials.remove(provider: provider, store: store, profileScope: profileScope, keychain: keychain)
+    }
+
+    private func isInUse(_ provider: DebridAccountProvider) -> Bool {
+        !DebridCredentials.token(for: provider, store: store, profileScope: profileScope, keychain: keychain).isEmpty
+    }
+
+    /// Compared here, so a failed check never prints a key.
+    private func isStored(_ key: String) -> Bool { credential(key) != nil }
+
+    private var selectedDebridService: DebridProviderKind {
+        DebridProviderKind(settingsValue: store.string(forKey: SettingsKey.debridProvider))
+    }
+
+    func testDisconnectTakesEffectWhenTheKeychainRefusesTheDeletion() {
+        XCTAssertTrue(connect(.torbox, "tb"))
+        XCTAssertTrue(isInUse(.torbox))
+        keychain.failDeletes = true
+
+        disconnect(.torbox)
+
+        XCTAssertEqual(selectedDebridService, .none)
+        XCTAssertFalse(isInUse(.torbox), "the older single-key slot must not keep the service in use")
+        XCTAssertFalse(isStored(SettingsKey.torboxAccessToken))
+        XCTAssertFalse(isStored(SettingsKey.debridApiKey))
+
+        // A key the account's older settings still hold is not taken back.
+        XCTAssertFalse(ProviderCredentialStore.adoptLegacyValueIfMissing(
+            "tb",
+            forKey: SettingsKey.torboxAccessToken,
+            in: store,
+            profileScope: profileScope,
+            keychain: keychain
+        ))
+
+        // The next read finishes the deletion once the Keychain allows it.
+        keychain.failDeletes = false
+        XCTAssertFalse(isStored(SettingsKey.torboxAccessToken))
+        XCTAssertFalse(isStored(SettingsKey.debridApiKey))
+        XCTAssertTrue(keychain.value(for: SettingsKey.torboxAccessToken, profileScope: profileScope) == nil)
+        XCTAssertTrue(keychain.value(for: SettingsKey.debridApiKey, profileScope: profileScope) == nil)
+    }
+
+    func testARefusedDisconnectStillSendsAChangeNotice() {
+        XCTAssertTrue(connect(.premiumize, "pm"))
+        XCTAssertTrue(connect(.torbox, "tb"))
+        keychain.failDeletes = true
+
+        // Premiumize is not the selected service, so no other setting changes:
+        // only this notice refreshes Settings and starts the account upload.
+        var notices = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: ProviderCredentialStore.changedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in notices += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        disconnect(.premiumize)
+
+        XCTAssertEqual(notices, 1)
+        XCTAssertFalse(isInUse(.premiumize))
+    }
+
+    func testARefusedDisconnectLeavesAnotherSelectedServiceAlone() {
+        XCTAssertTrue(connect(.premiumize, "pm"))
+        XCTAssertTrue(connect(.torbox, "tb"))
+        keychain.failDeletes = true
+
+        disconnect(.premiumize)
+
+        XCTAssertEqual(selectedDebridService, .torbox)
+        XCTAssertTrue(isInUse(.torbox))
+        XCTAssertTrue(isStored(SettingsKey.debridApiKey))
+        XCTAssertFalse(isInUse(.premiumize))
+    }
+
+    func testConnectingAgainWorksAfterARefusedDisconnect() {
+        XCTAssertTrue(connect(.realDebrid, "old"))
+        keychain.failDeletes = true
+        disconnect(.realDebrid)
+        XCTAssertFalse(isInUse(.realDebrid))
+
+        XCTAssertTrue(connect(.realDebrid, "new"))
+
+        XCTAssertEqual(selectedDebridService, .realDebrid)
+        XCTAssertTrue(credential(SettingsKey.realDebridAccessToken) == "new")
+        XCTAssertTrue(credential(SettingsKey.debridApiKey) == "new")
+        // The mark of the refused deletion is gone, so a later read keeps the new key.
+        keychain.failDeletes = false
+        XCTAssertTrue(isInUse(.realDebrid))
+    }
+
     func testMissingCredentialIsNegativeCachedWithoutCachingTransientFailures() {
         XCTAssertNil(credential(SettingsKey.mdbListApiKey))
         XCTAssertEqual(keychain.readCount, 1)

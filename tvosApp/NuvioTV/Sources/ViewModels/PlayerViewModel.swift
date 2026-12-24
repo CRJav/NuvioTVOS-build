@@ -4721,6 +4721,10 @@ class PlayerViewModel: ObservableObject {
             }
         } else if c.isPlayerPlaying {
             engineStatus = .playing
+        } else if isLiveTVGlassPlayer, aetherController?.liveTVGlassEnginePause() == true {
+            // 2.4 T92: the player stopped by itself in a quiet source, or is changing its item: a stall like any other,
+            // not a pause, so no bar; the stall watch reopens the channel when it lasts.
+            engineStatus = .playing
         } else {
             engineStatus = .paused
         }
@@ -5850,7 +5854,9 @@ class PlayerViewModel: ObservableObject {
             _ = routeWatchPartyControl(engine.isTransportPlaying ? .pause : .play)
             return
         }
-        let dir = PlaybackToggleDirection(isTransportPlaying: engine.isTransportPlaying)
+        // 2.4 T92: while the player stands still by itself the viewer still sees a playing channel: the key pauses it.
+        let stoppedByItself = isLiveTVGlassPlayer && aetherController?.liveTVGlassEnginePause() == true
+        let dir = PlaybackToggleDirection(isTransportPlaying: engine.isTransportPlaying || stoppedByItself)
         screensaverDebugLog("[ScreensaverDebug][PlayerVM] togglePlayPause() called: isTransportPlaying=\(engine.isTransportPlaying), direction=\(dir), status=\(status), time=\(time.current)")
         switch dir {
         case .pause: pause()
@@ -9543,7 +9549,7 @@ class PlayerViewModel: ObservableObject {
         }
         let route = engine.videoRoute
         let hasVideoRoute = route == .loopback || route == .software || route == .remoteBypass
-        let userPaused = engine.state == .paused
+        let userPaused = Self.liveTVGlassViewerPaused(aether) // 2.4 T92: not the player's own stop
         var statusIsError = false
         if case .error = status { statusIsError = true }
         let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
@@ -9592,6 +9598,10 @@ class PlayerViewModel: ObservableObject {
             connectionWait: connectionWait,
             zapInFlight: changeInFlight
         )
+        traceLiveTVGlassStill(
+            aether: aether, loop: loop, loadGeneration: generation, nowMs: nowMs,
+            watched: eligible && hasRenderedFirstFrame, bytesCounted: bytesCounted
+        )
         // Buffering after the first frame with no source bytes for 5 s: a silent reopen.
         let noBytesMs = loop.noBytes.sample(
             nowMs: nowMs,
@@ -9614,6 +9624,28 @@ class PlayerViewModel: ObservableObject {
             noBytesMs: noBytesMs
         )
         handleLiveTVGlassStallAction(action, loop: loop, key: key, nowMs: nowMs, bytesCounted: bytesCounted)
+    }
+
+    /// 2.4 T95: while the picture stands still by itself, one trace line a second with where the bytes are. Only logs.
+    @MainActor
+    private func traceLiveTVGlassStill(
+        aether: AetherPlaybackController, loop: LiveTVGlassWatchLoopState, loadGeneration: UInt64, nowMs: Int64,
+        watched: Bool, bytesCounted: Bool
+    ) {
+        let engine = aether.engine
+        let telemetry = bytesCounted ? engine.liveTelemetry : nil
+        let position = engine.currentTime
+        guard let due = loop.still.sample(
+            loadGeneration: loadGeneration, positionSec: position, bytes: telemetry?.demuxerBytesFetched, watched: watched
+        ) else { return }
+        // Only the loopback route cuts pieces.
+        let cut: (cutAheadSec: Double?, sinceCutSec: Int64?) = engine.videoRoute == .loopback
+            ? LiveTVGlassLiveTrace.cutEdge.ahead(positionSec: position, nowMs: nowMs) : (nil, nil)
+        LiveTVGlassLiveTrace.noteStill(LiveTVGlassStillWatch.event(
+            due, positionSec: position, bytes: telemetry?.demuxerBytesFetched,
+            unreadBytes: telemetry?.readerWindowAheadBytes, readingAgeMs: aether.liveTVGlassTelemetryAgeMs(nowMs: nowMs),
+            cutAheadSec: cut.cutAheadSec, sinceCutSec: cut.sinceCutSec, enginePaused: engine.state == .paused
+        ))
     }
 
     /// Android `handleStallAction`: reopen, or the give-up screen with its cause line. No VPN gate.
@@ -9867,15 +9899,23 @@ class PlayerViewModel: ObservableObject {
 
     // MARK: - Glass live player catch-up after tune-in (2.3 T9)
 
-    /// Android `audioPathOf` (`P/PlayerLiveTuneIn.kt:290-293`) on AetherEngine: a bitstream sent unchanged
-    /// (`.streamCopy`) is PASSTHROUGH; `.none` (no session or no audio picked yet) is no selected track; the rest is
-    /// played as PCM by the system or the engine.
-    private static func liveTVGlassAudioPath(_ delivery: AudioDelivery) -> LiveTVGlassAudioPath? {
-        switch delivery {
-        case .none: return nil
-        case .streamCopy: return .passthrough
-        default: return .pcm
-        }
+    /// Android `audioPathOf` (`P/PlayerLiveTuneIn.kt:290-293`) on AetherEngine: a Dolby bitstream sent
+    /// unchanged (`.streamCopy`) is PASSTHROUGH; `.none` (no session or no audio picked yet) is no selected track; the
+    /// rest, copied AAC included, is played as PCM by the system or the engine.
+    @MainActor
+    private static func liveTVGlassAudioPath(_ engine: AetherEngine) -> LiveTVGlassAudioPath? {
+        guard engine.audioDelivery != .none else { return nil }
+        return LiveTVGlassTuneInRules.audioPath(
+            copiedUnchanged: engine.audioDelivery == .streamCopy,
+            codec: liveTVGlassAudioCodec(engine)
+        )
+    }
+
+    /// The playing audio track's codec as libavcodec names it ("aac", "ac3"); nil when the engine names no track.
+    @MainActor
+    private static func liveTVGlassAudioCodec(_ engine: AetherEngine) -> String? {
+        guard let active = engine.activeAudioTrackIndex else { return nil }
+        return engine.audioTracks.first(where: { $0.id == active })?.codec
     }
 
     /// Android `catchUpTrackEndReason`.
@@ -9902,6 +9942,14 @@ class PlayerViewModel: ObservableObject {
         }
         rt.fastLoadGeneration = nil
         rt.lastLoadGeneration = nil
+    }
+
+    /// 2.4 T92: the engine reads paused and it is not the player's own stop (`LiveTVGlassEnginePause`).
+    @MainActor
+    private static func liveTVGlassViewerPaused(_ aether: AetherPlaybackController) -> Bool {
+        LiveTVGlassEnginePause.viewerPaused(
+            enginePaused: aether.engine.state == .paused, enginePause: aether.liveTVGlassEnginePause()
+        )
     }
 
     /// Android `liveTuneInTick` (`P/PlayerLiveTuneIn.kt:236-326`): the catch-up and (2.4 T11) the rejoin watch. A
@@ -9935,7 +9983,8 @@ class PlayerViewModel: ObservableObject {
             if liveTVGlassRejoinEnabled() { sampleLiveTVGlassOwnAddresses(generation: rt.generation) }
         }
         // A viewer who paused chose to be behind: no catch-up start until this device's next open.
-        if engine.state == .paused { rt.pausedSinceOpen = true }
+        // 2.4 T92: the player's own stop (a quiet source, a fresh item) is not one.
+        if Self.liveTVGlassViewerPaused(aether) { rt.pausedSinceOpen = true }
 
         // Wait for a playing picture, then let the buffer settle.
         var statusIsError = false
@@ -9962,7 +10011,7 @@ class PlayerViewModel: ObservableObject {
         // 2.4 T11: the channel the rejoin watch reads (nil on a Home start: the watch reads nothing).
         let rejoinChannel = IPTVLivePlaybackBridge.shared.currentChannel ?? liveTVGlass?.channel
         if rt.fast {
-            let path = Self.liveTVGlassAudioPath(engine.audioDelivery)
+            let path = Self.liveTVGlassAudioPath(engine)
             if rt.reopenRunning {
                 // 2.4 T11: a rejoin reopen's break is named as such.
                 endLiveTVGlassCatchUpSpeed(reason: "rejoin reopen", endAheadSec: downloadedSec)
@@ -9982,7 +10031,7 @@ class PlayerViewModel: ObservableObject {
             }
             // 2.4 T11 (Android review M2): the rejoin watch runs during a catch-up too; a reopen ends it as a rebuilt player.
             if settled, !liveTVGlassChangeInFlight, !liveTVGlassRejoinRunning {
-                liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, nowMs: nowMs)
+                liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, targetDurationSec: engine.liveTargetDurationSeconds, nowMs: nowMs)
             }
             return
         }
@@ -9994,7 +10043,7 @@ class PlayerViewModel: ObservableObject {
         // Android `channelSwitchJob?.isActive`: a change, LIVE, Sources or reconnect resolving, or a rejoin check running.
         if !settled || liveTVGlassChangeInFlight || liveTVGlassRejoinRunning { return }
         // 2.4 T11: the watch reads the clients for the whole tune-in; the catch-up decision does not wait for it.
-        liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, nowMs: nowMs)
+        liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, targetDurationSec: engine.liveTargetDurationSeconds, nowMs: nowMs)
         if !rt.catchUpDone {
             runLiveTVGlassCatchUp(aether: aether, key: key, playerAheadSec: aheadSec, downloadedSec: downloadedSec, buffer: buffer, nowMs: nowMs)
         }
@@ -10037,7 +10086,7 @@ class PlayerViewModel: ObservableObject {
 
     /// Android `rejoinWatchTick` (`:329-348`): starts a client read when one is due.
     @MainActor
-    private func liveTVGlassRejoinWatchTick(channel: IPTVBaseChannel?, aheadSec: Int64, nowMs: Int64) {
+    private func liveTVGlassRejoinWatchTick(channel: IPTVBaseChannel?, aheadSec: Int64, targetDurationSec: Double?, nowMs: Int64) {
         let rt = liveTVGlassTuneIn
         if rt.rejoinResolved { return }
         if rt.rejoinDone {
@@ -10049,12 +10098,14 @@ class PlayerViewModel: ObservableObject {
         // holds no change token): no read starts while it runs.
         guard let channel, !liveTVGlassEndPending else { return }
         let sincePoll = rt.rejoinLastPollMs.map { nowMs - $0 }
+        let needSec = LiveTVGlassRejoin.rejoinMinAheadSec(targetDurationSec: targetDurationSec) // 2.4 T93
         let step = LiveTVGlassRejoin.rejoinWatchStep(
             sinceTuneInMs: nowMs - rt.generationSeenAtMs,
             bufferAheadSec: aheadSec,
             sinceLastPollMs: sincePoll,
             pausedSinceOpen: rt.pausedSinceOpen,
-            wasLow: rt.rejoinWasLow
+            wasLow: rt.rejoinWasLow,
+            minAheadSec: needSec
         )
         rt.rejoinWasLow = step == .bufferLow
         switch step {
@@ -10062,10 +10113,12 @@ class PlayerViewModel: ObservableObject {
             break
         case .poll:
             rt.rejoinLastPollMs = nowMs
-            startLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec)
+            startLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec, needSec: needSec)
         case .bufferLow:
-            logLiveTVGlassRejoinOnChange(key: "buffer-low", "watch idle: buffer ahead \(aheadSec)s is not over \(LiveTVGlassRejoin.REJOIN_MIN_BUFFER_SEC)s; no client reads until it is channel=\(channel.name)")
+            LiveTVGlassRejoinLast.shared.note(.idle(aheadSec: aheadSec, needSec: needSec), tuneIn: rt.rejoinTuneIn)
+            logLiveTVGlassRejoinOnChange(key: "buffer-low", "watch idle: buffer ahead \(aheadSec)s is not over \(needSec)s; no client reads until it is channel=\(channel.name)")
         case .pausedByUser:
+            LiveTVGlassRejoinLast.shared.note(.paused, tuneIn: rt.rejoinTuneIn)
             logLiveTVGlassRejoinOnChange(key: "paused", "watch suspended: the viewer paused; no rejoin until this device opens the channel again channel=\(channel.name)")
         }
     }
@@ -10074,13 +10127,13 @@ class PlayerViewModel: ObservableObject {
     /// channel once when the rule says so. Held in `liveTVGlassRejoinTask` and `liveZapTask` (a zap, LIVE, Sources,
     /// Home, shutdown and the background release cancel it). Nothing is done when the clients cannot be read.
     @MainActor
-    private func startLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64) {
+    private func startLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64, needSec: Int64) {
         let rt = liveTVGlassTuneIn
         let generation = liveTVGlassBackup.generation
         let token = UUID()
         liveTVGlassRejoinToken = token
         let task = Task { @MainActor [weak self] in
-            await self?.runLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec, generation: generation)
+            await self?.runLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec, needSec: needSec, generation: generation)
             guard let self else { return }
             // Android `finally`: one rejoin per tune-in; the watch is over once it has reopened.
             if generation == self.liveTVGlassBackup.generation && rt.rejoinDone {
@@ -10118,8 +10171,9 @@ class PlayerViewModel: ObservableObject {
     /// The check's body. Every write after an await carries the generation guard, as Android's; a cancelled task
     /// (Android: cancelled at its next suspend) stops after the await it was in.
     @MainActor
-    private func runLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64, generation: Int) async {
+    private func runLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64, needSec: Int64, generation: Int) async {
         let rt = liveTVGlassTuneIn
+        let tuneIn = rt.rejoinTuneIn
         let name = channel.name
         let timeoutNs = UInt64(LiveTVGlassRejoin.CLIENT_READ_TIMEOUT_MS) * 1_000_000
         // Still this check's tune-in, the task not cancelled, the switch and the row still on.
@@ -10157,7 +10211,8 @@ class PlayerViewModel: ObservableObject {
             alreadyRejoinedThisTune: rt.rejoinDone,
             bufferAheadSec: aheadSec,
             providerMaxConnections: limit,
-            limitMustBeKnown: limitMustBeKnown
+            limitMustBeKnown: limitMustBeKnown,
+            minAheadSec: needSec
         ) {
             let why = LiveTVGlassRejoin.rejoinDecision(
                 enabled: true,
@@ -10165,7 +10220,12 @@ class PlayerViewModel: ObservableObject {
                 bufferAheadSec: aheadSec,
                 clientCount: nil,
                 providerMaxConnections: limit,
-                limitMustBeKnown: limitMustBeKnown
+                limitMustBeKnown: limitMustBeKnown,
+                minAheadSec: needSec
+            )
+            LiveTVGlassRejoinLast.shared.note(
+                .decision(why, rule: nil, aheadSec: aheadSec, needSec: needSec, clients: nil, own: nil, other: nil),
+                tuneIn: tuneIn
             )
             logLiveTVGlassRejoinOnChange(key: "skip-\(why.rawValue)", "skipped: \(why.rawValue) limit=\(limit.map(String.init) ?? "null") ahead=\(aheadSec)s channel=\(name)")
             return
@@ -10215,7 +10275,8 @@ class PlayerViewModel: ObservableObject {
             providerMaxConnections: limit,
             limitMustBeKnown: limitMustBeKnown,
             ipAddresses: clients?.ipAddresses ?? [],
-            ownAddresses: mine
+            ownAddresses: mine,
+            minAheadSec: needSec
         )
         let split = clients.flatMap {
             LiveTVGlassRejoin.rejoinSplitClients(
@@ -10240,10 +10301,17 @@ class PlayerViewModel: ObservableObject {
             " tightBandHides=ownOpenAged\(Int(ages[$0]))s(limit\(Int(LiveTVGlassRejoin.OWN_OPEN_TIGHT_MAX_AGE_SEC))s)"
         } ?? ""
         let countText = clients.map { String($0.count) }
+        LiveTVGlassRejoinLast.shared.note(
+            .decision(
+                decision, rule: split?.rule, aheadSec: aheadSec, needSec: needSec,
+                clients: clients?.count, own: split?.own, other: split?.other
+            ),
+            tuneIn: tuneIn
+        )
         let key = "decision-\(decision.rawValue)-\(countText ?? "null")-\(split.map { String($0.own) } ?? "null")-\(split.map { String($0.other) } ?? "null")-\(split?.rule.rawValue ?? "null")-\(bandHit != nil)"
         logLiveTVGlassRejoinOnChange(
             key: key,
-            "decision=\(decision.rawValue) rule=\(split?.rule.rawValue.lowercased() ?? "unknown") ahead=\(aheadSec)s clients=\(countText ?? "unreadable") ownClients=\(split.map { String($0.own) } ?? "unreadable") otherClients=\(split.map { String($0.other) } ?? "unreadable") ownOpens=\(opens.count) ownAddresses=\(mine.count) limit=\(limit.map(String.init) ?? "unknown") channel=\(name)\(bandNote)"
+            "decision=\(decision.rawValue) rule=\(split?.rule.rawValue.lowercased() ?? "unknown") ahead=\(aheadSec)s need=over \(needSec)s clients=\(countText ?? "unreadable") ownClients=\(split.map { String($0.own) } ?? "unreadable") otherClients=\(split.map { String($0.other) } ?? "unreadable") ownOpens=\(opens.count) ownAddresses=\(mine.count) limit=\(limit.map(String.init) ?? "unknown") channel=\(name)\(bandNote)"
         )
         guard decision == .rejoin else { return }
         // Re-read right before the stop: still playing, still buffered, no error, not paused.
@@ -10254,9 +10322,10 @@ class PlayerViewModel: ObservableObject {
         let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
         let stillGood = engine.playbackPhase == .playing
             && aether.liveTVGlassDownloadedAheadMs(playerAheadMs: aether.liveTVGlassBufferAheadMs().aheadMs) / 1_000
-                > LiveTVGlassRejoin.REJOIN_MIN_BUFFER_SEC // 2.4 T87: as the watch's reading
+                > LiveTVGlassRejoin.rejoinMinAheadSec(targetDurationSec: engine.liveTargetDurationSeconds) // 2.4 T87, T93: as the watch
             && !hasError && engine.state != .paused && !rt.pausedSinceOpen
         if !stillGood {
+            LiveTVGlassRejoinLast.shared.note(.playbackChanged, tuneIn: tuneIn)
             if !rt.rejoinGuardLogged {
                 rt.rejoinGuardLogged = true
                 Self.logLiveTVGlassRejoin("skipped: playback changed while the clients were read channel=\(name)")
@@ -10273,11 +10342,19 @@ class PlayerViewModel: ObservableObject {
         let rt = liveTVGlassTuneIn
         rt.rejoinDone = true
         rt.reopenRunning = true
-        let steps = LiveTVGlassRejoinReopenStepsImpl(vm: self, channel: channel, generation: generation)
+        let tuneIn = rt.rejoinTuneIn // 2.4 T93: a zap during the reopen starts another
+        let steps = LiveTVGlassRejoinReopenStepsImpl(vm: self, channel: channel, generation: generation, tuneIn: tuneIn)
         let outcome = await LiveTVGlassRejoin.runRejoinReopen(steps)
         steps.endChange()
         rt.reopenRunning = false
+        LiveTVGlassRejoinLast.shared.note(.reopened(outcome), tuneIn: tuneIn)
         Self.logLiveTVGlassRejoin("outcome=\(outcome.rawValue) channel=\(channel.name)")
+    }
+
+    /// 2.4 T93: Control Center, Siri and system alerts only make the app inactive; the reopen goes on, or the picture would
+    /// stay black until the stall watch. Home also cancels it on its own (`cancelLiveTVGlassOpensForBackground`).
+    static func liveTVGlassRejoinInBackground(_ state: UIApplication.State) -> Bool {
+        state == .background
     }
 
     /// Android `ReopenSteps` (`:604-691`): the player side of the reopen loop (`LiveTVGlassRejoin.runRejoinReopen`).
@@ -10287,6 +10364,7 @@ class PlayerViewModel: ObservableObject {
         private weak var vm: PlayerViewModel?
         private let channel: IPTVBaseChannel
         private let generation: Int
+        private let tuneIn: UUID
         /// Set once the stop is issued; from then a user pause no longer abandons (reopen, then the pause is honoured).
         private var stopIssued = false
         /// Set right before the open; a missing player after it is not a leave.
@@ -10294,10 +10372,11 @@ class PlayerViewModel: ObservableObject {
         /// The change token held from the stop until the open is issued (the stall and open-error watches stay muted).
         private var changeToken: UUID?
 
-        init(vm: PlayerViewModel, channel: IPTVBaseChannel, generation: Int) {
+        init(vm: PlayerViewModel, channel: IPTVBaseChannel, generation: Int, tuneIn: UUID) {
             self.vm = vm
             self.channel = channel
             self.generation = generation
+            self.tuneIn = tuneIn
         }
 
         func abandoned() -> Bool {
@@ -10305,8 +10384,8 @@ class PlayerViewModel: ObservableObject {
             return LiveTVGlassRejoin.rejoinAbandonedNow(
                 jobActive: !Task.isCancelled,
                 generationMoved: generation != vm.liveTVGlassBackup.generation,
-                inBackground: UIApplication.shared.applicationState != .active,
-                userPaused: vm.aetherController?.engine.state == .paused,
+                inBackground: PlayerViewModel.liveTVGlassRejoinInBackground(UIApplication.shared.applicationState),
+                userPaused: vm.aetherController.map { PlayerViewModel.liveTVGlassViewerPaused($0) } ?? false,
                 settingOff: !vm.liveTVGlassRejoinEnabled(),
                 playerReleased: vm.didShutdown || vm.aetherController == nil,
                 stopIssued: stopIssued,
@@ -10316,6 +10395,7 @@ class PlayerViewModel: ObservableObject {
 
         func markAppInitiated(retry: Bool) {
             // Android also notes LiveChannelStatus.noteAppReconnect: not copied (D-line).
+            LiveTVGlassRejoinLast.shared.note(.reopening(retry: retry), tuneIn: tuneIn)
             PlayerViewModel.logLiveTVGlassRejoin("reopen \(retry ? "retry" : "attempt") engine=aether channel=\(channel.name)")
         }
 
@@ -10410,12 +10490,12 @@ class PlayerViewModel: ObservableObject {
             return
         }
         let engine = aether.engine
-        guard let path = Self.liveTVGlassAudioPath(engine.audioDelivery) else {
+        guard let path = Self.liveTVGlassAudioPath(engine) else {
             // Not done: the audio track is not selected yet, the next tick asks again.
             print("[LiveTVGlass] catch-up waiting: no selected audio track yet channel=\(key)")
             return
         }
-        let audio = engine.audioDelivery.rawValue
+        let audio = "\(engine.audioDelivery.rawValue) codec=\(Self.liveTVGlassAudioCodec(engine) ?? "unknown")"
         // 2.4 T80: SPEED decides on everything downloaded (Android's buffer ahead); SEEK keeps the player's own reading.
         let aheadSec = path == .passthrough ? playerAheadSec : downloadedSec
         // Not done at the first sample; re-checked once per tick for CATCH_UP_WINDOW_MS, started as soon as one qualifies.

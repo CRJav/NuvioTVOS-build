@@ -36,6 +36,8 @@ final class PlaybackDiagnosticLogStore: @unchecked Sendable {
             if line.contains("] memprobe ") {
                 LiveTVGlassLiveTrace.noteEngineMemprobe(line)
             }
+            // 2.4 T95: what the engine says about a picture that stands still (gated there: an open glass stream only).
+            LiveTVGlassLiveTrace.noteEngineLine(line)
         }
     }()
     private static let sensitiveHeaderExpression = try! NSRegularExpression(
@@ -326,6 +328,13 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
     let timeline: PlaybackDiagnosticTimeline?
     /// 2.4 T29 (F2): the glass live trace (`LiveTVGlassLiveTrace`); nil (omitted from the JSON) when it is empty.
     var liveTrace: [LogLine]? = nil
+    /// 2.4 T90: one line per profile number (`ProfileRowIdCheck`); nil (omitted from the JSON) before the first reading.
+    var profileRowIds: [LogLine]? = nil
+    /// 2.4 T93: the last Rejoin decision (`LiveTVGlassRejoinLast`, at most three lines); nil when Rejoin never ran.
+    var lastRejoin: [LogLine]? = nil
+
+    /// 2.4 T95: lines dropped at a time while the live trace is over its share; a third cost up to 133 lines for one too many.
+    static let traceTrimStep = 25
 
     func encoded(maxBytes: Int = PlaybackDiagnosticTimeline.maximumBytes) -> Data? {
         let encoder = JSONEncoder()
@@ -341,7 +350,7 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
         let traceShare = maxBytes / 2
         while var trace = candidate.liveTrace, !trace.isEmpty,
               let traceData = try? encoder.encode(trace), traceData.count > traceShare {
-            trace.removeFirst(min(max(1, trace.count / 3), trace.count))
+            trace.removeFirst(min(Self.traceTrimStep, trace.count)) // 2.4 T95: was a third (600, 400, 267 lines)
             candidate.liveTrace = trace
             if let data = try? encoder.encode(candidate), data.count <= maxBytes {
                 return data
@@ -368,6 +377,20 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
             }
         }
         // 2.4 T29: the glass live trace is trimmed last, oldest first. 2.4 T32 (R6-6): moved before recentLogs (above).
+        // 2.4 T90: these few lines never cost an export that fits without them.
+        if candidate.profileRowIds != nil {
+            candidate.profileRowIds = nil
+            if let data = try? encoder.encode(candidate), data.count <= maxBytes {
+                return data
+            }
+        }
+        // 2.4 T93: the same for the last Rejoin decision.
+        if candidate.lastRejoin != nil {
+            candidate.lastRejoin = nil
+            if let data = try? encoder.encode(candidate), data.count <= maxBytes {
+                return data
+            }
+        }
         return nil
     }
 }
@@ -459,6 +482,8 @@ final class PlaybackDiagnosticsSnapshotStore: @unchecked Sendable {
     func makeExportReport(
         timeline: PlaybackDiagnosticTimeline? = nil,
         logStore: PlaybackDiagnosticLogStore = .shared,
+        profileRowIdDefaults: UserDefaults = .standard,
+        rejoinLast: LiveTVGlassRejoinLast = .shared,
         exportedAt: Date = Date()
     ) -> PlaybackDiagnosticsExportReport {
         let (session, storedErrors) = lock.withLock { (latestSession, recordedHTTPErrors) }
@@ -483,6 +508,10 @@ final class PlaybackDiagnosticsSnapshotStore: @unchecked Sendable {
         let build = String((bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown").prefix(32))
         let osVersion = String(ProcessInfo.processInfo.operatingSystemVersionString.prefix(128))
         let liveTrace = LiveTVGlassLiveTrace.exportLines() // 2.4 T29
+        let profileRowIds = ProfileRowIdCheck.exportLines(from: profileRowIdDefaults) // 2.4 T90
+        let lastRejoin = rejoinLast.exportLines().map { // 2.4 T93
+            PlaybackDiagnosticsExportReport.LogLine(timestamp: $0.at, source: "LiveTVGlassRejoin", message: $0.text)
+        }
         return PlaybackDiagnosticsExportReport(
             exportedAt: exportedAt,
             appVersion: appVersion,
@@ -492,7 +521,9 @@ final class PlaybackDiagnosticsSnapshotStore: @unchecked Sendable {
             httpErrors: errors,
             recentLogs: logLines,
             timeline: timeline,
-            liveTrace: liveTrace.isEmpty ? nil : liveTrace
+            liveTrace: liveTrace.isEmpty ? nil : liveTrace,
+            profileRowIds: profileRowIds.isEmpty ? nil : profileRowIds,
+            lastRejoin: lastRejoin.isEmpty ? nil : lastRejoin
         )
     }
 }

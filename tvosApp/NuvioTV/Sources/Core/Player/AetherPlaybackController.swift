@@ -3067,6 +3067,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
     private var lastAppliedPlaybackPhase: PlaybackPhase?
     private var lastDiagnosticSnapshotUptime: TimeInterval = 0
     private var diagnosticPlayIntent = "unknown"
+    /// 2.4 T92: what stopped the player, for `liveTVGlassEnginePause()`.
+    private let liveTVGlassPlayerStops = LiveTVGlassEnginePause()
+    private var liveTVGlassStopObservers = Set<AnyCancellable>()
+    /// 2.4 T95: `systemUptime` in ms of the engine's last telemetry reading; set by the observers above only.
+    private var liveTVGlassTelemetryAtMs: Int64?
 
     var onFirstFrameReady: (() -> Void)?
     var onExternalSubtitleLoadFailed: ((String) -> Void)?
@@ -6389,6 +6394,67 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             return (position, Int64((forward * 1000).rounded()))
         }
         return (position, 0)
+    }
+
+    /// 2.4 T92: true while the player stands still by itself (its item ended in a quiet source, or a fresh item is being
+    /// mounted) and the app still wants it to play. Asked by the glass live player only; the first question starts the
+    /// recording, so films, recordings and the switch off observe nothing. Read-only.
+    func liveTVGlassEnginePause() -> Bool {
+        observeLiveTVGlassPlayerStops()
+        guard let player = engine.currentAVPlayer else { return false }
+        let item = player.currentItem
+        return liveTVGlassPlayerStops.isEnginePause(
+            enginePaused: engine.state == .paused,
+            appWantsPlay: diagnosticPlayIntent == "play",
+            item: item,
+            itemReady: item?.status == .readyToPlay
+        )
+    }
+
+    /// 2.4 T95: how old the engine's telemetry is; nil without one. Read-only.
+    func liveTVGlassTelemetryAgeMs(nowMs: Int64) -> Int64? {
+        liveTVGlassTelemetryAtMs.map { max(0, nowMs - $0) }
+    }
+
+    private func observeLiveTVGlassPlayerStops() {
+        guard liveTVGlassStopObservers.isEmpty else { return }
+        let nowMs: @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1_000) }
+        let center = NotificationCenter.default
+        for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification] {
+            center.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] notification in
+                    guard let self, let item = notification.object as? AVPlayerItem,
+                          item === self.engine.currentAVPlayer?.currentItem else { return }
+                    self.liveTVGlassPlayerStops.noteEnd(of: item)
+                }
+                .store(in: &liveTVGlassStopObservers)
+        }
+        center.publisher(for: AVPlayerItem.playbackStalledNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, let item = notification.object as? AVPlayerItem,
+                      item === self.engine.currentAVPlayer?.currentItem else { return }
+                self.liveTVGlassPlayerStops.noteStall(of: item, nowMs: nowMs())
+            }
+            .store(in: &liveTVGlassStopObservers)
+        // 2.4 T95: a reading that did not come must not look like bytes that did not come.
+        engine.diagnostics.$liveTelemetry
+            .sink { [weak self] telemetry in
+                self?.liveTVGlassTelemetryAtMs = telemetry == nil ? nil : nowMs()
+            }
+            .store(in: &liveTVGlassStopObservers)
+        let reasonKey = AVPlayer.rateDidChangeReasonKey
+        center.publisher(for: AVPlayer.rateDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, let player = notification.object as? AVPlayer,
+                      player === self.engine.currentAVPlayer else { return }
+                self.liveTVGlassPlayerStops.noteRate(
+                    player.rate, named: notification.userInfo?[reasonKey] != nil, item: player.currentItem, nowMs: nowMs()
+                )
+            }
+            .store(in: &liveTVGlassStopObservers)
     }
 
     /// 2.4 T80: everything downloaded ahead of the playhead in ms, the engine's live segment cache included

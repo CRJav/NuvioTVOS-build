@@ -45,7 +45,8 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
         let request = requestID
         playbackSnapshot = PlaybackDiagnosticsSnapshotStore.shared.latestPlayback()
         httpErrorCount = PlaybackDiagnosticsSnapshotStore.shared.httpErrors().count
-        logCount = PlaybackDiagnosticLogStore.shared.snapshot().count
+        // 2.4 T90: the kept profile row lines count too, so Export works right after a launch with nothing played.
+        logCount = PlaybackDiagnosticLogStore.shared.snapshot().count + ProfileRowIdCheck.exportLines().count
         liveTraceCount = LiveTVGlassLiveTrace.exportLines().count // 2.4 T62
         PlaybackDiagnosticTimelineStore.shared.snapshot { [weak self] snapshot in
             Task { @MainActor in
