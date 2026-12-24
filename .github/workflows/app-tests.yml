@@ -1,0 +1,46 @@
+name: app-tests
+
+# Runs the app's own unit tests in the tvOS simulator. No UI tests, no IPA. Manual start only.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "one test class in NuvioTVTests; empty runs every unit test"
+        required: false
+        default: ""
+
+run-name: "app-tests ${{ inputs.only }}"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tuist
+        run: brew install tuist
+
+      - name: Generate the Xcode project
+        run: tuist generate --path tvosApp --no-open
+
+      - name: Run unit tests
+        env:
+          ONLY: ${{ inputs.only }}
+          NUVIO_TEST_ARTIFACTS: ${{ runner.temp }}/app-tests
+        run: |
+          xcrun simctl list devices available | grep -A4 tvOS || true
+          bash scripts/test-tvos.sh "-only-testing:NuvioTVTests${ONLY:+/$ONLY}"
+
+      - name: Print the result
+        if: always()
+        run: |
+          B="${{ runner.temp }}/app-tests/Tests.xcresult"
+          test -d "$B" || { echo "no result bundle"; exit 0; }
+          xcrun xcresulttool get test-results summary --path "$B" --format json |
+            ruby -rjson -e 'r = JSON.parse(STDIN.read)
+              puts "RESULT #{r["result"]} total=#{r["totalTestCount"]} passed=#{r["passedTests"]} failed=#{r["failedTests"]} skipped=#{r["skippedTests"]}"
+              (r["testFailures"] || []).each { |f| puts "FAILED #{f["targetName"]} #{f["testIdentifierString"] || f["testName"]}: #{f["failureText"].to_s.gsub("\n", " ")[0, 300]}" }'
