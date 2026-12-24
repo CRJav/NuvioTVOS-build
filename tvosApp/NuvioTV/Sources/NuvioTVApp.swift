@@ -6654,7 +6654,8 @@ private struct TVMainTabView: View {
                 onPlay: onPlayLiveChannel,
                 onOpenMultiview: onOpenLiveMultiview,
                 // 2.2 T11: the sidebar shell (`tabShell`'s `groupedCollectionTabs` branch, tvOS 18+).
-                sidebarShell: !useTopNavigation && !useNuvioRail
+                sidebarShell: !useTopNavigation && !useNuvioRail,
+                streamingHome: tabSettings.streamingHomeActive
             )
                 .id(activeProfile?.id ?? "none")
         } else {

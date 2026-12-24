@@ -5,6 +5,8 @@ import Foundation
 /// folder list then left the highlight in the top bar. The screen asks `step` every `interval` after a claim and
 /// claims again while focus is in the bar or nowhere. Once the claim landed the checks end, so a later move to the
 /// bar is the viewer's own and is left alone.
+/// 2.4 T85 (review 13, 7): before it landed too, a key-down since the claim (`LiveTVGlassEntryKeys`) ends the checks. Focus
+/// alone cannot tell a dropped claim from a Menu press: in both it is in the bar.
 struct LiveTVGlassEntryLanding {
     /// Where UIKit's focus is.
     enum Focus {
@@ -17,7 +19,7 @@ struct LiveTVGlassEntryLanding {
     }
 
     enum Step: Equatable {
-        case wait, claimAgain, landed, standDown
+        case wait, claimAgain, landed, standDown, viewerPressed
     }
 
     static let interval: TimeInterval = 0.1
@@ -34,10 +36,13 @@ struct LiveTVGlassEntryLanding {
     private var landedChecks = 0
 
     /// `blocked`: a panel, menu or dialog is open, or the top bar holds the highlight (T51). `claimPending`: the guide
-    /// has not taken the claim yet.
-    mutating func step(focus: Focus, field: Field, claimPending: Bool, blocked: Bool) -> Step {
+    /// has not taken the claim yet. `viewerPressed`: a key that moves the highlight went down since the first claim.
+    mutating func step(
+        focus: Focus, field: Field, claimPending: Bool, blocked: Bool, viewerPressed: Bool = false
+    ) -> Step {
         checks += 1
         checksSinceClaim += 1
+        guard !viewerPressed else { return .viewerPressed }
         guard !blocked, checks <= Self.maxChecks else { return .standDown }
         guard !claimPending else { return .wait }
         switch focus {

@@ -18,6 +18,8 @@ struct LiveTVGlassScreen: View {
     /// The host is the sidebar shell (`groupedCollectionTabs`), whose own top safe area (about 118 pt on build 95)
     /// sits below the screen's: the panels then measure from the screen's safe top (2.2 T11, D89).
     let sidebarShell: Bool
+    /// Streaming Home is active: a focus claim is checked and repeated (`confirmLanding`, 2.4 T85).
+    let streamingHome: Bool
     @Environment(\.scenePhase) private var scenePhase
     /// The tab's isEnabled (tvOS 27.2 sidebar, NuvioTVApp.swift:6251-6258), forwarded into the guide's hosting
     /// controller, which the environment does not cross (2.2 T10).
@@ -94,6 +96,8 @@ struct LiveTVGlassScreen: View {
         let focus: Field
         /// `.top` pages the row to the top; nil scrolls it just into view (a one-row Up, 2.2.1 T24).
         let anchor: UnitPoint?
+        /// 2.4 T85: set on a repeated claim only: the key count it was made under; a key since then voids its focus.
+        var keysAtClaim: Int? = nil
     }
 
     private typealias T = LiveTVGlassTokens
@@ -120,6 +124,8 @@ struct LiveTVGlassScreen: View {
     @State private var enteredGuideKey: GuideEntryKey?
     /// 2.4 T78: the open check that a focus claim landed (`confirmLanding`); nil once it landed or gave up.
     @State private var landingTask: Task<Void, Never>?
+    /// 2.4 T85: `LiveTVGlassEntryKeys.count` at the claim `landingTask` checks; another count means the viewer pressed.
+    @State private var landingKeys = 0
     /// 2.4 T78: a field of this screen had focus in this visit, so focus in the top bar later is the viewer's own move.
     @State private var screenHadFocus = false
     /// 2.4 T78: the guide arrived while the viewer was in the top bar; the entry runs when he comes back down.
@@ -157,9 +163,11 @@ struct LiveTVGlassScreen: View {
         loadedCache: IPTVLiveView.LoadedCache,
         onPlay: @escaping (URL, NuvioMeta, [String: String], [IPTVProgramme]) -> Void,
         onOpenMultiview: ((IPTVMultiviewLaunchContext) -> Void)? = nil,
-        sidebarShell: Bool = false
+        sidebarShell: Bool = false,
+        streamingHome: Bool
     ) {
         self.profileID = profileID
+        self.streamingHome = streamingHome
         self.sidebarShell = sidebarShell
         self.isActive = isActive
         self.loadedCache = loadedCache
@@ -338,10 +346,11 @@ struct LiveTVGlassScreen: View {
                 }
                 guard key != enteredGuideKey, key.selection != nil, panel == .none else { return }
                 // 2.4 T78: a late guide does not pull a viewer who went to the top bar back out of it.
-                if LiveTVGlassEntryLanding.arrivalWaits(
+                // 2.4 T85 (review 13, 3): only with Streaming Home on; off, it enters as in build 104.
+                if streamingHome, LiveTVGlassEntryLanding.arrivalWaits(
                     focusInTopBar: TVTopBarAlongBarHold.isFocusInBar,
                     screenHadFocus: screenHadFocus,
-                    claimOpen: landingTask != nil
+                    claimOpen: landingTask != nil && landingKeys == LiveTVGlassEntryKeys.count
                 ) {
                     guideEntryWaits = true
                     return
@@ -1317,7 +1326,10 @@ struct LiveTVGlassScreen: View {
                         guard let request else { return }
                         proxy.scrollTo(request.channelID, anchor: request.anchor)
                         guideScrollRequest = nil
-                        DispatchQueue.main.async { focusedField = request.focus }
+                        DispatchQueue.main.async {
+                            if let keys = request.keysAtClaim, keys != LiveTVGlassEntryKeys.count { return }
+                            focusedField = request.focus
+                        }
                     }
                     .background(
                         LiveTVGlassHeldKeyInstaller(onHeld: { sign in fastScroll(sign, pageSize: rowCount) })
@@ -2078,8 +2090,15 @@ struct LiveTVGlassScreen: View {
     /// drawn or enabled yet (the guide sits two hosting controllers deep). The highlight that the closed folder list
     /// gave up then stays in the top bar, where `reclaimFocusIfLost` sees a focused item and does nothing. So: check
     /// that it landed and claim again while it did not. The rules are `LiveTVGlassEntryLanding`.
+    /// 2.4 T85 (review 13, 3): only with Streaming Home on, whose bar hold stops the repeats for a viewer who paused on the
+    /// tab; off, a claim is made once, as in build 104.
     private func confirmLanding(on target: Field) {
+        guard streamingHome else { return }
         landingTask?.cancel()
+        LiveTVGlassEntryKeys.install(on: Self.keyWindow())
+        // 2.4 T85 (review 13, 7): the key that led here (Menu out of the player) went down before this and does not count.
+        let keys = LiveTVGlassEntryKeys.count
+        landingKeys = keys
         landingTask = Task { @MainActor in
             var landing = LiveTVGlassEntryLanding()
             while true {
@@ -2089,15 +2108,16 @@ struct LiveTVGlassScreen: View {
                     focus: Self.landingFocus(),
                     field: focusedField == target ? .target : (focusedField == nil ? .none : .other),
                     claimPending: guideScrollRequest != nil,
-                    blocked: panel != .none || menuOrLockOpen || showingSettings || TVTopBarAlongBarHold.isHeld
+                    blocked: panel != .none || menuOrLockOpen || showingSettings || TVTopBarAlongBarHold.isHeld,
+                    viewerPressed: LiveTVGlassEntryKeys.count != keys
                 )
                 switch step {
                 case .wait:
                     continue
                 case .claimAgain:
-                    claimAgain(target)
-                case .landed, .standDown:
-                    if landing.claimsAgain > 0 {
+                    claimAgain(target, keys: keys)
+                case .landed, .standDown, .viewerPressed:
+                    if landing.claimsAgain > 0 || step == .viewerPressed {
                         LiveTVGlassLiveTrace.log("entry focus \(step) claimsAgain=\(landing.claimsAgain)")
                     }
                     landingTask = nil
@@ -2108,14 +2128,17 @@ struct LiveTVGlassScreen: View {
     }
 
     /// The same claim once more. A field that kept its value although focus is elsewhere is cleared first: writing the
-    /// same value again would do nothing.
-    private func claimAgain(_ target: Field) {
+    /// same value again would do nothing. A key pressed before it takes effect voids it (2.4 T85).
+    private func claimAgain(_ target: Field, keys: Int) {
         if focusedField == target { focusedField = nil }
         if case .channel(let id) = target {
             guard model.channels.contains(where: { $0.id == id }) else { return }
-            guideScrollRequest = GuideScrollRequest(channelID: id, focus: target, anchor: .top)
+            guideScrollRequest = GuideScrollRequest(channelID: id, focus: target, anchor: .top, keysAtClaim: keys)
         } else {
-            DispatchQueue.main.async { focusedField = target }
+            DispatchQueue.main.async {
+                guard keys == LiveTVGlassEntryKeys.count else { return }
+                focusedField = target
+            }
         }
     }
 
@@ -2209,11 +2232,15 @@ struct LiveTVGlassScreen: View {
 
     /// The key window's UIKit focused item (as LiveTVGlassReminders.swift updateModalUp walks to the key window).
     private static func keyWindowFocusedItem() -> UIFocusItem? {
-        guard let window = UIApplication.shared.connectedScenes
+        guard let window = keyWindow() else { return nil }
+        return UIFocusSystem.focusSystem(for: window)?.focusedItem
+    }
+
+    private static func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows)
-            .first(where: \.isKeyWindow) else { return nil }
-        return UIFocusSystem.focusSystem(for: window)?.focusedItem
+            .first(where: \.isKeyWindow)
     }
 
     // DEBUG lock 2.2.1 T22 — remove in 2.3

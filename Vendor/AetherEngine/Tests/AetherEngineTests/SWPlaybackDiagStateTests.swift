@@ -117,6 +117,77 @@ struct SWPlaybackDiagStateTests {
     }
 }
 
+/// The buffering flag of a hold the demux loop took. The loop raises it a hop after it took the hold, and the
+/// time tick may end that hold before or after the hop lands: the flag must be down once the hold is over,
+/// and up while a hold of the loop's own is open.
+@Suite("SW buffering flag over a hold two sides can end")
+@MainActor
+struct SWRebufferingFlagTests {
+
+    private let reading = RebufferProgress(bufferedSeconds: 0.1, targetSeconds: 2)
+
+    @Test("The time tick lowers the flag of a hold the demux loop took")
+    func timeTickClearsTheLoopsFlag() {
+        let host = SoftwarePlaybackHost()
+        let output = AudioOutput()
+        defer { output.stop() }
+        #expect(host.takeDemuxHoldForTesting())
+        host.publishRebufferProgress(reading, flag: true, holdIsRecorded: true)
+        #expect(host.isRebuffering)
+        #expect(host.rebufferProgress == reading)
+
+        let ended = host.endHoldFromTimeTick(output)
+        #expect(ended)
+        #expect(!host.isRebuffering)
+        #expect(host.rebufferProgress == nil)
+    }
+
+    @Test("A flag that lands after the time tick ended its hold stays down")
+    func lateFlagStaysDown() {
+        let host = SoftwarePlaybackHost()
+        let output = AudioOutput()
+        defer { output.stop() }
+        #expect(host.takeDemuxHoldForTesting())
+        let ended = host.endHoldFromTimeTick(output)
+        #expect(ended)
+        host.publishRebufferProgress(reading, flag: true, holdIsRecorded: true)
+        #expect(!host.isRebuffering)
+        #expect(host.rebufferProgress == nil)
+    }
+
+    @Test("A newer hold keeps its flag, and a tick with no hold to end leaves the flag alone")
+    func newerHoldKeepsItsFlag() {
+        let host = SoftwarePlaybackHost()
+        let output = AudioOutput()
+        defer { output.stop() }
+        #expect(host.takeDemuxHoldForTesting())
+        let first = host.endHoldFromTimeTick(output)
+        #expect(first)
+        // The loop holds again before the first hold's flag has landed.
+        #expect(host.takeDemuxHoldForTesting())
+        host.publishRebufferProgress(reading, flag: true, holdIsRecorded: true)
+        #expect(host.isRebuffering)
+
+        let second = host.endHoldFromTimeTick(output)
+        #expect(second)
+        // The DVR feeder's hold is not in the shared record: the tick finds nothing to end.
+        host.publishRebufferProgress(reading, flag: true, holdIsRecorded: false)
+        let third = host.endHoldFromTimeTick(output)
+        #expect(!third)
+        #expect(host.isRebuffering)
+    }
+
+    @Test("Going to background audio ends the hold and its flag")
+    func backgroundAudioClearsTheFlag() {
+        let host = SoftwarePlaybackHost()
+        #expect(host.takeDemuxHoldForTesting())
+        host.publishRebufferProgress(reading, flag: true, holdIsRecorded: true)
+        host.enterBackgroundAudioOnly()
+        #expect(!host.isRebuffering)
+        #expect(host.rebufferProgress == nil)
+    }
+}
+
 /// AE#395: the DVR feeder arm delivers audio through the ring pump and never writes `demuxDiag`.
 @Suite("SWDiag audio marker source")
 struct SWDiagAudioMarkerSourceTests {

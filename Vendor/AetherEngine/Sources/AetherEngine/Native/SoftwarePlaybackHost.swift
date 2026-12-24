@@ -2478,6 +2478,36 @@ final class SoftwarePlaybackHost {
         )
     }
 
+    /// The main-actor end of a pump's reading, a hop after the pump took it. With `holdIsRecorded` the time
+    /// tick or a seek may have ended the hold in between: the flag then stays down, since whoever ended the
+    /// hold has already cleared it and nobody would again.
+    func publishRebufferProgress(_ progress: RebufferProgress, flag: Bool?, holdIsRecorded: Bool) {
+        switch flag {
+        case true?:
+            guard !holdIsRecorded || demuxDiag.snapshot.rebuffering else { return }
+            rebufferProgress = progress
+            if !isRebuffering { isRebuffering = true }
+        case false?:
+            if isRebuffering {
+                rebufferProgress = progress
+                isRebuffering = false
+            }
+            rebufferProgress = nil
+        case nil:
+            guard isRebuffering, rebufferProgress != progress else { return }
+            rebufferProgress = progress
+        }
+    }
+
+    /// The hold behind `isRebuffering` is over. The main actor calls it in the step in which it ended the
+    /// hold; one the pump takes after that is published by a later hop, so a newer hold keeps its flag.
+    private func clearRebufferingSign() {
+        // The flag first: the engine's phase leaves `.rebuffering` on it, so clearing the reading after it
+        // never shows a rebuffer without one.
+        if isRebuffering { isRebuffering = false }
+        rebufferProgress = nil
+    }
+
     /// Background-enter (iOS keepalive): keep audio flowing, stop feeding video. The demux loop reads the flag.
     func enterBackgroundAudioOnly() {
         guard !backgroundAudioOnly else { return }
@@ -2490,6 +2520,7 @@ final class SoftwarePlaybackHost {
                 // A user pause survives the route change; only the starvation hold is transferred.
                 audioOutput?.pause()
             }
+            clearRebufferingSign()
         }
         EngineLog.emit("[SWHost] background audio-only: dropping video, audio keeps playing",
                        category: .swPlayback)
@@ -2758,6 +2789,8 @@ final class SoftwarePlaybackHost {
         demuxDiag.update(lastAudioPts: pts, parked: 0, rebuffering: false, generation: seekGeneration)
     }
     var audioFedUntilForTesting: Double { demuxDiag.snapshot.lastAudioPts }
+    /// The hold as the demux loop takes it; its flag is published separately, a hop later.
+    func takeDemuxHoldForTesting() -> Bool { demuxDiag.setRebuffering(true, generation: seekGeneration) }
     /// Reads the consumer's published queue depth without accessing its thread-owned packets.
     var parkedVideoCountForTesting: Int { demuxDiag.snapshot.parked }
     var recoveryPendingForTesting: Bool { flushRecoveryPending }
@@ -3501,33 +3534,19 @@ final class SoftwarePlaybackHost {
         let noteRebuffering: @Sendable (Bool) -> Void = { [weak self] rebuffering in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // The flag first: the engine's phase leaves `.rebuffering` on it, so clearing the reading
-                // after it never shows a rebuffer without one.
-                if self.isRebuffering != rebuffering { self.isRebuffering = rebuffering }
-                if !rebuffering { self.rebufferProgress = nil }
+                guard rebuffering else { return self.clearRebufferingSign() }
+                if !self.isRebuffering { self.isRebuffering = true }
             }
         }
         // AE#1168: a reading, and with the hold's first and last one the flag change, in ONE hop, so the
         // flag and its reading cannot land in the wrong order. The first reading is in place before the
         // flag rises; the granting one is shown before the flag falls and cleared right after. A reading
         // without a flag change lands only during a hold, so a late one cannot outlive it.
+        // Only the combined demux loop records its hold in `demuxDiag`; the DVR feeder keeps its own.
+        let holdIsRecorded = !(liveSession && ring != nil)
         let noteRebufferProgress: @Sendable (RebufferProgress, Bool?) -> Void = { [weak self] progress, flag in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch flag {
-                case true?:
-                    self.rebufferProgress = progress
-                    if !self.isRebuffering { self.isRebuffering = true }
-                case false?:
-                    if self.isRebuffering {
-                        self.rebufferProgress = progress
-                        self.isRebuffering = false
-                    }
-                    self.rebufferProgress = nil
-                case nil:
-                    guard self.isRebuffering, self.rebufferProgress != progress else { return }
-                    self.rebufferProgress = progress
-                }
+                self?.publishRebufferProgress(progress, flag: flag, holdIsRecorded: holdIsRecorded)
             }
         }
         // The feeder's resume re-placement, handed to the engine on the session axis: the engine's
@@ -5094,11 +5113,17 @@ final class SoftwarePlaybackHost {
             switch action {
             case .pauseForRebuffer:
                 // Clock first, flag second, as in the DVR feeder: the flag hops to the main actor.
-                aOut.pause()
                 // The hold itself, in the loop and in `diag`: `syncRebufferingState` reads it back from
                 // there on the next pass, and without it nothing ever reaches the resume below.
+                // One step with the clock, as in the time tick: a seek that completes between a pause and
+                // its record gets the record refused, and a stopped clock nobody holds never starts again.
+                if let diag {
+                    guard diag.setRebuffering(true, generation: parkedSeekGeneration, stoppingClock: { aOut.pause() })
+                    else { return }
+                } else {
+                    aOut.pause()
+                }
                 rebuffering = true
-                _ = diag?.setRebuffering(true, generation: parkedSeekGeneration)
                 publishRebufferProgress(AudioLookaheadPolicy.rebufferProgress(
                     lastFedAudioPTS: lastEnqueuedAudioPtsSec, clockSeconds: aOut.currentTimeSeconds),
                     flag: true)
@@ -5182,7 +5207,9 @@ final class SoftwarePlaybackHost {
                     lastEnqueuedAudioPtsSec = .nan
 diagAudioPtsSec = .nan
                     diagAudioPtsGeneration = gen
-                    if rebuffering { noteRebuffering(false) }
+                    // Not only while the local says held: a `syncRebufferingState` after the seek's flush has
+                    // already read "no hold", and the flag of the hold the seek ended would stay up.
+                    noteRebuffering(false)
                     rebuffering = false
                     // The lead is zero again after a seek, so the latch has to earn itself back:
                     // keeping it set pauses the clock for a rebuffer on the first post-seek check.
@@ -5830,8 +5857,7 @@ diagAudioPtsSec = .nan
                 category: .swPlayback
             )
         case .resume:
-            guard demuxDiag.setRebuffering(false, generation: seekGeneration) else { return }
-            aOut.setRate(lastRate)
+            guard endHoldFromTimeTick(aOut) else { return }
             EngineLog.emit(
                 "[SWHost] decoded media resumed; releasing rebuffer hold",
                 category: .swPlayback
@@ -5839,6 +5865,15 @@ diagAudioPtsSec = .nan
         case .none:
             break
         }
+    }
+
+    /// Whichever side took the hold: one the demux loop took has raised `isRebuffering`, and the loop, which
+    /// next finds no hold, never lowers it. False when the loop ended the hold first and published that.
+    func endHoldFromTimeTick(_ aOut: AudioOutput) -> Bool {
+        guard demuxDiag.setRebuffering(false, generation: seekGeneration) else { return false }
+        aOut.setRate(lastRate)
+        clearRebufferingSign()
+        return true
     }
 
     // MARK: - SW diagnostics (1 Hz)
