@@ -382,6 +382,18 @@ struct LiveTVGlassSearchPanel: View {
             }
             DispatchQueue.main.async { focusedField = target }
         }
+        .testModeFocus(testFocus)
+    }
+
+    /// 2.4 T99: the focused control's name for Test Mode's state line.
+    private var testFocus: TestModeFocus? {
+        guard let field = focusedField else { return nil }
+        switch field {
+        case .query: return TestModeFocus("search.query")
+        case .addProvider: return TestModeFocus("search.addProvider")
+        case .result(let id):
+            return results.firstIndex { $0.id == id }.map { TestModeFocus("search.result", $0 + 1) }
+        }
     }
 
     @ViewBuilder

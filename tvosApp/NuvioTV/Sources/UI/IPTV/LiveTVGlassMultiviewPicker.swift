@@ -171,6 +171,13 @@ struct LiveTVGlassMultiviewPickerPanel: View {
         }
         // 2.4 T39 (G1): Menu closes only the picker, whichever of UIKit and SwiftUI takes the press.
         .onExitCommand { onClose() }
+        .testModeFocus(testFocus)
+    }
+
+    /// 2.4 T99: the focused row's position for Test Mode's state line.
+    private var testFocus: TestModeFocus? {
+        guard let id = focusedChannelID else { return nil }
+        return model.channels.firstIndex { $0.id == id }.map { TestModeFocus("picker.row", $0 + 1) }
     }
 
     private func row(_ channel: IPTVBaseChannel) -> some View {
@@ -271,6 +278,20 @@ struct LiveTVGlassMultiviewTileMenuPanel: View {
         }
         // 2.4 T57 (G1): Menu closes only the menu, whichever of UIKit and SwiftUI takes the press.
         .onExitCommand { onClose() }
+        .testModeFocus(testFocus)
+    }
+
+    /// 2.4 T99: the focused row's name for Test Mode's state line.
+    private var testFocus: TestModeFocus? {
+        guard let row = focusedRow else { return nil }
+        switch row {
+        case .makeLarge: return TestModeFocus("tile.menu.makeLarge")
+        case .replaceChannel: return TestModeFocus("tile.menu.replaceChannel")
+        case .addChannel: return TestModeFocus("tile.menu.addChannel")
+        case .remove: return TestModeFocus("tile.menu.remove")
+        case .shrinkToCorner: return TestModeFocus("tile.menu.shrinkToCorner")
+        case .exit: return TestModeFocus("tile.menu.exit")
+        }
     }
 
     /// The channel menu's row (`LiveTVGlassMenu.swift` `row(...)`): `color` while unfocused.

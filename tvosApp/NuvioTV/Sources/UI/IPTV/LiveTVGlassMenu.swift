@@ -79,6 +79,33 @@ struct LiveTVGlassChannelMenu: View {
         .onAppear { focusFirstRow() }
         .onChange(of: mode) { _, _ in focusFirstRow() }
         .onExitCommand { back() }
+        .testModeFocus(testFocus)
+    }
+
+    /// 2.4 T99: the focused row's name for Test Mode's state line.
+    private var testFocus: TestModeFocus? {
+        guard let row = focusedRow else { return nil }
+        switch row {
+        case .favorite: return TestModeFocus("menu.favorite")
+        case .addToGroup: return TestModeFocus("menu.addToGroup")
+        case .startRecording: return TestModeFocus("menu.startRecording")
+        case .addToMultiview: return TestModeFocus("menu.addToMultiview")
+        case .removeRecent: return TestModeFocus("menu.removeRecent")
+        case .edit: return TestModeFocus("menu.edit")
+        case .hide: return TestModeFocus("menu.hide")
+        case .back: return TestModeFocus("menu.back")
+        case .group(let id):
+            return model.groups.firstIndex { $0.id == id }.map { TestModeFocus("menu.group", $0 + 1) }
+        case .newGroup: return TestModeFocus("menu.newGroup")
+        case .groupName: return TestModeFocus("menu.groupName")
+        case .create: return TestModeFocus("menu.create")
+        case .editName: return TestModeFocus("menu.editName")
+        case .useProvider: return TestModeFocus("menu.useProvider")
+        case .donorSearch: return TestModeFocus("menu.donorSearch")
+        case .donor(let id):
+            return donors.firstIndex { $0.id == id }.map { TestModeFocus("menu.donor", $0 + 1) }
+        case .save: return TestModeFocus("menu.save")
+        }
     }
 
     @ViewBuilder

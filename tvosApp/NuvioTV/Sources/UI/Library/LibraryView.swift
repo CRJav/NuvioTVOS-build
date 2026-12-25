@@ -598,6 +598,12 @@ public struct LibraryView: View {
         .background {
             if liveTVGlassOn, let profileID, onPlayRecording != nil {
                 LiveTVGlassRecordingsGate(profileID: profileID, available: $hasRecordableProvider)
+                // 2.4 T99: Test Mode's `recordings` link, once the chip is offered; off, it does nothing.
+                TestModeLinkDriver(ready: recordingsAvailable, consume: {
+                    guard let request = TestModeCenter.shared.take(for: profileID, [.recordings]) else { return }
+                    sourceMode = .recordings
+                    TestModeCenter.shared.finish(request.id, .ok)
+                })
             }
         }
         .onChange(of: liveTVGlassOn) { _, isOn in

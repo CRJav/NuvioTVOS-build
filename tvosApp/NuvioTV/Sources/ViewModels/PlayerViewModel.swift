@@ -244,6 +244,7 @@ class PlayerViewModel: ObservableObject {
                 tryPresentContentWarningsIfReady()
             }
             if status != oldValue { reportTrackingAddonState() }
+            if status != oldValue, !didShutdown, TestModeSwitch.isOn { TestModeCenter.shared.attach(self) } // 2.4 T99
             if case .error = status, oldValue != status {
                 PlaybackTimelineRecorder.record(.playbackError, engine: activeEngineKind)
             }
@@ -13053,5 +13054,35 @@ private enum PlayerTrackSelectionStore {
             return
         }
         ProfileSettings.current.set(json, forKey: SettingsKey.playbackTrackSelections)
+    }
+}
+
+// MARK: - Test Mode (2.4 T99, docs/reviews/test-mode-plan.md)
+
+/// What the TV check's state line reads, only while Test Mode is on (`status` attaches the player then).
+extension PlayerViewModel: TestModePlayer {
+    var testModeStatus: TestModeState.Player {
+        guard !didShutdown else { return .none }
+        switch status {
+        case .idle: return .idle
+        case .buffering: return .buffering
+        case .playing: return .playing
+        case .paused: return .paused
+        case .error: return .error
+        case .ended: return .ended
+        }
+    }
+
+    /// A live stream moves only `clock.livePosition`; 0 there means the engine gave none.
+    var testModePosition: Double? {
+        guard !didShutdown else { return nil }
+        guard isLiveStream else { return clock.position }
+        return clock.livePosition > 0 ? clock.livePosition : nil
+    }
+
+    var testModeLength: Double? {
+        guard !didShutdown else { return nil }
+        let length = isLiveStream ? clock.liveDuration : clock.duration
+        return length > 0 ? length : nil
     }
 }

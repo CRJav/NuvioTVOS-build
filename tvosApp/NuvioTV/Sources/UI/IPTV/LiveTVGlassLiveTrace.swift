@@ -129,6 +129,7 @@ enum LiveTVGlassLiveTrace {
             guard let equals = token.firstIndex(of: "=") else { return false }
             return keys.contains(token[..<equals])
         }
+        TestModeAvio.note(kept) // 2.4 T99: nothing with Test Mode off
         log("memprobe " + kept.joined(separator: " ") + " open=\(open)")
     }
 

@@ -250,6 +250,7 @@ struct LiveTVGlassSettingsPage: View {
                 onCancel: { closeDialog(focusing: editing.map { Card.Focus.action($0, .edit) } ?? .add) },
                 onSave: { form in saveProvider(form, editing: editing) }
             )
+            .testModeBlocksLinks()
         case .clearCache(let kind):
             LiveTVGlassReminderDialogShell(title: kind.title, subtitle: kind.confirmText) {
                 dialogButton(L10n.string("action_cancel", fallback: "Cancel"), focusedAtOpen: true) {
@@ -298,6 +299,7 @@ struct LiveTVGlassSettingsPage: View {
             )
         case .recordingLogin:
             LiveTVGlassRecordingLoginDialog(model: recording)
+                .testModeBlocksLinks()
         case .autoDeletePicker:
             LiveTVGlassAutoDeletePickerDialog(model: recording)
         case .autoDeleteConfirm:

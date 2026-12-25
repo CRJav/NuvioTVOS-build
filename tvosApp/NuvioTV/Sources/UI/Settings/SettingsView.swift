@@ -2049,6 +2049,7 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack {
+            TestModeLinkDriver(consume: { openAdvancedForTestLink() }) // 2.4 T99
             HStack(spacing: 0) {
                 categoryGrid
                     .focusSection()
@@ -2195,6 +2196,7 @@ struct SettingsView: View {
                 .onExitCommand {
                     presentedProfilePinMode = nil
                 }
+                .testModeBlocksLinks()
             }
         }
         .background(Color.nuvioBackground(amoled: amoled, body: bodyColor).ignoresSafeArea())
@@ -2207,6 +2209,18 @@ struct SettingsView: View {
             TVHomeDebugTrace.log("settings.disappear")
             NuvioSyncManager.current?.flushPendingPushes()
         }
+    }
+
+    /// 2.4 T99: Test Mode's `diagnostics` link: the Advanced page, which takes the link and opens the history.
+    private func openAdvancedForTestLink() {
+        let center = TestModeCenter.shared
+        guard let request = center.waiting(for: activeProfile?.id, [.diagnostics]) else { return }
+        guard presentedLanguagePicker == nil else {
+            center.finish(request.id, .covered)
+            return
+        }
+        selectedCategory = .advanced
+        if usesGroups { groupPageOpen = true }
     }
 
     private var audioLanguageSelection: Binding<[String]> {
@@ -16953,6 +16967,24 @@ private struct LanguagePickerListRow: View {
     }
 }
 
+/// 2.4 T99: Test Mode's switch (docs/reviews/test-mode-plan.md), one value for the whole Apple TV.
+private struct TestModeSettingsRow: View {
+    let accentColor: Color
+    @ObservedObject private var center = TestModeCenter.shared
+
+    var body: some View {
+        SettingsToggleRow(
+            title: L10n.string("tvos_settings_test_mode", fallback: "Test Mode"),
+            subtitle: L10n.string(
+                "tvos_settings_test_mode_detail",
+                fallback: "Lets test links open places in the app and shows a status line on your home network. Turn it off after a check."
+            ),
+            isOn: Binding(get: { center.isOn }, set: { center.setOn($0) }),
+            accentColor: accentColor
+        )
+    }
+}
+
 private struct AdvancedSettingsView: View {
     let accentColor: Color
 
@@ -17016,6 +17048,11 @@ private struct AdvancedSettingsView: View {
                     accentColor: accentColor,
                     action: { showingPlaybackHistory = true }
                 )
+                TestModeSettingsRow(accentColor: accentColor)
+                    .background(TestModeLinkDriver(
+                        closeCover: { showingPlaybackHistory = false },
+                        consume: { openHistoryForTestLink() }
+                    ))
                 #endif
 
                 // Whether the app can hand its rows to the Top Shelf extension: a sideloaded
@@ -17134,6 +17171,18 @@ private struct AdvancedSettingsView: View {
             PlaybackDiagnosticHistoryView(accentColor: accentColor)
         }
         #endif
+    }
+
+    /// 2.4 T99: Test Mode's `diagnostics` link. A moment later, once this page is the one on screen: a cover asked for
+    /// under a tab still hidden is not shown. Export stays a key press.
+    private func openHistoryForTestLink() {
+        let center = TestModeCenter.shared
+        guard let request = center.take(for: ProfileSettings.activeProfileID, [.diagnostics]) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard center.isCurrent(request.id) else { return }
+            showingPlaybackHistory = true
+            center.finish(request.id, .ok)
+        }
     }
 
     private var cacheActionValue: String {

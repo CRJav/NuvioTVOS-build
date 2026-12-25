@@ -153,6 +153,8 @@ struct LiveTVGlassScreen: View {
     @State private var lockPrompt: LockPrompt?
     /// The dropdown's focused folder or group row's menu, for held Select.
     @State private var dropdownFocusedMenu: LiveTVGlassListMenuKind?
+    /// 2.4 T99: the test link that opens a channel, until that channel's player or Multiview opens. nil with Test Mode off.
+    @State private var testChannelLink: (request: UUID, channelID: String)?
 
     // Copied from IPTVLiveView.swift:275
     private let guideClock = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
@@ -413,6 +415,15 @@ struct LiveTVGlassScreen: View {
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
         )
+        .background(
+            // 2.4 T99: Test Mode's links and focus name; off, neither does anything.
+            TestModeLinkDriver(
+                ready: testLinkReady,
+                closeCover: { showingSettings = false },
+                consume: { consumeTestLink() }
+            )
+            .testModeFocus(testFocus)
+        )
     }
 
     private var panelLayerIgnoredEdges: Edge.Set {
@@ -665,6 +676,7 @@ struct LiveTVGlassScreen: View {
             LiveTVGlassMultiviewController.stageLockCheck { model.isChannelLockedOut($0) }
             LiveTVGlassMultiviewController.stageInitialStream(stream)
             onOpenMultiview?(IPTVMultiviewLaunchContext(initialChannel: channel))
+            if onOpenMultiview != nil { testChannelOpened(channel.id) } // 2.4 T99
         }
     }
 
@@ -1074,6 +1086,162 @@ struct LiveTVGlassScreen: View {
             writer: nil, certification: nil, country: nil, released: nil
         ), headers, programmes)
         LiveTVGlassReminderCenter.shared.watchSucceeded(channelID: channel.id)
+        testChannelOpened(channel.id) // 2.4 T99
+    }
+
+    // MARK: - Test Mode (2.4 T99, docs/reviews/test-mode-plan.md)
+
+    private static let testLinkKinds: Set<TestModeLink.Kind> = [.live, .play, .multiview]
+
+    private var testLinkReady: Bool {
+        TestModeSwitch.isOn && isActive && scenePhase == .active && model.sourcesLoaded && !model.loading
+            && !model.preparedLineup.baseChannels.isEmpty
+    }
+
+    /// Takes a handed-over link once and opens its folder or channel through the screen's own actions. Asks again while
+    /// the tab's reload runs (it starts after `ready` was read); the time limit ends that.
+    private func consumeTestLink() {
+        let center = TestModeCenter.shared
+        guard center.waiting(for: profileID, Self.testLinkKinds) != nil else { return }
+        guard model.isActive, model.sourcesLoaded, !model.loading, !model.preparedLineup.baseChannels.isEmpty else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { consumeTestLink() }
+            return
+        }
+        guard let request = center.take(for: profileID, Self.testLinkKinds) else { return }
+        guard !menuOrLockOpen else {
+            center.finish(request.id, .covered)
+            return
+        }
+        panel = .none
+        switch request.link {
+        case .live(let folder):
+            openTestFolder(folder, request: request.id)
+        case .play(let name):
+            openTestChannel(name, request: request.id) { channel in
+                playChannel(IPTVIndexedChannel(number: 0, channel: channel), list: [])
+            }
+        case .multiview(let name):
+            openTestChannel(name, request: request.id) { channel in addToMultiview(channel) }
+        case .profile, .recordings, .diagnostics:
+            break // not in `testLinkKinds`
+        }
+    }
+
+    private struct TestFolderID: Hashable {
+        let sourceID: UUID
+        let folderID: String
+    }
+
+    /// The folders of the provider list, and the locked ones it leaves out (so a locked folder says so).
+    private func testFolders() -> [TestModeLink.Candidate<TestFolderID>] {
+        var candidates = model.providerSections.flatMap { section in
+            section.folders.map { folder in
+                TestModeLink.Candidate(
+                    id: TestFolderID(sourceID: section.id, folderID: folder.id),
+                    names: [folder.name, folder.id],
+                    isLocked: folder.isLocked
+                )
+            }
+        }
+        var seen = Set(candidates.map(\.id))
+        let settings = ProfileSettings.store(for: profileID)
+        var customNames: [UUID: [String: String]] = [:]
+        for channel in model.preparedLineup.baseChannels {
+            for sourceID in channel.memberSourceIDs.union([channel.sourceID]) {
+                let id = TestFolderID(sourceID: sourceID, folderID: channel.group)
+                guard seen.insert(id).inserted,
+                      model.isFolderLocked(sourceID: sourceID, folderID: channel.group) else { continue }
+                let names = customNames[sourceID]
+                    ?? IPTVCategoryPreferencesStore.load(defaults: settings, sourceID: sourceID).customNames
+                customNames[sourceID] = names
+                candidates.append(TestModeLink.Candidate(
+                    id: id, names: [channel.group, names[channel.group]].compactMap { $0 }, isLocked: true
+                ))
+            }
+        }
+        return candidates
+    }
+
+    /// As a folder chosen in the dropdown (`onOpened`).
+    private func openTestFolder(_ name: String, request: UUID) {
+        guard let id = testMatch(TestModeLink.pick(name, from: testFolders()), request: request) else { return }
+        viewerChoseGuide = true
+        model.select(.folder(sourceID: id.sourceID, folderID: id.folderID))
+        enterGuide()
+        TestModeCenter.shared.finish(request, .ok)
+    }
+
+    /// The channel by its name, then `start`: a corner window ends, and a Multiview just left has released its streams.
+    private func openTestChannel(_ name: String, request: UUID, start: @escaping (IPTVBaseChannel) -> Void) {
+        let hidden = model.channelPreferences.hiddenChannelKeys
+        let channels = model.preparedLineup.baseChannels.filter { !hidden.contains($0.id) }
+        let candidates = channels.indices.map { index in
+            TestModeLink.Candidate(
+                id: index,
+                names: [channels[index].name, model.displayName(channels[index])],
+                isLocked: model.isChannelLockedOut(channels[index])
+            )
+        }
+        guard let index = testMatch(TestModeLink.pick(name, from: candidates), request: request) else { return }
+        let channel = channels[index]
+        multiviewCorner.endFromCorner()
+        let model = self.model
+        Task { @MainActor in
+            let center = TestModeCenter.shared
+            for _ in 0..<60 where LiveTVGlassMultiviewController.current != nil {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard center.isCurrent(request) else { return }
+            guard LiveTVGlassMultiviewController.current == nil, model.isActive, !menuOrLockOpen else {
+                center.finish(request, .failed)
+                return
+            }
+            testChannelLink = (request, channel.id)
+            start(channel)
+            // Already opened when the preview's engine was handed over.
+            guard center.isCurrent(request) else { return }
+            guard let task = playTask else {
+                center.finish(request, .failed)
+                return
+            }
+            center.onAbandon(request) { task.cancel() }
+            await task.value
+            center.finish(request, .failed) // ignored when it opened (`testChannelOpened`)
+        }
+    }
+
+    private func testMatch<ID: Equatable>(_ pick: TestModeLink.Pick<ID>, request: UUID) -> ID? {
+        let result: TestModeResult
+        switch pick {
+        case .one(let id): return id
+        case .locked: result = .locked
+        case .none: result = .noMatch
+        case .many: result = .manyMatches
+        }
+        TestModeCenter.shared.finish(request, result)
+        return nil
+    }
+
+    private func testChannelOpened(_ channelID: String) {
+        guard let link = testChannelLink, link.channelID == channelID else { return }
+        testChannelLink = nil
+        TestModeCenter.shared.finish(link.request, .ok)
+    }
+
+    private var testFocus: TestModeFocus? {
+        guard isActive, let field = focusedField else { return nil }
+        switch field {
+        case .dropdown: return TestModeFocus("top.dropdown")
+        case .favorites: return TestModeFocus("top.favorites")
+        case .recent: return TestModeFocus("top.recent")
+        case .probe: return TestModeFocus("top.probe")
+        case .search: return TestModeFocus("top.search")
+        case .addProvider: return TestModeFocus("top.addProvider")
+        case .channel(let id):
+            return model.channels.firstIndex { $0.id == id }.map { TestModeFocus("guide.row", $0 + 1) }
+        case .options(let id):
+            return model.channels.firstIndex { $0.id == id }.map { TestModeFocus("guide.options", $0 + 1) }
+        }
     }
 
     /// IPTVLiveView.swift:3301-3333 over the model, inline-preview branch.

@@ -821,6 +821,8 @@ struct ContentView: View {
     /// A reminder's channel (Watch or "Reminders change the channel") waiting for the player it replaces to leave
     /// (2.2.1 T23). Set only by `watchLiveTVReminderChannel` (glass Live TV, switch on); nil otherwise.
     @State private var liveTVReminderTuneAfterPlayer: String?
+    /// 2.4 T99: a test link waiting for the player it replaces to leave, as the reminder's channel. nil with Test Mode off.
+    @State private var testLinkAfterPlayer: TestModeCenter.Request?
     @StateObject private var authManager = AuthManager()
     @StateObject private var watchPartyOwner = WatchPartyAppOwner()
     @StateObject private var profileViewModel = ProfileViewModel()
@@ -1016,6 +1018,9 @@ struct ContentView: View {
                 profileIDs: profileViewModel.profiles.map(\.id)
             )
 
+            // 2.4 T99: Test Mode's screen word. Draws nothing; off, it records nothing.
+            TestModeScreenReporter(screen: testModeScreen)
+
             // A quick Back during a transition (nothing focused) stays in the app.
             RemoteBackGuard(allowsAppExit: !isOverlayPresented)
                 .allowsHitTesting(false)
@@ -1152,6 +1157,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             watchPartyOwner.resumeAfterForeground()
+            TestModeCenter.shared.appBecameActive() // 2.4 T99: returns at once with Test Mode off
         }
         .onAppear {
             Task { await releaseUpdateService.checkIfNeeded() }
@@ -1254,6 +1260,7 @@ struct ContentView: View {
                 profileChooserReturn = nil // 2.4 T56: a return lands on the privacy gate's chooser, Back as before
                 watchPartyOwner.suspendForInactivity()
                 cancelGlassMultiviewReopen(exitToLiveTV: true) // 2.4 T14 (R1-6): no-op unless a glass Exit waits
+                TestModeCenter.shared.appEnteredBackground() // 2.4 T99: returns at once with Test Mode off
                 backgroundedAt = Date()
                 syncManager.flushPendingPushes()
                 TopShelfLibraryFeed.write()
@@ -1566,11 +1573,33 @@ struct ContentView: View {
     /// full-screen screen for the Live TV tab with the channel pending, which the glass screen tunes and
     /// reports back. False (nothing changes) when Live TV is off for the profile or it has no enabled source.
     private func watchLiveTVReminderChannel(_ channelID: String) -> Bool {
+        guard hasLiveTVSource else { return false }
+        let waitsForPlayer = leaveFullScreensForTabs()
+        if waitsForPlayer {
+            liveTVReminderTuneAfterPlayer = channelID
+            // Fallback if the player's onDisappear never comes.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                releaseLiveTVReminderTuneAfterPlayer(channelID)
+            }
+        } else {
+            IPTVHomeLiveSnapshotStore.shared.setPendingAutoTuneChannelID(channelID)
+        }
+        selectedTab = .liveTV
+        return true
+    }
+
+    /// Live TV is on for the active profile and it has an enabled source.
+    private var hasLiveTVSource: Bool {
         let profileID = profileViewModel.activeProfile?.id ?? ""
         guard !profileID.isEmpty,
               ProfileSettings.store(for: profileID).bool(forKey: SettingsKey.nativeIPTVEnabled),
-              let sources = try? IPTVSourceStore().load(profileID: profileID),
-              sources.contains(where: { $0.isEnabled }) else { return false }
+              let sources = try? IPTVSourceStore().load(profileID: profileID) else { return false }
+        return sources.contains(where: { $0.isEnabled })
+    }
+
+    /// Leaves any full-screen screen for the tabs (the reminder's Watch and, 2.4 T99, a test link). True when a player
+    /// was up: what comes next waits for its onDisappear.
+    private func leaveFullScreensForTabs() -> Bool {
         if isResolvingContinueWatchingStream {
             // dismissOverlay's first branch: cancels the resolve and returns.
             dismissOverlay()
@@ -1602,17 +1631,7 @@ struct ContentView: View {
                 activeScreen = .main
             }
         }
-        if waitsForPlayer {
-            liveTVReminderTuneAfterPlayer = channelID
-            // Fallback if the player's onDisappear never comes.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                releaseLiveTVReminderTuneAfterPlayer(channelID)
-            }
-        } else {
-            IPTVHomeLiveSnapshotStore.shared.setPendingAutoTuneChannelID(channelID)
-        }
-        selectedTab = .liveTV
-        return true
+        return waitsForPlayer
     }
 
     /// The replaced player has left (2.2.1 T23): one runloop turn after its onDisappear, so its shutdown has run,
@@ -1627,6 +1646,159 @@ struct ContentView: View {
         }
         IPTVHomeLiveSnapshotStore.shared.setPendingAutoTuneChannelID(channelID)
         LiveTVGlassReminderCenter.shared.watchRequested.send()
+    }
+
+    // MARK: - Test Mode links (2.4 T99, docs/reviews/test-mode-plan.md)
+
+    /// The state line's word for what is on screen; never an id or a title.
+    private var testModeScreen: TestModeState.Screen {
+        switch activeScreen {
+        case .login: return resolvedInitialScreen ? .login : .loading
+        case .profileSelection: return .profiles
+        case .main: break
+        case .details: return .details
+        case .player: return .player
+        case .cloudLibrary: return .cloud
+        case .productionBrowse: return .production
+        case .personBrowse: return .person
+        case .liveMultiview: return .multiview
+        }
+        if isPreparingProfile { return .loading }
+        switch selectedTab {
+        case .profile: return .profiles
+        case .home: return .home
+        case .party: return .party
+        case .search: return .search
+        case .library: return .library
+        case .calendar: return .calendar
+        case .settings: return .settings
+        case .liveTV: return .live
+        case .surprise: return .surprise
+        case .shows: return .shows
+        case .movies: return .movies
+        case .collection: return .collection
+        }
+    }
+
+    /// Why a test link may not run now; nil when it may. Nothing on screen has changed yet.
+    private func testLinkRefusal(_ link: TestModeLink) -> TestModeResult? {
+        if let refusal = TestModeRules.screenRefusal(
+            settled: liveTVReminderScreenSettled,
+            pinEntryVisible: profileViewModel.isPinEntryVisible,
+            linksBlocked: TestModeCenter.shared.linksBlocked,
+            covered: liveTVReminderPromptUp || cardMenuMeta != nil || continueWatchingMenuItem != nil
+                || presentedAppNoticeDetails != nil
+        ) { return refusal }
+        let glassOn = LiveTVGlassSwitch.isOn(profileID: profileViewModel.activeProfile?.id)
+        switch link {
+        case .profile(let number):
+            let target = TestModeRules.profile(number, pinProtected: profileViewModel.profiles.map(\.isPinProtected))
+            if case .refused(let result) = target { return result }
+            return nil
+        case .live, .play, .multiview:
+            return glassOn && hasLiveTVSource ? nil : .noLiveTV
+        case .recordings:
+            return glassOn ? nil : .noLiveTV
+        case .diagnostics:
+            return nil
+        }
+    }
+
+    /// Refuses, or closes the one cover a link may close (Diagnostic History, Live TV's settings), then goes on.
+    /// Anything else presented (an alert, a sheet, the keyboard) stays, and the link is `covered`.
+    private func handleTestLink(_ link: TestModeLink) {
+        let center = TestModeCenter.shared
+        if let refusal = testLinkRefusal(link) {
+            center.refuse(link.kind, refusal)
+            return
+        }
+        let presented = TestModeCenter.presentedControllers()
+        guard presented <= 1 else {
+            center.refuse(link.kind, .covered)
+            return
+        }
+        guard let request = center.begin(link, profileID: profileViewModel.activeProfile?.id ?? "") else { return }
+        guard presented == 1 else {
+            runTestLink(request)
+            return
+        }
+        center.closeCovers.send()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard center.isCurrent(request.id) else { return }
+            if let refusal = testLinkRefusal(link) {
+                center.finish(request.id, refusal)
+            } else if TestModeCenter.presentedControllers() > 0 {
+                center.finish(request.id, .covered)
+            } else {
+                runTestLink(request)
+            }
+        }
+    }
+
+    /// Leaves a full-screen screen as the reminder's Watch does, so an old stream closes first, then opens the place.
+    private func runTestLink(_ request: TestModeCenter.Request) {
+        LiveTVGlassStartLast.shared.cancel()
+        guard leaveFullScreensForTabs() else {
+            openTestLink(request)
+            return
+        }
+        testLinkAfterPlayer = request
+        // Fallback if the player's onDisappear never comes.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            releaseTestLinkAfterPlayer(request)
+        }
+    }
+
+    /// One runloop turn after the replaced player's onDisappear (`releaseLiveTVReminderTuneAfterPlayer`'s rule).
+    private func releaseTestLinkAfterPlayer(_ request: TestModeCenter.Request) {
+        guard testLinkAfterPlayer?.id == request.id else { return }
+        testLinkAfterPlayer = nil
+        guard !activeScreen.isPlayer else {
+            TestModeCenter.shared.finish(request.id, .failed)
+            return
+        }
+        openTestLink(request)
+    }
+
+    private func openTestLink(_ request: TestModeCenter.Request) {
+        let center = TestModeCenter.shared
+        guard center.isCurrent(request.id) else { return }
+        guard request.profileID == profileViewModel.activeProfile?.id ?? "" else {
+            center.finish(request.id, .failed)
+            return
+        }
+        // The player's leaving took time: a PIN or a prompt may be up by now.
+        if let refusal = testLinkRefusal(request.link) {
+            center.finish(request.id, refusal)
+            return
+        }
+        switch request.link {
+        case .profile(let number):
+            let profile = profileViewModel.profiles[number - 1] // in range and without a PIN: `testLinkRefusal`
+            if profile.id != profileViewModel.activeProfile?.id {
+                // As `onPickProfile` without a PIN.
+                homeStore.reset()
+                profileViewModel.requestSwitch(to: profile)
+                guard profileViewModel.activeProfile?.id == profile.id else {
+                    center.finish(request.id, .failed)
+                    return
+                }
+                selectedTab = .home
+                beginProfileGate()
+            } else {
+                selectedTab = .home
+            }
+            center.finish(request.id, .ok)
+        case .live, .play, .multiview:
+            center.handOver(request.id)
+            selectedTab = .liveTV
+        case .recordings:
+            center.handOver(request.id)
+            selectedTab = .library
+        case .diagnostics:
+            center.handOver(request.id)
+            selectedTab = .settings
+        }
     }
 
     private func ignorePlayerDismissalHandoffExit() {}
@@ -1827,6 +1999,19 @@ struct ContentView: View {
     /// `stremio://` add-on install deep links. Deferred while login/profile gate
     /// is up so Top Shelf cold-launch still works.
     private func handleDeepLink(_ url: URL) {
+        // 2.4 T99: test links first. With Test Mode off (the default) one is dropped here, before anything below runs.
+        switch TestModeLink.route(url, isOn: TestModeSwitch.isOn) {
+        case .notTest:
+            break
+        case .dropped:
+            return
+        case .refused(let kind, let result):
+            TestModeCenter.shared.refuse(kind, result)
+            return
+        case .go(let link):
+            handleTestLink(link)
+            return
+        }
         // "Start on the last channel" (2.2.1 T7) is skipped when a link or Top Shelf action opened the app.
         LiveTVGlassStartLast.shared.cancel()
         let scheme = (url.scheme ?? "").lowercased()
@@ -3465,6 +3650,10 @@ struct ContentView: View {
                     // 2.2.1 T23: a reminder's channel waiting for this player (nil, no-op, with Live TV glass off).
                     if let channelID = liveTVReminderTuneAfterPlayer {
                         DispatchQueue.main.async { releaseLiveTVReminderTuneAfterPlayer(channelID) }
+                    }
+                    // 2.4 T99: a test link waiting for this player (nil, no-op, with Test Mode off).
+                    if let request = testLinkAfterPlayer {
+                        DispatchQueue.main.async { releaseTestLinkAfterPlayer(request) }
                     }
                 }
                 .disabled(liveTVReminderPromptUp)
@@ -7274,6 +7463,7 @@ private struct TVMainTabView: View {
             ReauthSheet(auth: authManager) {
                 syncManager.beginPostLoginSync()
             }
+            .testModeBlocksLinks()
         }
         .onAppear {
 #if NUVIO_SIDEBAR_WATCHDOG

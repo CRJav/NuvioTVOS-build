@@ -38,6 +38,20 @@ struct LiveTVGlassPlayerOverlayHost: View {
         case live, sources, captions, multiview, record
     }
 
+    /// 2.4 T99: the focused control's name for Test Mode's state line; none while the bar is hidden.
+    private var testFocus: TestModeFocus? {
+        guard isVisible else { return nil }
+        if starFocused { return TestModeFocus("player.star") }
+        guard let action = actionFocus else { return nil }
+        switch action {
+        case .live: return TestModeFocus("player.action.live")
+        case .sources: return TestModeFocus("player.action.sources")
+        case .captions: return TestModeFocus("player.action.captions")
+        case .multiview: return TestModeFocus("player.action.multiview")
+        case .record: return TestModeFocus("player.action.record")
+        }
+    }
+
     /// The player's profile, as `openLiveTVGlassSourcesPanel` reads it.
     private var activeProfileID: String { ProfileSettings.activeProfileID ?? "" }
 
@@ -128,6 +142,7 @@ struct LiveTVGlassPlayerOverlayHost: View {
             refreshProgrammeAndFavourite()
             await requestStarFocus()
         }
+        .testModeFocus(testFocus)
         .task(id: isVisible) {
             // Android rememberLiveStreamTechnicalInfo (`:686-706`): every 3 s while shown.
             guard isVisible else { return }

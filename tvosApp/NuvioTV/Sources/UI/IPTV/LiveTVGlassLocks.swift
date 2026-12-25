@@ -392,6 +392,7 @@ private struct LiveTVGlassPinDialogShell<Content: View>: View {
         .frame(width: T.pinDialogWidth, alignment: .topLeading)
         .background(LiveTVGlassPanelFill(shape: RoundedRectangle(cornerRadius: T.panelCornerRadius, style: .continuous)))
         .focusSection()
+        .testModeBlocksLinks()
     }
 }
 

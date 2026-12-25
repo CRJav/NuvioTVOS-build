@@ -259,6 +259,25 @@ struct LiveTVGlassRecordingsView: View {
                 }
             }
         }
+        .testModeFocus(testFocus)
+    }
+
+    /// 2.4 T99: the focused control's name for Test Mode's state line; N counts Scheduled, then Recorded.
+    private var testFocus: TestModeFocus? {
+        if let confirmFocus {
+            return confirmFocus == .keep ? TestModeFocus("recordings.confirm.keep") : TestModeFocus("recordings.confirm.confirm")
+        }
+        guard let key = focus else { return nil }
+        func position(_ id: Int64) -> Int? {
+            (model.groups.scheduled + model.groups.recorded).firstIndex { $0.id == id }.map { $0 + 1 }
+        }
+        switch key {
+        case .reload: return TestModeFocus("recordings.reload")
+        case .card(let id): return position(id).map { TestModeFocus("recordings.card", $0) }
+        case .play(let id): return position(id).map { TestModeFocus("recordings.play", $0) }
+        case .extend(let id): return position(id).map { TestModeFocus("recordings.extend", $0) }
+        case .delete(let id): return position(id).map { TestModeFocus("recordings.delete", $0) }
+        }
     }
 
     // MARK: - Screen
