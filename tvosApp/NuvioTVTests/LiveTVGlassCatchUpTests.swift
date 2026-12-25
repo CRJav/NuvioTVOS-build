@@ -72,7 +72,7 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         for (ahead, player) in [(18, 2_999), (18, 2_000), (13, 1_000)] as [(Int64, Int64)] {
             XCTAssertEqual(
                 Rules.catchUpSpeedStartBlock(
-                    bufferAheadSec: ahead, edgeDistanceSec: 9, playerAheadMs: player, sourceQuiet: false
+                    bufferAheadSec: ahead, edgeDistanceSec: 9, stepSec: 3, playerAheadMs: player, sourceQuiet: false
                 ),
                 "player reserve low", "\(ahead) \(player)"
             )
@@ -81,7 +81,7 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
 
     func testStartsWithEnoughInThePlayer() {
         func block(_ ahead: Int64, player: Int64 = 4_000, quiet: Bool = false) -> String? {
-            Rules.catchUpSpeedStartBlock(bufferAheadSec: ahead, edgeDistanceSec: 9, playerAheadMs: player, sourceQuiet: quiet)
+            Rules.catchUpSpeedStartBlock(bufferAheadSec: ahead, edgeDistanceSec: 9, stepSec: 3, playerAheadMs: player, sourceQuiet: quiet)
         }
         XCTAssertNil(block(18, player: 3_000))
         XCTAssertNil(block(24)) // device check 8, 22:53:21: refused then, only 4 s in the player
@@ -92,10 +92,10 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
     /// The normal 4 to 6 s between two pieces, and the 3.5 s seen on steady channels, do not end it; under 3 s does.
     func testEndsWhenThePlayersReserveFalls() {
         for player in [6_000, 4_000, 3_500, 3_000] as [Int64] {
-            XCTAssertNil(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, playerAheadMs: player, sourceQuiet: false), "\(player)")
+            XCTAssertNil(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: player, sourceQuiet: false), "\(player)")
         }
         XCTAssertEqual(
-            Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, playerAheadMs: 2_999, sourceQuiet: false), "player reserve low"
+            Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: 2_999, sourceQuiet: false), "player reserve low"
         )
     }
 
@@ -106,19 +106,19 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         for second in 0...3 { watch.note(edgeSec: 100 + Double(second) * 2, nowMs: Int64(second) * 1_000) }
         for second in 4...7 {
             watch.note(edgeSec: 106, nowMs: Int64(second) * 1_000)
-            XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: Int64(second) * 1_000), targetDurationSec: 3))
+            XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: Int64(second) * 1_000), targetDurationSec: 3, seenStepSec: nil))
         }
         watch.note(edgeSec: 106, nowMs: 8_000)
-        let quiet = Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: 8_000), targetDurationSec: 3)
-        XCTAssertEqual(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, playerAheadMs: 5_000, sourceQuiet: quiet), "source quiet")
+        let quiet = Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: 8_000), targetDurationSec: 3, seenStepSec: nil)
+        XCTAssertEqual(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: 5_000, sourceQuiet: quiet), "source quiet")
     }
 
     /// A channel with 6 s pieces grows its edge every 6 s: not quiet.
     func testLongPiecesAreNotAQuietSource() {
-        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 7_000, targetDurationSec: 6))
-        XCTAssertTrue(Rules.catchUpSourceIsQuiet(quietMs: 8_000, targetDurationSec: 6))
-        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 60_000, targetDurationSec: nil))
-        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: nil, targetDurationSec: 3))
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 7_000, targetDurationSec: 6, seenStepSec: nil))
+        XCTAssertTrue(Rules.catchUpSourceIsQuiet(quietMs: 8_000, targetDurationSec: 6, seenStepSec: nil))
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 60_000, targetDurationSec: nil, seenStepSec: nil))
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: nil, targetDurationSec: 3, seenStepSec: nil))
     }
 
     /// A fresh item that reports an earlier edge has delivered nothing; growth from there counts again.
@@ -145,14 +145,15 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
 
     // MARK: Device check 8: 1.05x near the item's own live edge (2.4 T109)
 
-    /// The readings of the checks as `ahead` less 3 target durations of 3 s: 9, 7 and 4 s start; those whose item ended
-    /// early (at most 3 to 4, 2 to 3, 1 to 2 s at the start) and the run of check 6 (under 0 s) do not.
+    /// The readings of the checks as `ahead` less 3 target durations of 3 s: 9 and 7 s start; those whose item ended
+    /// early (at most 3 to 4, 2 to 3, 1 to 2 s at the start) and the run of check 6 (under 0 s) do not. 4 s started until
+    /// 2.4 T111; with steps of 3 s such a run lasted under 3 s.
     func testStartsOnlyAwayFromTheLiveEdge() {
         func block(_ distance: Double?) -> String? {
-            Rules.catchUpSpeedStartBlock(bufferAheadSec: 13, edgeDistanceSec: distance, playerAheadMs: 5_000, sourceQuiet: false)
+            Rules.catchUpSpeedStartBlock(bufferAheadSec: 13, edgeDistanceSec: distance, stepSec: 3, playerAheadMs: 5_000, sourceQuiet: false)
         }
-        for distance in [9, 7, 4] as [Double] { XCTAssertNil(block(distance), "\(distance)") }
-        for distance in [3.99, 2.5, 1.5, 0, -0.5, -14] as [Double] { XCTAssertEqual(block(distance), "near live edge", "\(distance)") }
+        for distance in [9, 7, 6.5] as [Double] { XCTAssertNil(block(distance), "\(distance)") }
+        for distance in [6.49, 4, 2.5, 1.5, 0, -0.5, -14] as [Double] { XCTAssertEqual(block(distance), "near live edge", "\(distance)") }
         XCTAssertEqual(block(nil), "live edge unknown")
     }
 
@@ -169,42 +170,151 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         let step = Double(Rules.CATCH_UP_SPEED) * Double(Rules.CATCH_UP_LOOK_MS) / 1_000
         for offset in 0..<27 {
             var distance = 4 + Double(offset) / 100
-            while Rules.catchUpEdgeStop(edgeDistanceSec: distance) == nil { distance -= step }
+            while Rules.catchUpEdgeStop(edgeDistanceSec: distance, unknownLooks: 0) == nil { distance -= step }
             XCTAssertGreaterThanOrEqual(distance, Rules.CATCH_UP_END_EDGE_SEC - 0.000_001, "\(offset)")
             XCTAssertLessThan(distance, Rules.CATCH_UP_END_EDGE_SEC + step + 0.000_001, "\(offset)")
         }
     }
 
     func testAnUnknownEdgeEndsTheSpeed() {
-        XCTAssertEqual(Rules.catchUpEdgeStop(edgeDistanceSec: nil), "live edge unknown")
+        // An item change: two looks without an edge are survived, the third ends it, 0.5 s after the first.
+        for looks in 0...2 { XCTAssertNil(Rules.catchUpEdgeStop(edgeDistanceSec: nil, unknownLooks: looks), "\(looks)") }
+        XCTAssertEqual(Rules.catchUpEdgeStop(edgeDistanceSec: nil, unknownLooks: 3), "live edge unknown")
+        XCTAssertLessThanOrEqual(Int64(Rules.CATCH_UP_UNKNOWN_LOOKS) * Rules.CATCH_UP_LOOK_MS, 500)
         XCTAssertEqual(
-            Rules.catchUpSpeedStopReason(edgeDistanceSec: nil, playerAheadMs: 5_000, sourceQuiet: false), "live edge unknown"
+            Rules.catchUpSpeedStopReason(edgeDistanceSec: nil, unknownLooks: 3, playerAheadMs: 5_000, sourceQuiet: false), "live edge unknown"
         )
         XCTAssertEqual(
-            Rules.catchUpSpeedStopReason(edgeDistanceSec: 1, playerAheadMs: 5_000, sourceQuiet: false), "near live edge"
+            Rules.catchUpSpeedStopReason(edgeDistanceSec: 1, unknownLooks: 0, playerAheadMs: 5_000, sourceQuiet: false), "near live edge"
         )
+    }
+
+    // MARK: 2.4 T111: the edge moves in steps of one piece
+
+    /// One run on a channel whose edge jumps by `step` every `step` seconds, as the app looks at it: the decision, the edge
+    /// watch and the source once a second, the distance every 250 ms while 1.05x runs. `peak` is the distance right after a
+    /// piece at 1.0x. nil = no start in the 30 s of the window.
+    private func runSec(step: Double, targetDuration: Double, peak: Double, phase: Double) -> (sec: Double, reason: String)? {
+        var watch = LiveTVGlassEdgeWatch()
+        func edge(_ t: Double) -> Double { peak + step * ((t + phase) / step + 1e-9).rounded(.down) - phase }
+        func quiet(_ nowMs: Int64) -> Bool {
+            Rules.catchUpSourceIsQuiet(
+                quietMs: watch.quietMs(nowMs: nowMs), targetDurationSec: targetDuration, seenStepSec: watch.stepSec(nowMs: nowMs)
+            )
+        }
+        var start: Int?
+        for second in 0...34 {
+            let t = Double(second), nowMs = Int64(second) * 1_000
+            watch.note(edgeSec: edge(t), nowMs: nowMs)
+            let distance = edge(t) - t
+            if Rules.catchUpSpeedStartBlock(
+                bufferAheadSec: Int64(distance + 3 * targetDuration), edgeDistanceSec: distance,
+                stepSec: Rules.edgeStepSec(targetDurationSec: targetDuration, seenSec: watch.stepSec(nowMs: nowMs)),
+                playerAheadMs: 5_000, sourceQuiet: quiet(nowMs)
+            ) == nil {
+                start = second
+                break
+            }
+        }
+        guard let start else { return nil }
+        var position = Double(start)
+        for look in 1...2_400 {
+            let t = Double(start) + Double(look) / 4, nowMs = Int64(start) * 1_000 + Int64(look) * 250
+            position += Double(Rules.CATCH_UP_SPEED) / 4
+            let distance = edge(t) - position
+            XCTAssertGreaterThanOrEqual(distance, Rules.CATCH_UP_END_EDGE_SEC - 0.000_001)
+            if let stop = Rules.catchUpEdgeStop(edgeDistanceSec: distance, unknownLooks: 0) { return (Double(look) / 4, stop) }
+            if look % 4 == 0 {
+                watch.note(edgeSec: edge(t), nowMs: nowMs)
+                if quiet(nowMs) { return (Double(look) / 4, "source quiet") }
+            }
+        }
+        return (600, "still running")
+    }
+
+    /// Every start is worth it, wherever between two pieces it comes. With the limit of 2.4 T109 (4 s) such runs lasted 2 to
+    /// 3 s, with 2 s plus one step still 2.75 and 5 s, and with `source quiet` on the target duration alone 5 s.
+    func testARunOnAnEdgeThatMovesInStepsIsLong() {
+        for (step, targetDuration) in [(3, 3), (5.3, 3), (5.3, 6)] as [(Double, Double)] {
+            var starts = 0
+            for peakTenths in stride(from: 40, through: 140, by: 2) {
+                for phase in stride(from: 0, to: step, by: 0.1) {
+                    guard let run = runSec(
+                        step: step, targetDuration: targetDuration, peak: Double(peakTenths) / 10, phase: phase
+                    ) else { continue }
+                    starts += 1
+                    XCTAssertGreaterThanOrEqual(run.sec, 20, "\(step) \(targetDuration) \(peakTenths) \(phase)")
+                    XCTAssertEqual(run.reason, "near live edge", "\(step) \(targetDuration) \(peakTenths) \(phase)")
+                }
+            }
+            XCTAssertGreaterThan(starts, 0, "\(step)")
+        }
+    }
+
+    func testTheLimitsFollowTheStep() {
+        for (step, start, offset) in [(1, 4.5, 5), (0.4, 4, 5), (3, 6.5, 5), (5.3, 8.8, 7.3), (9, 12.5, 11)] as [(Double, Double, Double)] {
+            XCTAssertEqual(Rules.catchUpStartEdgeSec(stepSec: step), start, accuracy: 0.001)
+            XCTAssertEqual(Rules.jumpOffsetSec(stepSec: step), offset, accuracy: 0.001)
+        }
+    }
+
+    /// The larger of the two. An unreadable target duration means no start and no jump.
+    func testTheStepOfTheEdge() {
+        XCTAssertEqual(Rules.edgeStepSec(targetDurationSec: 3, seenSec: 5.3), 5.3)
+        XCTAssertEqual(Rules.edgeStepSec(targetDurationSec: 6, seenSec: 5.3), 6)
+        XCTAssertEqual(Rules.edgeStepSec(targetDurationSec: 3, seenSec: 0), 3)
+        for unreadable in [nil, 0, -1, .nan, .infinity] as [Double?] {
+            XCTAssertNil(Rules.edgeStepSec(targetDurationSec: unreadable, seenSec: 5.3))
+        }
+        XCTAssertNil(Rules.edgeStepSec(targetDurationSec: 3, seenSec: nil))
+        XCTAssertEqual(
+            Rules.catchUpSpeedStartBlock(
+                bufferAheadSec: 30, edgeDistanceSec: 20, stepSec: nil, playerAheadMs: 5_000, sourceQuiet: false
+            ),
+            "edge step unknown"
+        )
+        XCTAssertEqual(jumpBlock(10, 40, step: nil), "edge step unknown")
+        XCTAssertNil(Rules.jumpPlaceSec(positionSec: 10, liveEdgeSec: 40, stepSec: nil))
+    }
+
+    /// 15 s sent at once as the channel opens is no step; the gap of 5.3 s after it is.
+    func testTheWatchSeesTheStep() throws {
+        var watch = LiveTVGlassEdgeWatch()
+        for second in 0...20 {
+            let steps = max(0, (Double(second) - 2) / 5.3).rounded(.down)
+            watch.note(edgeSec: second == 0 ? 100 : 115 + steps * 5.3, nowMs: Int64(second) * 1_000)
+            if second < 12 { XCTAssertNil(watch.stepSec(nowMs: Int64(second) * 1_000)) }
+        }
+        XCTAssertEqual(try XCTUnwrap(watch.stepSec(nowMs: 20_000)), 5.3, accuracy: 0.001)
     }
 
     // MARK: 2.4 T110: the Dolby jump
 
     private func jumpBlock(
-        _ position: Double, _ edge: Double?, seekable: Bool = true, speed: Float = 1, quiet: Bool = false
+        _ position: Double, _ edge: Double?, step: Double? = 3, seekable: Bool = true, speed: Float = 1, quiet: Bool = false
     ) -> String? {
-        Rules.jumpBlock(positionSec: position, liveEdgeSec: edge, seekable: seekable, viewerSpeed: speed, sourceQuiet: quiet)
+        Rules.jumpBlock(positionSec: position, liveEdgeSec: edge, stepSec: step, seekable: seekable, viewerSpeed: speed, sourceQuiet: quiet)
     }
 
     func testTheJumpLandsBeforeTheLiveEdge() throws {
-        XCTAssertEqual(try XCTUnwrap(Rules.jumpPlaceSec(positionSec: 10, liveEdgeSec: 24)), 19, accuracy: 0.001)
-        XCTAssertNil(jumpBlock(10, 24))
-        // Even when the next piece comes only after 3 s it stays out of the place where the faster speed ends.
-        XCTAssertGreaterThanOrEqual(Rules.JUMP_EDGE_OFFSET_SEC - 3, Rules.CATCH_UP_END_EDGE_SEC)
+        for (step, place) in [(3, 25), (5.3, 22.7), (9, 19)] as [(Double, Double)] {
+            let landed = try XCTUnwrap(Rules.jumpPlaceSec(positionSec: 10, liveEdgeSec: 30, stepSec: step))
+            XCTAssertEqual(landed, place, accuracy: 0.001)
+            XCTAssertNil(jumpBlock(10, 30, step: step))
+            // Even when the next piece comes only after a whole step it stays out of the place where the faster speed ends.
+            XCTAssertGreaterThanOrEqual(30 - (landed + step), Rules.CATCH_UP_END_EDGE_SEC - 0.000_001)
+            // 2 s of gain on top, or no jump.
+            let least = Rules.jumpOffsetSec(stepSec: step) + 2
+            XCTAssertNil(jumpBlock(10, 10 + least + 0.01, step: step))
+            XCTAssertEqual(jumpBlock(10, 10 + least - 0.01, step: step), "under gain")
+        }
     }
 
     /// Forward by 2 s or more, or not at all, wherever the playhead stands.
     func testTheJumpNeverGoesBackward() {
         for tenth in -300...300 {
             let position = 100.0, edge = position + Double(tenth) / 10
-            if let place = Rules.jumpPlaceSec(positionSec: position, liveEdgeSec: edge) {
+            if let place = Rules.jumpPlaceSec(positionSec: position, liveEdgeSec: edge, stepSec: 3) {
                 XCTAssertGreaterThanOrEqual(place - position, 2 - 0.000_001, "\(tenth)")
                 XCTAssertGreaterThanOrEqual(tenth, 70)
             } else {
@@ -263,14 +373,14 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
     func testTheJumpsLine() {
         func line(_ landed: (atSec: Double, edgeSec: Double?, tookMs: Int64)?) -> String {
             Rules.jumpLine(
-                positionSec: 10, liveEdgeSec: 24, targetDurationSec: 3, askedSec: 19, landed: landed, why: "item changed"
+                positionSec: 10, liveEdgeSec: 24, targetDurationSec: 3, stepSec: 3, askedSec: 19, landed: landed, why: "item changed"
             )
         }
         XCTAssertEqual(
             line((19.2, 27, 310)),
-            "at=10.00s edge=24.00s td=3.00s asked=19.00s landed=19.20s edgeThen=27.00s leftThen=7.80s took=0.31s"
+            "at=10.00s edge=24.00s td=3.00s step=3.00s asked=19.00s landed=19.20s edgeThen=27.00s leftThen=7.80s took=0.31s"
         )
-        XCTAssertEqual(line(nil), "at=10.00s edge=24.00s td=3.00s asked=19.00s landed=- why=item changed")
+        XCTAssertEqual(line(nil), "at=10.00s edge=24.00s td=3.00s step=3.00s asked=19.00s landed=- why=item changed")
     }
 
     func testPauseStillStopsAStart() {

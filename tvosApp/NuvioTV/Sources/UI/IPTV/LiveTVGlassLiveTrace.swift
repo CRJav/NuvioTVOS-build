@@ -443,9 +443,10 @@ enum LiveTVGlassLiveTrace {
 
     /// Caller holds the lock: oldest lines go first, those that outlive the others (2.4 T109) after them.
     private static func trimLocked() {
-        while !state.lines.isEmpty, state.lines.count > maximumLines || state.bytes > maximumBytes {
-            state.lines = LiveTVGlassTraceDetail.newest(state.lines, maximum: state.lines.count - 1) { $0.text }
-            state.bytes = state.lines.reduce(0) { $0 + $1.text.utf8.count + 1 }
+        while state.lines.count > maximumLines || state.bytes > maximumBytes,
+              let index = LiveTVGlassTraceDetail.firstToDrop(state.lines, text: { $0.text }) {
+            let dropped = state.lines.remove(at: index)
+            state.bytes -= dropped.text.utf8.count + 1
         }
     }
 

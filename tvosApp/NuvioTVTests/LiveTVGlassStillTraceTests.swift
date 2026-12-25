@@ -81,6 +81,13 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         XCTAssertEqual(Detail.newest(ring, maximum: 4) { $0 }, [end, start] + opens.suffix(2))
         XCTAssertEqual(Detail.newest(ring, maximum: 1) { $0 }, [start])
         XCTAssertEqual(Detail.newest(ring, maximum: 0) { $0 }, [])
+        // The ring drops one line at a time (2.4 T111) and ends up the same.
+        var one = ring
+        while let index = Detail.firstToDrop(one, text: { $0 }) {
+            one.remove(at: index)
+            XCTAssertEqual(one, Detail.newest(ring, maximum: one.count) { $0 }, "\(one.count)")
+        }
+        XCTAssertEqual(one, [])
         XCTAssertEqual(Detail.newest([stored("eng-65 a"), opens[0]], maximum: 1) { $0 }, [opens[0]])
     }
 

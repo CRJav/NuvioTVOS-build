@@ -9993,7 +9993,8 @@ class PlayerViewModel: ObservableObject {
         // 2.4 T105: the PCM catch-up runs only while the source delivers.
         rt.edgeWatch.note(edgeSec: engine.currentItemLiveEdgeTime, nowMs: nowMs)
         let sourceQuiet = LiveTVGlassTuneInRules.catchUpSourceIsQuiet(
-            quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: engine.liveTargetDurationSeconds
+            quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: engine.liveTargetDurationSeconds,
+            seenStepSec: rt.edgeWatch.stepSec(nowMs: nowMs)
         )
         // A viewer who paused chose to be behind: no catch-up start until this device's next open.
         // 2.4 T92: the player's own stop (a quiet source, a fresh item) is not one.
@@ -10039,10 +10040,12 @@ class PlayerViewModel: ObservableObject {
                 // A stream that ended reads 0 s ahead: that is the end, not the target reached.
                 rt.catchUpSpeedOff = true // 2.4 T105
                 endLiveTVGlassCatchUpSpeed(reason: "stream ended", endAheadSec: downloadedSec)
-            } else if LiveTVGlassTuneInRules.catchUpSpeedIsDone(bufferAheadSec: downloadedSec) {
+            } else if edgeDistanceSec != nil, LiveTVGlassTuneInRules.catchUpSpeedIsDone(bufferAheadSec: downloadedSec) {
+                // 2.4 T111: without an edge only the player's own few seconds are read, which is not the target reached.
                 endLiveTVGlassCatchUpSpeed(reason: "reached", endAheadSec: downloadedSec)
             } else if let stop = LiveTVGlassTuneInRules.catchUpSpeedStopReason(
-                edgeDistanceSec: edgeDistanceSec, playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
+                edgeDistanceSec: edgeDistanceSec, unknownLooks: rt.unknownEdgeLooks,
+                playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
             ) {
                 // 2.4 T105: back to the viewer's speed at once, and not again in this tune-in.
                 rt.catchUpSpeedOff = true
@@ -10539,13 +10542,19 @@ class PlayerViewModel: ObservableObject {
         // Not done at the first sample; re-checked once per tick for CATCH_UP_WINDOW_MS, started as soon as one qualifies.
         if rt.catchUpWindowStartMs == 0 { rt.catchUpWindowStartMs = nowMs }
         let sinceWindowMs = nowMs - rt.catchUpWindowStartMs
+        // 2.4 T111: the edge moves in steps of one piece; both decisions leave room for one.
+        let stepSec = LiveTVGlassTuneInRules.edgeStepSec(
+            targetDurationSec: engine.liveTargetDurationSeconds, seenSec: rt.edgeWatch.stepSec(nowMs: nowMs)
+        )
+        let stepText = "step=" + (stepSec.map { String(format: "%.2fs", $0) } ?? "-")
         let jumpBlock = LiveTVGlassTuneInRules.jumpBlock(
-            positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime,
+            positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime, stepSec: stepSec,
             seekable: Self.liveTVGlassCatchUpSeekable(engine), viewerSpeed: playbackSpeed.rawValue, sourceQuiet: sourceQuiet
         )
         // 2.4 T105: SPEED also wants the player's own reserve and a source that delivers; 2.4 T109: and room to the live edge.
         let speedBlock = LiveTVGlassTuneInRules.catchUpSpeedStartBlock(
-            bufferAheadSec: aheadSec, edgeDistanceSec: edgeDistanceSec, playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
+            bufferAheadSec: aheadSec, edgeDistanceSec: edgeDistanceSec, stepSec: stepSec,
+            playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
         )
         let qualifies = path == .passthrough ? jumpBlock == nil : speedBlock == nil
         let step = LiveTVGlassTuneInRules.catchUpSampleStep(
@@ -10571,9 +10580,9 @@ class PlayerViewModel: ObservableObject {
             } else if step == .giveUp {
                 print("[LiveTVGlass] catch-up method=SPEED skipped: \(speedBlock ?? "-") start=\(aheadSec)s target=\(target)s player=\(playerAheadSec)s after \(sinceWindowMs / 1_000)s of checking audio=\(audio) channel=\(key)")
                 let left = edgeDistanceSec.map { String(format: "%.1fs", $0) } ?? "-" // 2.4 T109
-                LiveTVGlassLiveTrace.log("catchup skipped reason=\(speedBlock ?? "-") ahead=\(aheadSec)s player=\(playerAheadSec)s left=\(left) audio=\(audio)")
+                LiveTVGlassLiveTrace.log("catchup skipped reason=\(speedBlock ?? "-") ahead=\(aheadSec)s player=\(playerAheadSec)s left=\(left) \(stepText) audio=\(audio)")
             } else {
-                logLiveTVGlassCatchUpEdge("start", engine) // before the rate changes
+                logLiveTVGlassCatchUpEdge("start \(stepText)", engine) // before the rate changes
                 engine.setRate(LiveTVGlassTuneInRules.catchUpSpeedFor(running: true))
                 rt.fast = true
                 rt.fastLoadGeneration = sessionCoordinator.loadGeneration
@@ -10587,7 +10596,7 @@ class PlayerViewModel: ObservableObject {
         case .seek:
             // Passthrough audio: a rate change would leave the bitstream path, so the rate is never set here.
             guard step == .start, let item = engine.currentAVPlayer?.currentItem else {
-                logLiveTVGlassJumpSkipped(jumpBlock ?? "no item", engine, audio: audio)
+                logLiveTVGlassJumpSkipped(jumpBlock ?? "no item", engine, audio: "\(stepText) audio=\(audio)")
                 return
             }
             let itemID = ObjectIdentifier(item)
@@ -10603,9 +10612,10 @@ class PlayerViewModel: ObservableObject {
 
     /// 2.4 T110: the Dolby jump. Everything is read again here, in one piece with the engine's seek: both are on the main
     /// actor and the engine reads the same edge before it first waits, so nothing can move in between. It asks the engine
-    /// directly, never the controller's or the viewer's seek, so no control, pause or position of the app is touched; and
-    /// on a live channel without a rewind window that seek leaves the engine's state at `.playing`
-    /// (`AetherEngine+Live.swift` `seekToLiveEdge`).
+    /// directly, never the controller's or the viewer's seek, so no control, pause or position of the app is touched. The
+    /// engine's state stays at `.playing` only on the loopback route without a rewind window (`AetherEngine+Live.swift`
+    /// `seekToLiveEdge`, its live-only branch); its other branch is an ordinary seek with `.seeking` in between.
+    /// `.remoteBypass` has no target duration, so it never gets here (2.4 T111).
     @MainActor
     private func runLiveTVGlassJump(
         aether: AetherPlaybackController, itemID: ObjectIdentifier, tuneIn: Int, loadGeneration: UInt64, audio: String
@@ -10620,6 +10630,8 @@ class PlayerViewModel: ObservableObject {
         let positionSec = engine.clock.currentTime
         let liveEdgeSec = engine.currentItemLiveEdgeTime
         let targetDurationSec = engine.liveTargetDurationSeconds
+        let seenStepSec = rt.edgeWatch.stepSec(nowMs: nowMs)
+        let edgeStepSec = LiveTVGlassTuneInRules.edgeStepSec(targetDurationSec: targetDurationSec, seenSec: seenStepSec)
         let block = LiveTVGlassTuneInRules.jumpChangedBlock(
             sameItem: isLiveTVGlassJumpItem(aether, itemID: itemID, tuneIn: tuneIn, loadGeneration: loadGeneration),
             wanted: liveTVGlassCatchUpEnabled(),
@@ -10628,16 +10640,16 @@ class PlayerViewModel: ObservableObject {
             playing: engine.playbackPhase == .playing,
             changing: liveTVGlassChangeInFlight || liveTVGlassRejoinRunning || liveTVGlassEndPending
         ) ?? LiveTVGlassTuneInRules.jumpBlock(
-            positionSec: positionSec, liveEdgeSec: liveEdgeSec,
+            positionSec: positionSec, liveEdgeSec: liveEdgeSec, stepSec: edgeStepSec,
             seekable: Self.liveTVGlassCatchUpSeekable(engine), viewerSpeed: playbackSpeed.rawValue,
             sourceQuiet: LiveTVGlassTuneInRules.catchUpSourceIsQuiet(
-                quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: targetDurationSec
+                quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: targetDurationSec, seenStepSec: seenStepSec
             )
         )
-        guard block == nil, !rt.jumped, let askedSec = LiveTVGlassTuneInRules.jumpPlaceSec(
-            positionSec: positionSec, liveEdgeSec: liveEdgeSec
+        guard block == nil, !rt.jumped, let stepSec = edgeStepSec, let askedSec = LiveTVGlassTuneInRules.jumpPlaceSec(
+            positionSec: positionSec, liveEdgeSec: liveEdgeSec, stepSec: stepSec
         ) else {
-            logLiveTVGlassJumpSkipped(block ?? "already jumped in this tune-in", engine, audio: audio)
+            logLiveTVGlassJumpSkipped(block ?? "already jumped in this tune-in", engine, audio: "audio=\(audio)")
             return
         }
         rt.jumped = true
@@ -10664,12 +10676,12 @@ class PlayerViewModel: ObservableObject {
             }
             let line = LiveTVGlassTuneInRules.jumpLine(
                 positionSec: positionSec, liveEdgeSec: liveEdgeSec, targetDurationSec: targetDurationSec,
-                askedSec: askedSec, landed: landed, why: why
+                stepSec: stepSec, askedSec: askedSec, landed: landed, why: why
             )
             // This kind leaves a full export last (2.4 T109).
             LiveTVGlassLiveTrace.log("\(LiveTVGlassTraceDetail.catchUpEdge.rawValue) jump \(line) audio=\(audio)")
         }
-        await engine.seekToLiveEdge(offsetSeconds: LiveTVGlassTuneInRules.JUMP_EDGE_OFFSET_SEC)
+        await engine.seekToLiveEdge(offsetSeconds: LiveTVGlassTuneInRules.jumpOffsetSec(stepSec: stepSec))
         guard rt.generation == tuneIn else { return }
         rt.jumpTookMs = Self.liveTVGlassNowMs() - nowMs
         rt.jumpReturnSec = engine.clock.currentTime
@@ -10689,7 +10701,7 @@ class PlayerViewModel: ObservableObject {
     @MainActor
     private func logLiveTVGlassJumpSkipped(_ reason: String, _ engine: AetherEngine, audio: String) {
         LiveTVGlassLiveTrace.log(
-            "catchup jump skipped reason=\(reason) \(LiveTVGlassEdgeTrace.shared.text(engine)) audio=\(audio)"
+            "catchup jump skipped reason=\(reason) \(LiveTVGlassEdgeTrace.shared.text(engine)) \(audio)"
         )
     }
 
@@ -10698,6 +10710,7 @@ class PlayerViewModel: ObservableObject {
     @MainActor
     private func startLiveTVGlassCatchUpLook() {
         liveTVGlassCatchUpLookTask?.cancel()
+        liveTVGlassTuneIn.unknownEdgeLooks = 0
         liveTVGlassCatchUpLookTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(LiveTVGlassTuneInRules.CATCH_UP_LOOK_MS) * 1_000_000)
@@ -10714,9 +10727,14 @@ class PlayerViewModel: ObservableObject {
         guard activeEngineKind == .aether, let aether = aetherController,
               rt.fastLoadGeneration == sessionCoordinator.loadGeneration, !liveTVGlassEndPending else { return }
         let engine = aether.engine
-        guard let stop = LiveTVGlassTuneInRules.catchUpEdgeStop(edgeDistanceSec: LiveTVGlassTuneInRules.edgeDistanceSec(
+        let edgeDistanceSec = LiveTVGlassTuneInRules.edgeDistanceSec(
             positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime
-        )) else { return }
+        )
+        // 2.4 T111: an item change leaves the edge unread for a moment.
+        rt.unknownEdgeLooks = edgeDistanceSec == nil ? rt.unknownEdgeLooks + 1 : 0
+        guard let stop = LiveTVGlassTuneInRules.catchUpEdgeStop(
+            edgeDistanceSec: edgeDistanceSec, unknownLooks: rt.unknownEdgeLooks
+        ) else { return }
         let playerAheadMs = aether.liveTVGlassBufferAheadMs().aheadMs
         rt.catchUpSpeedOff = true
         endLiveTVGlassCatchUpSpeed(

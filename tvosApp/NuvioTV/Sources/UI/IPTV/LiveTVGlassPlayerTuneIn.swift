@@ -45,11 +45,22 @@ enum LiveTVGlassTuneInRules {
     static let CATCH_UP_WINDOW_MS: Int64 = 30_000
     /// A catch-up on PCM that has not finished after this long is ended, in ms.
     static let CATCH_UP_MAX_MS: Int64 = 10 * 60_000
-    /// tvOS only (2.4 T109): 1.05x starts only this far from the item's own live edge (`edgeDistanceSec`), and ends at
-    /// `CATCH_UP_END_EDGE_SEC`. Chosen, not measured: of the four runs that ended in a reconnect (device
-    /// checks 7 and 8) three stood 0 to 1 s past the edge at the end and one at most 2 s before it.
-    static let CATCH_UP_START_EDGE_SEC: Double = 4
+    /// tvOS only (2.4 T109): 1.05x ends this far from the item's own live edge (`edgeDistanceSec`). Chosen, not
+    /// measured: of the four runs that ended in a reconnect (device checks 7 and 8) three stood 0 to 1 s past the edge at
+    /// the end and one at most 2 s before it.
     static let CATCH_UP_END_EDGE_SEC: Double = 2
+    /// tvOS only (2.4 T111): 1.05x starts at the end limit plus one step of the edge plus this, never under the minimum
+    /// (`catchUpStartEdgeSec`). The edge stands still between two pieces, so the distance falls by a whole step before each
+    /// one; 1.05x gains only 0.05 s per second, so a start without this room ended just before the next piece (2.75 s with
+    /// steps of 3 s, 5 s with 5.3 s). 20 s of 1.05x need 1 s; the look ahead and the step played at 1.05x take the rest.
+    static let CATCH_UP_START_ROOM_SEC: Double = 1.5
+    static let CATCH_UP_START_MIN_EDGE_SEC: Double = 4 // was the whole start limit (2.4 T109)
+    /// tvOS only (2.4 T111): the edge is watched this long after an open before its step counts as known. Gaps of 5.3 s were
+    /// seen beside a target duration of 3 s, and a start right after the settle time would have seen no whole gap.
+    static let CATCH_UP_EDGE_WATCH_MS: Int64 = 12_000
+    /// tvOS only (2.4 T111): looks without a readable edge that a running 1.05x survives (an item change); the third in a
+    /// row, 0.5 s after the first, ends it.
+    static let CATCH_UP_UNKNOWN_LOOKS = 2
     /// tvOS only (2.4 T109): how often the distance is read while 1.05x runs, in ms.
     static let CATCH_UP_LOOK_MS: Int64 = 250
     /// tvOS only (2.4 T105, device check 7 fault E): what the system player itself must hold before 1.05x starts, in ms.
@@ -58,14 +69,12 @@ enum LiveTVGlassTuneInRules {
     /// tvOS only: 1.05x ends under this. Channels that deliver steadily were never seen under 3.5 s, so the normal
     /// up and down between two pieces does not end it.
     static let CATCH_UP_STOP_PLAYER_MS: Int64 = 3_000
-    /// tvOS only: the source counts as quiet when the live edge has not grown for the target duration plus this. On a
-    /// steady channel the player sees new pieces at least once per target duration, read here once a second.
+    /// tvOS only: the source counts as quiet when the live edge has not grown for one step of it plus this (2.4 T111: was
+    /// the target duration plus this; with gaps of 5.3 s at 3 s that ended a healthy run). Read here once a second.
     static let CATCH_UP_QUIET_MARGIN_SEC: Double = 2
-    /// tvOS only (2.4 T110): the Dolby jump lands this far before the item's own live edge. Cautious and chosen, not
-    /// measured; device check 9 settles it. Closer is not safe to try first: a place 0 to 1 s before the edge lies inside
-    /// `CATCH_UP_END_EDGE_SEC`, where the faster speed is already ended. The edge moves only when a new piece comes, about
-    /// every 3 s, so the distance can shrink by that much right after the landing: 2 + 3.
-    static let JUMP_EDGE_OFFSET_SEC: Double = 5
+    /// tvOS only (2.4 T110): the Dolby jump lands at least this far before the item's own live edge (`jumpOffsetSec`).
+    /// Cautious and chosen, not measured; device check 9 settles it.
+    static let JUMP_MIN_EDGE_OFFSET_SEC: Double = 5
     /// tvOS only (2.4 T110): how often and how many times the landing is looked for, for the export's line.
     static let JUMP_LOOK_MS: Int64 = 250
     static let JUMP_LOOKS = 40
@@ -132,10 +141,31 @@ enum LiveTVGlassTuneInRules {
         bufferAheadSec < CATCH_UP_TARGET_SEC
     }
 
+    /// tvOS only (2.4 T111): one step of the live edge: the larger of the target duration and the growth seen in this open
+    /// (`LiveTVGlassEdgeWatch.stepSec`). nil while either is not known: then nothing starts and nothing jumps.
+    static func edgeStepSec(targetDurationSec: Double?, seenSec: Double?) -> Double? {
+        guard let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0, let seenSec else { return nil }
+        return max(targetDurationSec, seenSec)
+    }
+
+    /// tvOS only (2.4 T111): the distance to the live edge from which 1.05x may start.
+    static func catchUpStartEdgeSec(stepSec: Double) -> Double {
+        max(CATCH_UP_START_MIN_EDGE_SEC, CATCH_UP_END_EDGE_SEC + stepSec + CATCH_UP_START_ROOM_SEC)
+    }
+
+    /// tvOS only (2.4 T111; was 5 s for every channel): how far before the live edge the Dolby jump lands. The distance can
+    /// shrink by a whole step right after the landing, and then `CATCH_UP_END_EDGE_SEC` is still left.
+    static func jumpOffsetSec(stepSec: Double) -> Double {
+        max(JUMP_MIN_EDGE_OFFSET_SEC, CATCH_UP_END_EDGE_SEC + stepSec)
+    }
+
     /// tvOS only: false without an edge or a target duration (the other routes); the player's reserve decides there.
-    static func catchUpSourceIsQuiet(quietMs: Int64?, targetDurationSec: Double?) -> Bool {
-        guard let quietMs, let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0 else { return false }
-        return Double(quietMs) >= (targetDurationSec + CATCH_UP_QUIET_MARGIN_SEC) * 1_000
+    /// `seenStepSec` nil = not watched long enough, the target duration alone counts.
+    static func catchUpSourceIsQuiet(quietMs: Int64?, targetDurationSec: Double?, seenStepSec: Double?) -> Bool {
+        guard let quietMs, let stepSec = edgeStepSec(targetDurationSec: targetDurationSec, seenSec: seenStepSec ?? 0) else {
+            return false
+        }
+        return Double(quietMs) >= (stepSec + CATCH_UP_QUIET_MARGIN_SEC) * 1_000
     }
 
     /// tvOS only (2.4 T109): seconds from the playhead to the item's own live edge, both on the engine's session clock;
@@ -146,28 +176,31 @@ enum LiveTVGlassTuneInRules {
     }
 
     /// tvOS only (2.4 T109): why the distance ends a running 1.05x; nil = it may go on. It ends one look early, so the
-    /// playhead cannot pass `CATCH_UP_END_EDGE_SEC` between two looks.
-    static func catchUpEdgeStop(edgeDistanceSec: Double?) -> String? {
-        guard let edgeDistanceSec else { return "live edge unknown" }
+    /// playhead cannot pass `CATCH_UP_END_EDGE_SEC` between two looks. `unknownLooks`: how many looks in a row saw no edge.
+    static func catchUpEdgeStop(edgeDistanceSec: Double?, unknownLooks: Int) -> String? {
+        guard let edgeDistanceSec else { return unknownLooks > CATCH_UP_UNKNOWN_LOOKS ? "live edge unknown" : nil }
         let playedUntilNextLook = Double(CATCH_UP_SPEED) * Double(CATCH_UP_LOOK_MS) / 1_000
         return edgeDistanceSec - playedUntilNextLook < CATCH_UP_END_EDGE_SEC ? "near live edge" : nil
     }
 
     /// Why a PCM catch-up may not start now; nil = it may. Android's rule first, then those of tvOS.
     static func catchUpSpeedStartBlock(
-        bufferAheadSec: Int64, edgeDistanceSec: Double?, playerAheadMs: Int64, sourceQuiet: Bool
+        bufferAheadSec: Int64, edgeDistanceSec: Double?, stepSec: Double?, playerAheadMs: Int64, sourceQuiet: Bool
     ) -> String? {
         if !catchUpSpeedShouldStart(bufferAheadSec: bufferAheadSec) { return "under target" }
         guard let edgeDistanceSec else { return "live edge unknown" }
-        if edgeDistanceSec < CATCH_UP_START_EDGE_SEC { return "near live edge" }
+        guard let stepSec else { return "edge step unknown" }
+        if edgeDistanceSec < catchUpStartEdgeSec(stepSec: stepSec) { return "near live edge" }
         if sourceQuiet { return "source quiet" }
         return playerAheadMs < CATCH_UP_START_PLAYER_MS ? "player reserve low" : nil
     }
 
     /// tvOS only: why a running PCM catch-up must end before its target; nil = it may go on. The downloaded total cannot
     /// say it: it adds the hold-back, so it still read 8 s when the player had played everything.
-    static func catchUpSpeedStopReason(edgeDistanceSec: Double?, playerAheadMs: Int64, sourceQuiet: Bool) -> String? {
-        if let stop = catchUpEdgeStop(edgeDistanceSec: edgeDistanceSec) { return stop }
+    static func catchUpSpeedStopReason(
+        edgeDistanceSec: Double?, unknownLooks: Int, playerAheadMs: Int64, sourceQuiet: Bool
+    ) -> String? {
+        if let stop = catchUpEdgeStop(edgeDistanceSec: edgeDistanceSec, unknownLooks: unknownLooks) { return stop }
         if playerAheadMs < CATCH_UP_STOP_PLAYER_MS { return "player reserve low" }
         return sourceQuiet ? "source quiet" : nil
     }
@@ -178,23 +211,24 @@ enum LiveTVGlassTuneInRules {
     }
 
     /// tvOS only (2.4 T110; Android's `catchUpSeekTargetMs` counts from the buffered end): where the Dolby jump lands, on
-    /// the engine's session clock. nil without a readable edge and when it gains under `CATCH_UP_MIN_SEEK_GAIN_SEC`, so
-    /// it never goes backward.
-    static func jumpPlaceSec(positionSec: Double, liveEdgeSec: Double?) -> Double? {
-        guard let left = edgeDistanceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec),
-              left - JUMP_EDGE_OFFSET_SEC >= Double(CATCH_UP_MIN_SEEK_GAIN_SEC) else { return nil }
-        return positionSec + left - JUMP_EDGE_OFFSET_SEC
+    /// the engine's session clock. nil without a readable edge or step and when it gains under
+    /// `CATCH_UP_MIN_SEEK_GAIN_SEC`, so it never goes backward.
+    static func jumpPlaceSec(positionSec: Double, liveEdgeSec: Double?, stepSec: Double?) -> Double? {
+        guard let left = edgeDistanceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec), let stepSec else { return nil }
+        let gain = left - jumpOffsetSec(stepSec: stepSec)
+        return gain >= Double(CATCH_UP_MIN_SEEK_GAIN_SEC) ? positionSec + gain : nil
     }
 
     /// tvOS only (2.4 T110): why the Dolby jump may not go now; nil = it may.
     static func jumpBlock(
-        positionSec: Double, liveEdgeSec: Double?, seekable: Bool, viewerSpeed: Float, sourceQuiet: Bool
+        positionSec: Double, liveEdgeSec: Double?, stepSec: Double?, seekable: Bool, viewerSpeed: Float, sourceQuiet: Bool
     ) -> String? {
         if !seekable { return "not seekable" }
         if viewerSpeed != 1 { return "viewer speed" }
         if edgeDistanceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec) == nil { return "live edge unknown" }
+        if stepSec == nil { return "edge step unknown" }
         if sourceQuiet { return "source quiet" }
-        return jumpPlaceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec) == nil ? "under gain" : nil
+        return jumpPlaceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec, stepSec: stepSec) == nil ? "under gain" : nil
     }
 
     /// tvOS only (2.4 T110): what can have changed between the decision and the seek; asked right before the seek.
@@ -223,11 +257,12 @@ enum LiveTVGlassTuneInRules {
 
     /// 2.4 T110: the one line of a jump. `landed` nil = not seen, with `why`.
     static func jumpLine(
-        positionSec: Double, liveEdgeSec: Double?, targetDurationSec: Double?, askedSec: Double,
+        positionSec: Double, liveEdgeSec: Double?, targetDurationSec: Double?, stepSec: Double?, askedSec: Double,
         landed: (atSec: Double, edgeSec: Double?, tookMs: Int64)?, why: String
     ) -> String {
         func sec(_ value: Double?) -> String { value.map { String(format: "%.2fs", $0) } ?? "-" }
-        let head = "at=\(sec(positionSec)) edge=\(sec(liveEdgeSec)) td=\(sec(targetDurationSec)) asked=\(sec(askedSec))"
+        let head = "at=\(sec(positionSec)) edge=\(sec(liveEdgeSec)) td=\(sec(targetDurationSec)) step=\(sec(stepSec)) "
+            + "asked=\(sec(askedSec))"
         guard let landed else { return "\(head) landed=- why=\(why)" }
         let left = edgeDistanceSec(positionSec: landed.atSec, liveEdgeSec: landed.edgeSec)
         return "\(head) landed=\(sec(landed.atSec)) edgeThen=\(sec(landed.edgeSec)) leftThen=\(sec(left)) "
@@ -235,20 +270,27 @@ enum LiveTVGlassTuneInRules {
     }
 }
 
-/// tvOS only (2.4 T105): how long the live edge has not grown, asked once a second.
+/// tvOS only (2.4 T105): how long the live edge has not grown, and (2.4 T111) in what steps it grows; asked once a second.
 struct LiveTVGlassEdgeWatch {
     private static let GROWTH_SEC = 0.5
+    private static let LOOK_SEC = 1.0
     private var edgeSec: Double?
     private var grownAtMs: Int64 = 0
+    private var firstSeenAtMs: Int64 = 0
+    private var largestStepSec: Double = 0
 
     mutating func note(edgeSec new: Double?, nowMs: Int64) {
         guard let new, new.isFinite else { return }
         guard let old = edgeSec else {
             edgeSec = new
             grownAtMs = nowMs
+            firstSeenAtMs = nowMs
             return
         }
         if new >= old + Self.GROWTH_SEC {
+            // What a server sends at once as a channel opens is more than the time since the last piece, and no step.
+            let sinceGrowthSec = Double(nowMs - grownAtMs) / 1_000 + Self.LOOK_SEC
+            largestStepSec = max(largestStepSec, min(new - old, sinceGrowthSec))
             edgeSec = new
             grownAtMs = nowMs
         } else if new <= old - Self.GROWTH_SEC {
@@ -260,6 +302,12 @@ struct LiveTVGlassEdgeWatch {
     /// nil = no edge seen since the open.
     func quietMs(nowMs: Int64) -> Int64? {
         edgeSec == nil ? nil : max(0, nowMs - grownAtMs)
+    }
+
+    /// The largest step seen since the open; nil until the edge was watched for `CATCH_UP_EDGE_WATCH_MS`.
+    func stepSec(nowMs: Int64) -> Double? {
+        guard edgeSec != nil, nowMs - firstSeenAtMs >= LiveTVGlassTuneInRules.CATCH_UP_EDGE_WATCH_MS else { return nil }
+        return largestStepSec
     }
 }
 
@@ -276,6 +324,8 @@ final class LiveTVGlassTuneInRuntime {
     var catchUpSpeedOff = false
     /// 2.4 T105: the live edge since this device's last open.
     var edgeWatch = LiveTVGlassEdgeWatch()
+    /// 2.4 T111: looks in a row in which a running 1.05x saw no edge.
+    var unknownEdgeLooks = 0
     var fast = false
     /// The load generation the 1.05x catch-up started on (Android `fastPlayer`); another one runs at the viewer's speed.
     var fastLoadGeneration: UInt64?

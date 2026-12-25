@@ -78,6 +78,11 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
         return result
     }
 
+    /// The line `newest` drops first (2.4 T111): looks only at the few lines before it, not at all of them.
+    static func firstToDrop<Line>(_ lines: [Line], text: (Line) -> String) -> Int? {
+        lines.firstIndex { of(traceLine: text($0))?.outlivesOthers != true } ?? lines.indices.first
+    }
+
     /// The trace event for an engine line worth keeping; nil for the rest.
     static func event(engineLine line: String) -> String? {
         guard let kind = kind(engineLine: line) else { return nil }
