@@ -10,6 +10,11 @@ final class TestModeCenterTests: XCTestCase {
         var changed: (@Sendable (PlaybackDiagnosticExportServer.State) -> Void)?
     }
 
+    /// The centre's clock; it moves only when a test says so.
+    private final class Clock {
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+    }
+
     private var suiteName = ""
 
     override func tearDown() async throws {
@@ -17,18 +22,41 @@ final class TestModeCenterTests: XCTestCase {
     }
 
     private func makeCenter(
-        on: Bool = true, linkTimeout: TimeInterval = 20, server: ServerLog = ServerLog()
+        on: Bool = true, linkTimeout: TimeInterval = 20, server: ServerLog = ServerLog(), clock: Clock = Clock(),
+        retryDelay: TimeInterval = 0.01, checkInterval: TimeInterval = 60
     ) throws -> TestModeCenter {
         suiteName = "TestModeCenterTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        let center = TestModeCenter(defaults: defaults, linkTimeout: linkTimeout, serverRetryDelay: 0.01) { changed in
+        let center = makeCenter(
+            defaults: try suite(), linkTimeout: linkTimeout, server: server, clock: clock, retryDelay: retryDelay,
+            checkInterval: checkInterval
+        )
+        XCTAssertFalse(center.isOn, "Off by default")
+        if on { center.setOn(true) }
+        return center
+    }
+
+    /// Also the relaunched app: a new centre on the same stored values.
+    private func makeCenter(
+        defaults: UserDefaults, linkTimeout: TimeInterval = 20, server: ServerLog = ServerLog(), clock: Clock,
+        retryDelay: TimeInterval = 0.01, checkInterval: TimeInterval = 60
+    ) -> TestModeCenter {
+        TestModeCenter(
+            defaults: defaults, linkTimeout: linkTimeout, serverRetryDelay: retryDelay, now: { clock.now },
+            checkInterval: checkInterval
+        ) { changed in
             server.starts += 1
             server.changed = changed
             return { server.stops += 1 }
         }
-        XCTAssertFalse(center.isOn, "Off by default")
-        if on { center.setOn(true) }
-        return center
+    }
+
+    private func suite() throws -> UserDefaults {
+        try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    }
+
+    /// Up to 2 s; the assertion after it tells.
+    private func wait(until done: () -> Bool) async throws {
+        for _ in 0..<200 where !done() { try await Task.sleep(nanoseconds: 10_000_000) }
     }
 
     func testOffRecordsNothing() throws {
@@ -141,7 +169,9 @@ final class TestModeCenterTests: XCTestCase {
         XCTAssertFalse(center.linksBlocked)
     }
 
-    func testServerStopsInBackgroundAndRetriesThreeTimes() async throws {
+    // MARK: - Port
+
+    func testServerStopsInBackground() throws {
         let server = ServerLog()
         let center = try makeCenter(server: server)
         XCTAssertEqual(server.starts, 1)
@@ -151,13 +181,280 @@ final class TestModeCenterTests: XCTestCase {
         XCTAssertEqual(server.stops, 1)
         center.appBecameActive()
         XCTAssertEqual(server.starts, 2)
-        for expected in 3...5 {
+    }
+
+    func testServerTriesUntilItIsReady() async throws {
+        let server = ServerLog()
+        let center = try makeCenter(server: server)
+        for expected in 2...8 {
             server.changed?(.failed)
-            for _ in 0..<100 where server.starts < expected { try await Task.sleep(nanoseconds: 10_000_000) }
+            try await wait { server.starts >= expected }
             XCTAssertEqual(server.starts, expected)
+            XCTAssertEqual(server.stops, expected - 1, "The failed one is closed first")
         }
-        server.changed?(.failed)
+        server.changed?(.ready(try XCTUnwrap(URL(string: "http://127.0.0.1/state"))))
         try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(server.starts, 5, "Three retries, then it waits for the next time the app becomes active")
+        XCTAssertEqual(server.starts, 8)
+        server.changed?(.failed)
+        try await wait { server.starts >= 9 }
+        XCTAssertEqual(server.starts, 9, "Also when an open one fails later")
+        XCTAssertTrue(center.isOn)
+    }
+
+    func testServerPausesBetweenTriesInOneChain() async throws {
+        let server = ServerLog()
+        let center = try makeCenter(server: server, retryDelay: 0.4)
+        let first = server.changed
+        first?(.failed)
+        first?(.failed)
+        try await wait { server.stops >= 1 }
+        XCTAssertEqual(server.stops, 1)
+        XCTAssertEqual(server.starts, 1, "Not right away")
+        try await wait { server.starts >= 2 }
+        first?(.failed)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(server.starts, 2, "An old server's word starts nothing")
+        XCTAssertEqual(server.stops, 1)
+
+        server.changed?(.failed)
+        try await wait { server.stops >= 2 }
+        center.appBecameActive()
+        XCTAssertEqual(server.starts, 3, "The return does not wait for the pause")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(server.starts, 3, "And the pause it replaced starts nothing")
+    }
+
+    func testNoTryAfterSwitchOffOrInBackground() async throws {
+        let server = ServerLog()
+        let center = try makeCenter(server: server, retryDelay: 0.1)
+        server.changed?(.failed)
+        try await wait { server.stops >= 1 }
+        center.appEnteredBackground()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(server.starts, 1, "Background")
+        center.appBecameActive()
+        XCTAssertEqual(server.starts, 2)
+        server.changed?(.failed)
+        try await wait { server.stops >= 2 }
+        center.setOn(false)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(server.starts, 2, "Off")
+    }
+
+    // MARK: - 12 hours
+
+    func testSwitchReadsOffAfterTwelveHours() throws {
+        let clock = Clock()
+        let center = try makeCenter(clock: clock)
+        let defaults = try suite()
+        let start = clock.now
+        func isOn(after seconds: TimeInterval) -> Bool {
+            TestModeSwitch.isOn(in: defaults, now: start.addingTimeInterval(seconds))
+        }
+        XCTAssertTrue(center.isOn)
+        XCTAssertTrue(isOn(after: 0))
+        XCTAssertTrue(isOn(after: 12 * 3600 - 1))
+        XCTAssertFalse(isOn(after: 12 * 3600))
+        XCTAssertFalse(isOn(after: -1), "A clock before the start")
+        defaults.removeObject(forKey: TestModeSwitch.sinceKey)
+        XCTAssertFalse(isOn(after: 1), "No stored time")
+        defaults.set(start.timeIntervalSince1970, forKey: TestModeSwitch.sinceKey)
+        defaults.set(false, forKey: TestModeSwitch.key)
+        XCTAssertFalse(isOn(after: 1))
+    }
+
+    func testOnlyTheSwitchStoresTheTime() throws {
+        let clock = Clock()
+        let center = try makeCenter(clock: clock)
+        let defaults = try suite()
+        let start = clock.now.timeIntervalSince1970
+        func since() -> Double? { defaults.object(forKey: TestModeSwitch.sinceKey) as? Double }
+        XCTAssertEqual(since(), start)
+        clock.now.addTimeInterval(3600)
+        center.setOn(true)
+        let request = try XCTUnwrap(center.begin(.recordings, profileID: "1"))
+        center.handOver(request.id)
+        center.finish(request.id, .ok)
+        center.appEnteredBackground()
+        center.appBecameActive()
+        XCTAssertEqual(since(), start)
+        let relaunched = makeCenter(defaults: defaults, clock: clock)
+        XCTAssertTrue(relaunched.isOn)
+        relaunched.appBecameActive()
+        XCTAssertEqual(since(), start)
+
+        relaunched.setOn(false)
+        XCTAssertNil(since())
+        relaunched.setOn(true)
+        XCTAssertEqual(since(), start + 3600)
+        clock.now.addTimeInterval(12 * 3600 - 1)
+        XCTAssertTrue(TestModeSwitch.isOn(in: defaults, now: clock.now), "Off and on: 12 new hours")
+    }
+
+    func testLaunchAfterTwelveHoursStaysOff() throws {
+        let clock = Clock(), server = ServerLog()
+        _ = try makeCenter(clock: clock)
+        let defaults = try suite()
+        let start = clock.now
+        clock.now.addTimeInterval(12 * 3600)
+        let relaunched = makeCenter(defaults: defaults, server: server, clock: clock)
+        XCTAssertFalse(relaunched.isOn)
+        relaunched.appBecameActive()
+        XCTAssertEqual(server.starts, 0)
+        clock.now = start.addingTimeInterval(1)
+        XCTAssertFalse(makeCenter(defaults: defaults, clock: clock).isOn, "Setting the clock back does not revive it")
+    }
+
+    func testReturnAfterTwelveHoursStaysOff() throws {
+        let clock = Clock(), server = ServerLog()
+        let center = try makeCenter(server: server, clock: clock)
+        center.appEnteredBackground()
+        clock.now.addTimeInterval(12 * 3600)
+        center.appBecameActive()
+        XCTAssertFalse(center.isOn)
+        XCTAssertEqual(server.starts, 1)
+        XCTAssertEqual(server.stops, 1)
+    }
+
+    func testTurnsItselfOffInFront() async throws {
+        let clock = Clock(), server = ServerLog()
+        let center = try makeCenter(server: server, clock: clock, checkInterval: 0.05)
+        center.appBecameActive()
+        center.report(TestModeFocus("guide.row", 1), owner: UUID())
+        center.report(.live)
+        let request = try XCTUnwrap(center.begin(.recordings, profileID: "1"))
+        center.handOver(request.id)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(center.isOn, "Not before its time")
+        clock.now.addTimeInterval(12 * 3600)
+        try await wait { !center.isOn }
+        XCTAssertFalse(center.isOn)
+        XCTAssertNil(center.focus)
+        XCTAssertEqual(center.screen, .other)
+        XCTAssertNil(center.pending)
+        XCTAssertNil(center.link)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(server.starts, 1)
+        XCTAssertEqual(server.stops, 1)
+    }
+
+    func testTurnsItselfOffWhenTheClockIsSetBack() async throws {
+        let clock = Clock(), server = ServerLog()
+        let center = try makeCenter(server: server, clock: clock, checkInterval: 0.05)
+        clock.now.addTimeInterval(-60)
+        try await wait { !center.isOn }
+        XCTAssertFalse(center.isOn)
+        XCTAssertEqual(server.stops, 1)
+    }
+
+    func testNothingActsAfterTwelveHoursBeforeTheWatchLooks() throws {
+        let clock = Clock()
+        let center = try makeCenter(clock: clock)
+        center.report(.live)
+        let request = try XCTUnwrap(center.begin(.play(channel: "One"), profileID: "1"))
+        center.handOver(request.id)
+        let seq = center.seq
+        clock.now.addTimeInterval(12 * 3600)
+        XCTAssertTrue(center.isOn, "The watch has not looked yet")
+        XCTAssertNil(center.waiting(for: "1", [.play]))
+        XCTAssertNil(center.take(for: "1", [.play]))
+        XCTAssertFalse(center.isCurrent(request.id))
+        XCTAssertFalse(center.mayOpen(request.id, on: .live, profileID: "1"))
+        XCTAssertNil(center.begin(.recordings, profileID: "1"))
+        center.refuse(.play, .gate)
+        center.finish(request.id, .ok)
+        center.report(TestModeFocus("guide.row", 1), owner: UUID())
+        center.report(.home)
+        center.block(UUID())
+        XCTAssertEqual(center.seq, seq)
+        XCTAssertEqual(center.link, .init(kind: .play, result: .pending))
+        XCTAssertNil(center.focus)
+        XCTAssertEqual(center.screen, .live)
+        XCTAssertFalse(center.linksBlocked)
+        var abandoned = false
+        center.onAbandon(request.id) { abandoned = true }
+        center.expireIfDue()
+        XCTAssertFalse(abandoned, "Not taken after the end")
+        XCTAssertFalse(center.isOn)
+        XCTAssertNil(center.pending)
+    }
+
+    func testTheEndStopsARunningRequest() throws {
+        let clock = Clock()
+        let center = try makeCenter(clock: clock)
+        let request = try XCTUnwrap(center.begin(.play(channel: "One"), profileID: "1"))
+        var abandoned = false
+        center.onAbandon(request.id) { abandoned = true }
+        clock.now.addTimeInterval(12 * 3600)
+        center.expireIfDue()
+        XCTAssertTrue(abandoned)
+        XCTAssertFalse(center.isOn)
+    }
+
+    // MARK: - Opening
+
+    func testMayOpen() throws {
+        let center = try makeCenter()
+        center.report(.live)
+        let first = try XCTUnwrap(center.begin(.play(channel: "One"), profileID: "1"))
+        XCTAssertTrue(center.mayOpen(first.id, on: .live, profileID: "1"))
+        XCTAssertFalse(center.mayOpen(first.id, on: .live, profileID: "2"), "Another profile")
+        XCTAssertFalse(center.mayOpen(first.id, on: .live, profileID: nil))
+        XCTAssertFalse(center.mayOpen(first.id, on: .settings, profileID: "1"), "Another screen")
+        center.report(.profiles)
+        XCTAssertFalse(center.mayOpen(first.id, on: .live, profileID: "1"), "The chooser is up")
+        center.report(.live)
+        let token = UUID()
+        center.block(token)
+        XCTAssertFalse(center.mayOpen(first.id, on: .live, profileID: "1"), "A PIN dialog is up")
+        center.unblock(token)
+        XCTAssertTrue(center.mayOpen(first.id, on: .live, profileID: "1"))
+        let second = try XCTUnwrap(center.begin(.play(channel: "Two"), profileID: "1"))
+        XCTAssertFalse(center.mayOpen(first.id, on: .live, profileID: "1"), "Replaced")
+        XCTAssertTrue(center.mayOpen(second.id, on: .live, profileID: "1"))
+        center.appEnteredBackground()
+        XCTAssertFalse(center.mayOpen(second.id, on: .live, profileID: "1"), "Ended by the background")
+        let third = try XCTUnwrap(center.begin(.play(channel: "Three"), profileID: "1"))
+        XCTAssertFalse(center.mayOpen(third.id, on: .live, profileID: "1"), "In the background")
+        center.appBecameActive()
+        XCTAssertTrue(center.mayOpen(third.id, on: .live, profileID: "1"))
+    }
+
+    /// The root's chooser (`endCurrent`) and the background end a request that is handed over or already taken.
+    func testChooserAndBackgroundEndTheRequest() throws {
+        let endings: [(String, (TestModeCenter) -> Void)] = [
+            ("endCurrent", { $0.endCurrent(.gate) }), ("background", { $0.appEnteredBackground() }),
+        ]
+        for (name, endIt) in endings {
+            for taken in [false, true] {
+                let center = try makeCenter()
+                let request = try XCTUnwrap(center.begin(.play(channel: "One"), profileID: "1"))
+                center.handOver(request.id)
+                if taken { XCTAssertEqual(center.take(for: "1", [.play]), request) }
+                var abandoned = 0
+                center.onAbandon(request.id) { abandoned += 1 }
+                endIt(center)
+                XCTAssertEqual(abandoned, 1, name)
+                XCTAssertEqual(center.link, .init(kind: .play, result: .gate), name)
+                XCTAssertFalse(center.isCurrent(request.id), name)
+                XCTAssertNil(center.take(for: "1", [.play]), name)
+                let seq = center.seq
+                endIt(center)
+                XCTAssertEqual(center.seq, seq, "\(name): nothing left to end")
+                try suite().removePersistentDomain(forName: suiteName)
+            }
+        }
+    }
+
+    func testChooserAndBackgroundDoNothingWithTheModeOff() throws {
+        let server = ServerLog()
+        let center = try makeCenter(on: false, server: server)
+        center.endCurrent(.gate)
+        center.appEnteredBackground()
+        XCTAssertNil(center.link)
+        XCTAssertEqual(center.seq, 0)
+        XCTAssertEqual(server.stops, 0)
+        center.setOn(true)
+        XCTAssertEqual(server.starts, 1, "No background was kept from before")
     }
 }

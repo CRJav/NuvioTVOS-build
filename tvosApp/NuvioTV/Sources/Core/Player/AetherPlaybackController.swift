@@ -6411,6 +6411,22 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         )
     }
 
+    /// 2.4 T100: true while a picture that is not moving is the player's own doing, its seek after an item change
+    /// included (`LiveTVGlassEnginePause.standsStillByItself`). Asked by the glass live player only. Read-only.
+    func liveTVGlassStandsStillByItself() -> Bool {
+        observeLiveTVGlassPlayerStops()
+        let item = engine.currentAVPlayer?.currentItem
+        let enginePaused = engine.state == .paused
+        // Without an AVPlayer (the engine's own player) a paused engine stays the viewer's pause, as before.
+        guard !enginePaused || engine.currentAVPlayer != nil else { return false }
+        return liveTVGlassPlayerStops.standsStillByItself(
+            enginePaused: enginePaused,
+            appWantsPlay: diagnosticPlayIntent == "play",
+            item: item,
+            itemReady: item?.status == .readyToPlay
+        )
+    }
+
     /// 2.4 T95: how old the engine's telemetry is; nil without one. Read-only.
     func liveTVGlassTelemetryAgeMs(nowMs: Int64) -> Int64? {
         liveTVGlassTelemetryAtMs.map { max(0, nowMs - $0) }

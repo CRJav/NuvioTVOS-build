@@ -1346,6 +1346,9 @@ struct ContentView: View {
         cardMenuMeta = nil
         continueWatchingMenuItem = nil
         profileChooserReturn = nil // 2.4 T56
+        // 2.4 T103: a test link must not open anything over the chooser. With Test Mode off neither does anything.
+        testLinkAfterPlayer = nil
+        TestModeCenter.shared.endCurrent(.gate)
         withAnimation(.easeInOut(duration: 0.28)) {
             activeScreen = .profileSelection
         }
@@ -1683,6 +1686,8 @@ struct ContentView: View {
     /// Why a test link may not run now; nil when it may. Nothing on screen has changed yet.
     private func testLinkRefusal(_ link: TestModeLink) -> TestModeResult? {
         if let refusal = TestModeRules.screenRefusal(
+            // `applicationState`, not `scenePhase`, which is stale in the delayed closures that call this.
+            inFront: backgroundedAt == nil && UIApplication.shared.applicationState == .active,
             settled: liveTVReminderScreenSettled,
             pinEntryVisible: profileViewModel.isPinEntryVisible,
             linksBlocked: TestModeCenter.shared.linksBlocked,

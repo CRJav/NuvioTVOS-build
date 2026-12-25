@@ -4,11 +4,27 @@ import UIKit
 
 /// Settings > Advanced > Diagnostics > Test Mode. One value for the whole Apple TV in the standard defaults: not in
 /// `SettingsKey.all`, so it is never copied into a profile, synced or cleared by Reset Settings.
+/// Off by itself 12 hours after it was turned on (review 17, 4).
 enum TestModeSwitch {
     static let key = "nuvio.tv.testMode"
+    /// When it was turned on (`timeIntervalSince1970`).
+    static let sinceKey = "nuvio.tv.testModeSince"
+    static let lifetime: TimeInterval = 12 * 3600
 
     /// Off when nothing is stored. Safe on any thread.
-    static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
+    static var isOn: Bool { isOn(in: .standard, now: Date()) }
+
+    static func isOn(in defaults: UserDefaults, now: Date) -> Bool {
+        timeLeft(in: defaults, now: now) != nil
+    }
+
+    /// nil when off: also without a stored time, or with a clock before it. With the mode off this is one read.
+    static func timeLeft(in defaults: UserDefaults, now: Date) -> TimeInterval? {
+        guard defaults.bool(forKey: key), let since = defaults.object(forKey: sinceKey) as? Double else { return nil }
+        let age = now.timeIntervalSince1970 - since
+        guard age >= 0, age < lifetime else { return nil }
+        return lifetime - age
+    }
 }
 
 /// The engine's last `avioFetchedMB`, noted on engine threads by `LiveTVGlassLiveTrace`.
@@ -94,38 +110,69 @@ final class TestModeCenter: ObservableObject {
     private let defaults: UserDefaults
     private let linkTimeout: TimeInterval
     private let serverRetryDelay: TimeInterval
+    private let now: () -> Date
+    private let checkInterval: TimeInterval
     private let startServer: ServerStart?
     private var stopServer: (@MainActor () -> Void)?
+    /// New at every open and close: an older server's word or an older pause does nothing, so there is one listener
+    /// and one chain of tries.
     private var serverToken = UUID()
-    private var serverRetries = 0
     private var inBackground = false
+    /// Turns the mode off at its time while the app is in front.
+    private var expiryWatch: Task<Void, Never>?
 
     init(
         defaults: UserDefaults = .standard,
         linkTimeout: TimeInterval = 20,
-        serverRetryDelay: TimeInterval = 1,
+        serverRetryDelay: TimeInterval = 2, // was 1, three times
+        now: @escaping () -> Date = Date.init,
+        checkInterval: TimeInterval = 60,
         startServer: ServerStart? = nil
     ) {
         self.defaults = defaults
         self.linkTimeout = linkTimeout
         self.serverRetryDelay = serverRetryDelay
+        self.now = now
+        self.checkInterval = checkInterval
         self.startServer = startServer
-        isOn = defaults.bool(forKey: TestModeSwitch.key)
+        let live = TestModeSwitch.isOn(in: defaults, now: now())
+        isOn = live
+        // Over: stored as off, so a later clock change cannot bring it back.
+        if !live, defaults.bool(forKey: TestModeSwitch.key) { defaults.set(false, forKey: TestModeSwitch.key) }
     }
 
     // MARK: - Switch
 
+    /// `isOn` and its 12 hours are not over: what every guard asks, as `isOn` itself changes only when someone looks.
+    private var isLive: Bool { isOn && TestModeSwitch.isOn(in: defaults, now: now()) }
+
+    /// Only this stores the time: no link, relaunch or return makes the 12 hours longer.
     func setOn(_ on: Bool) {
+        expireIfDue()
         guard on != isOn else { return }
-        defaults.set(on, forKey: TestModeSwitch.key)
-        if on {
-            isOn = true
-            serverRetries = 0
-            openServer()
+        guard on else {
+            turnOff()
             return
         }
+        defaults.set(now().timeIntervalSince1970, forKey: TestModeSwitch.sinceKey)
+        defaults.set(true, forKey: TestModeSwitch.key)
+        isOn = true
+        openServer()
+        startExpiryWatch()
+    }
+
+    /// Turns the mode off when its 12 hours are over or the clock was set back before its start.
+    func expireIfDue() {
+        guard isOn, !TestModeSwitch.isOn(in: defaults, now: now()) else { return }
+        turnOff()
+    }
+
+    private func turnOff() {
+        defaults.set(false, forKey: TestModeSwitch.key)
+        defaults.removeObject(forKey: TestModeSwitch.sinceKey)
         if let current { end(current, .failed) }
         isOn = false
+        stopExpiryWatch()
         closeServer()
         inBackground = false
         link = nil
@@ -138,23 +185,51 @@ final class TestModeCenter: ObservableObject {
     }
 
     func appBecameActive() {
+        expireIfDue()
         guard isOn else { return }
         inBackground = false
-        serverRetries = 0
         openServer()
+        startExpiryWatch()
     }
 
+    /// A running link ends here: on return the screens come before the root's profile chooser (review 17, 1).
     func appEnteredBackground() {
         guard isOn else { return }
         inBackground = true
+        if let current { end(current, .gate) }
+        stopExpiryWatch()
         closeServer()
+    }
+
+    /// One watch at a time. It looks at least every `checkInterval`, as a clock change moves the end.
+    private func startExpiryWatch() {
+        guard isOn, !inBackground, expiryWatch == nil else { return }
+        expiryWatch = Task { [weak self] in
+            while let wait = self?.expiryWait() {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.expireIfDue()
+            }
+        }
+    }
+
+    /// nil when the mode is off; never 0, so the watch cannot spin.
+    private func expiryWait() -> TimeInterval? {
+        guard isOn else { return nil }
+        let left = TestModeSwitch.timeLeft(in: defaults, now: now()) ?? 0
+        return max(0.05, min(left, checkInterval))
+    }
+
+    private func stopExpiryWatch() {
+        expiryWatch?.cancel()
+        expiryWatch = nil
     }
 
     // MARK: - Links
 
     /// A link refused before it began; it still replaces one in progress.
     func refuse(_ kind: TestModeLink.Kind?, _ result: TestModeResult) {
-        guard isOn else { return }
+        guard isLive else { return }
         if let current { end(current, .replaced) }
         record(kind, result)
     }
@@ -162,7 +237,7 @@ final class TestModeCenter: ObservableObject {
     /// The link is accepted: `pending` until a `finish` or the time limit, after which nothing of it may act.
     @discardableResult
     func begin(_ link: TestModeLink, profileID: String) -> Request? {
-        guard isOn else { return nil }
+        guard isLive else { return nil }
         if let current { end(current, .replaced) }
         let request = Request(id: UUID(), link: link, profileID: profileID)
         current = request
@@ -177,18 +252,31 @@ final class TestModeCenter: ObservableObject {
     }
 
     func isCurrent(_ id: UUID) -> Bool {
-        isOn && current?.id == id
+        isLive && current?.id == id
+    }
+
+    /// Asked right before something opens. All of it is read here and now: the caller may be a captured copy of a
+    /// screen that is gone, whose own values are old.
+    func mayOpen(_ id: UUID, on screen: TestModeState.Screen, profileID: String?) -> Bool {
+        isCurrent(id) && !inBackground && !linksBlocked && self.screen == screen
+            && current?.profileID == profileID ?? ""
+    }
+
+    /// Ends the running request, also one handed over or taken; nothing when there is none.
+    func endCurrent(_ result: TestModeResult) {
+        guard isLive, let current else { return }
+        end(current, result)
     }
 
     /// The root is done: the screen the link is for may take it.
     func handOver(_ id: UUID) {
-        guard isOn, let current, current.id == id else { return }
+        guard isLive, let current, current.id == id else { return }
         pending = current
     }
 
     /// The handed-over request, when it is for this profile and one of `kinds`.
     func waiting(for profileID: String?, _ kinds: Set<TestModeLink.Kind>) -> Request? {
-        guard isOn, let pending, pending.id == current?.id, pending.profileID == profileID ?? "",
+        guard isLive, let pending, pending.id == current?.id, pending.profileID == profileID ?? "",
               kinds.contains(pending.link.kind) else { return nil }
         return pending
     }
@@ -208,7 +296,7 @@ final class TestModeCenter: ObservableObject {
 
     /// Ignores a request that is no longer the current one.
     func finish(_ id: UUID, _ result: TestModeResult) {
-        guard isOn, let current, current.id == id else { return }
+        guard isLive, let current, current.id == id else { return }
         end(current, result)
     }
 
@@ -233,7 +321,7 @@ final class TestModeCenter: ObservableObject {
     var linksBlocked: Bool { !blocks.isEmpty }
 
     func block(_ token: UUID) {
-        guard isOn else { return }
+        guard isLive else { return }
         blocks.insert(token)
     }
 
@@ -245,7 +333,7 @@ final class TestModeCenter: ObservableObject {
 
     /// A name makes `owner` the reporter; nil clears it only from the current reporter, whatever order two views report in.
     func report(_ focus: TestModeFocus?, owner: UUID) {
-        guard isOn else { return }
+        guard isLive else { return }
         if let focus {
             focusOwner = owner
             self.focus = focus
@@ -256,12 +344,12 @@ final class TestModeCenter: ObservableObject {
     }
 
     func report(_ screen: TestModeState.Screen) {
-        guard isOn else { return }
+        guard isLive else { return }
         self.screen = screen
     }
 
     func attach(_ player: any TestModePlayer) {
-        guard isOn else { return }
+        guard isLive else { return }
         self.player = player
     }
 
@@ -340,22 +428,29 @@ final class TestModeCenter: ObservableObject {
     private func serverChanged(_ state: PlaybackDiagnosticExportServer.State, token: UUID) {
         guard token == serverToken else { return }
         switch state {
-        case .ready:
-            serverRetries = 0
         case .failed:
+            // Again after a pause, without end: the network may come later (review 17, 3).
             closeServer()
-            guard serverRetries < 3 else { return }
-            serverRetries += 1
             let retryToken = serverToken
             let nanoseconds = UInt64(serverRetryDelay * 1_000_000_000)
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: nanoseconds)
                 guard let self, self.serverToken == retryToken else { return }
+                self.expireIfDue()
                 self.openServer()
             }
-        case .starting, .stopped:
+        case .starting, .ready, .stopped:
             break
         }
+    }
+
+    /// nil once the 12 hours are over.
+    private func stateLine() -> String? {
+        guard isLive else {
+            expireIfDue()
+            return nil
+        }
+        return state().line
     }
 
     private func startStateServer(
@@ -364,7 +459,7 @@ final class TestModeCenter: ObservableObject {
         let server = PlaybackDiagnosticExportServer()
         server.start(port: Self.port, path: Self.path, text: { [weak self] reply in
             Task { @MainActor [weak self] in
-                reply(Data(((self?.state().line ?? "") + "\n").utf8))
+                reply(Data(((self?.stateLine() ?? "") + "\n").utf8))
             }
         }, changed: changed)
         return { server.stop() }

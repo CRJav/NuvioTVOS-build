@@ -297,7 +297,7 @@ Fixed bounds inside the engine that a log line or a bug report can run into. Non
 
 ### Live reconnects
 
-**Overlap check** (`LivePacketReplayGuard`). After a reconnect a live origin can send packets a second time. Possible repeats are held until later packets settle it. Quarantine is bounded to 96 MiB and 10,000 packets, on both the native and the software path. Past either bound the check gives up on that overlap. It compares source packets, so bridged audio is covered like copied audio on the native path; an overlap that does not complete goes on with every packet there, where copied audio reopens the source. With bridged audio it looks only in the 512 packets after the reader went on over a new connection, for at most 8 s from the first held packet; a check that ran into that limit is not started again in the same producer. The limit is applied as packets arrive, so while the source sends nothing the held packets wait with it. Audio from a demuxer of its own is not checked.
+**Overlap check** (`LivePacketReplayGuard`). After a reconnect a live origin can send packets a second time. Possible repeats are held until later packets settle it. Quarantine is bounded to 96 MiB and 10,000 packets, on both the native and the software path. Past either bound the check gives up on that overlap.
 
 **Prefetch** (`HLSLiveIngestReader.maxConcurrentSegmentFetches`). Live HLS ingest keeps up to 4 segments in flight and passes them on in playlist order. A limit on requests to the origin lowers that number, never below one.
 

@@ -12,8 +12,10 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
     case consumer = "eng-65"
     case itemEnd = "eng-end"
     case timeStep = "eng-step"
+    /// 2.4 T104: the engine got a standing picture going again, or changed the item for a new playlist.
+    case standstill = "eng-stand"
 
-    /// Places in the trace, 58 together. `still` holds two whole stops.
+    /// Places in the trace, 66 together. `still` holds two whole stops.
     var maximumKept: Int {
         switch self {
         case .still: return 2 * LiveTVGlassStillWatch.maximumLinesPerStop
@@ -22,6 +24,7 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
         case .consumer: return 6
         case .itemEnd: return 4
         case .timeStep: return 3
+        case .standstill: return 8
         }
     }
 
@@ -76,6 +79,7 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
             return Int(ms) >= SLOW_READ_MIN_MS ? .slowRead : nil
         }
         if line.contains("[DISCONTINUITY]") { return .timeStep }
+        if line.contains("] standstill: ") || line.contains("] live playlist timing changed; ") { return .standstill }
         if line.contains(" didPlayToEndTime") { return .itemEnd }
         if line.contains("] #446 ") { return line.contains("placement audit") ? nil : .window }
         // `ledger` is one line per piece of a film or recording.

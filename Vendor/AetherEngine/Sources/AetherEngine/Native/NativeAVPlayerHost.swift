@@ -370,6 +370,7 @@ final class NativeAVPlayerHost {
     /// same window, and there the rebuild resumed at 12.00 s once that load had returned. See
     /// `mountHoldsClock`.
     private var mountSeekPending = false
+    var isMountSeekPending: Bool { mountSeekPending }
 
     // MARK: - Output
 
@@ -2081,6 +2082,13 @@ final class NativeAVPlayerHost {
             category: .engine
         )
         avPlayer.playImmediately(atRate: rate)
+    }
+
+    /// Nuvio host patch: `LiveStandstillStep` asks AVPlayer to play from what it holds, below the AE#1168
+    /// target. The caller has checked the state; the intent is not touched.
+    func resumeStandingLive() {
+        // #436: the session's speed lives in `defaultRate`, as above.
+        avPlayer.playImmediately(atRate: avPlayer.defaultRate != 0 ? avPlayer.defaultRate : 1.0)
     }
 
     /// Spend the AE#440 one-shot if this transport status is the join holding on buffered media. Also

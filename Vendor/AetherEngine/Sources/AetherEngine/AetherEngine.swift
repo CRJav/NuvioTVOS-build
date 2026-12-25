@@ -3276,6 +3276,9 @@ public final class AetherEngine: ObservableObject {
     /// the UI shows "at live edge" while drifting, and DVR scrubs seek against a stale edge.
     var liveWindowTimerTask: Task<Void, Never>?
 
+    /// Nuvio host patch: the look that gets a standing live picture going again. See `LiveStandstillStep`.
+    var liveStandstillTask: Task<Void, Never>?
+
     /// Source PTS of the rendered frame. Equals currentTime in steady state; holds the on-screen frame while a
     /// seek is in flight or the loopback rebuffers (issue #49). Use for subtitle overlay and side-demuxer re-arm.
     /// On SW it is the raw synchronizer clock in the source axis: equal to currentTime for zero-based sources,
@@ -4394,8 +4397,8 @@ public final class AetherEngine: ObservableObject {
     /// fixed, so it rejoins at the place the viewer held rather than at the edge.
     ///
     /// If the source is still down, the honest state is the one the viewer is already in, waiting, with
-    /// the picture on the last frame it had. A poll every few seconds is what turns the source coming
-    /// back into a resumed session; it stops with the session, and it is the only thing running,
+    /// the picture on the last frame it had. A poll (`LiveEdgePolicy.outageResumeSwaps`) is what turns the
+    /// source coming back into a resumed session; it stops with the session, and it is the only thing running,
     /// because an item under an ENDLIST generates no events of its own.
     ///
     /// - Returns: true when this was such a session, i.e. the caller must not publish `.ended`.
@@ -4446,15 +4449,25 @@ public final class AetherEngine: ObservableObject {
             + "(this is not an end)",
             category: .engine)
         liveOutageResumeWatcher = Task { @MainActor [weak self] in
+            var fullLookFrom = DispatchTime.now()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(Self.liveOutageResumePollSeconds * 1_000_000_000))
+                let wait = LiveEdgePolicy.outageResumeNextLookSeconds(
+                    sinceFullLook: NativeAVPlayerHost.secondsSince(fullLookFrom))
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 guard let self, let session = self.nativeVideoSession,
                       session.liveOutageEndlistActive else { return }
-                if session.liveOutageProductionResumed {
+                let sinceFullLook = NativeAVPlayerHost.secondsSince(fullLookFrom)
+                let held = self.currentTime
+                if LiveEdgePolicy.outageResumeSwaps(
+                    productionResumed: session.liveOutageProductionResumed,
+                    aheadSeconds: self.residentLiveRangeSessionSeconds().map { $0.upperBound - held },
+                    targetDuration: self.liveTargetDurationSeconds,
+                    sinceFullLook: sinceFullLook) {
                     self.liveOutageResumeWatcher = nil
                     self.handleLiveOutageWindowExhausted()
                     return
                 }
+                if sinceFullLook >= LiveEdgePolicy.outageResumeFullLookSeconds { fullLookFrom = .now() }
             }
         }
         return true
@@ -4480,10 +4493,6 @@ public final class AetherEngine: ObservableObject {
             + "can observe the source cutting again; the session is the host's to retune",
             category: .engine)
     }
-
-    /// AE#446 round 2: how often the outage watcher above asks whether the source is back. A source
-    /// that returns is not urgent to the frame, and the item is parked either way.
-    nonisolated static let liveOutageResumePollSeconds: Double = 3.0
 
     /// - Parameter liveRejoinOverride: AE#446: where to rejoin when the caller knows the position and
     ///   `LiveReloadPolicy.recoveryRejoinPosition` cannot. A window closed with ENDLIST is a finite asset
@@ -10931,6 +10940,8 @@ resumeOverride: selection.resumePosition,
 
         liveWindowTimerTask?.cancel()
         liveWindowTimerTask = nil
+        liveStandstillTask?.cancel()
+        liveStandstillTask = nil
 
         cancelSidecarTask()
         stopSubtitleDrainer(reason: .sessionStopped)   // #112 rework: both channels

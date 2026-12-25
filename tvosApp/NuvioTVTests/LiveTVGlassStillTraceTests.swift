@@ -38,6 +38,11 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
             "eng-step live seg-16 finalized: start=31.481s dur=2.002s sound=31.415..33.299s [DISCONTINUITY]"
         )
         XCTAssertNil(Detail.event(engineLine: step))
+        // 2.4 T104: whole, or the export could not show what the player held.
+        let stand = "standstill: resume after 1.0s item=1234 at=12345.6s held=2.1s cut=12.2s td=3 waiting=1 fetched=12"
+        XCTAssertEqual(Detail.event(engineLine: "[AetherEngine] " + stand), "eng-stand " + stand)
+        XCTAssertNotNil(Detail.event(
+            engineLine: "[AetherEngine] live playlist timing changed; replacing item at 153.40s, the place it held (new playlist URL)"))
         XCTAssertNil(Detail.event(engineLine: "[AetherEngine] memprobe t=30s physFP=540MB"))
     }
 
@@ -61,7 +66,7 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         for kind in Detail.allCases {
             XCTAssertEqual(kept.filter { Detail.of(traceLine: $0) == kind }.count, kind.maximumKept)
         }
-        XCTAssertEqual(kept.count - opens.count, 58)
+        XCTAssertEqual(kept.count - opens.count, 66)
         XCTAssertEqual(kept.last, ring.last)
     }
 

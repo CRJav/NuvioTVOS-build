@@ -1939,6 +1939,7 @@ extension AetherEngine {
             }
             .store(in: &nativeCancellables)
         startLiveWindowTimer(host: host)
+        startLiveStandstillWatch(host: host)
         // AE#515: the same parse `loadRemoteHLS` mirrors, read here as an upgrade only. This route has a
         // probe, so `sourceVideoFormat` is already answered and `videoFormat` is the clamped label; what
         // the item adds is the one thing the clamp cannot know on a platform without a capability table,

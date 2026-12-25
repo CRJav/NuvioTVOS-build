@@ -23,21 +23,21 @@ the public-API contract.
 
 ### Fixed
 
-- **A live source that repeats itself after a reconnect is played once with bridged audio too (#715 and
-  #747 follow-up, Nuvio host patch).** The overlap check left bridged audio out because a bridge runs on
-  a clock of its own. It compares source packets, though, before the bridge is fed: a repeated packet
-  never reaches the bridge, whose sample clock goes on into the first new one. A channel whose sound is
-  re-encoded (HE-AAC in MPEG-TS) therefore played the resent stretch, about 27 s, a second time. The
-  match rule is the one copied audio has. Where copied audio reopens the source because a confirmed
-  overlap broke off, bridged audio hands every packet to the ordinary rebase, as before, and an engine
-  reopen with bridged audio still starts the history over. Side audio stays excluded.
-  With bridged audio the check runs only just after the reader went on over a new connection
-  (`AVIOReader.liveConnectionsContinued`, which also counts a connection the source closed itself), and
-  holds packets for at most 8 s: a slate that loops, or sound that does not come back, no longer keeps
-  the picture from the output, and an ordinary seam holds no damaged picture. A check that ran into the
-  limit is not started again in the same producer. Every connection counts, also when several short ones
-  follow each other before the first is read.
-  `LiveSourceReplayTests`, `LiveStreamRefusalRetryTests`.
+- **A live picture that stands still although enough is cut ahead goes on by itself (Nuvio host patch).**
+  Seen in the field after a source gap: 12 to 18 s were cut above the playhead, AVPlayer held 2.1 s and did
+  not move for 10 s, below the 2.5 s its host had set in `liveRebufferResumeSeconds` and with no closed
+  window for the outage watcher. The engine now looks every 0.5 s on a loopback live session. After 1 s in
+  that state it plays from what AVPlayer holds (1.5 s or more); 1 s later, or after 2.5 s when nothing could
+  be resumed, it swaps the item at the place held. Each step runs once per stop and item, a swap only with
+  the holdback plus 1 s cut ahead, not within 5 s of another item change and at most every 20 s. Never
+  during a pause, a seek, picture in picture, in the background or while the outage watcher owns the swap.
+  The `standstill:` log line names the step and what was held. `LiveStandstillStepTests`.
+- **A live session goes on sooner once its source cuts again (AE#446 follow-up, Nuvio host patch).** When
+  the window ran out with the source still down, the engine looked for its return only every 3 s, so the
+  picture could stand up to 3 s longer than it had to. It now also looks every 0.25 s, and swaps at such a
+  look when one target duration plus 1 s is cut above the place held: with less the fresh item can run dry
+  before it reads its next playlist. The 3 s look is unchanged, so no swap comes later than before.
+  `Issue446OutageResumeLookTests`.
 - **A pump restart no longer forgets that the relaxed QoS class is too slow (AE#850 follow-up, Nuvio
   host patch).** The verdict "`.utility` produced below real time" was kept on the producer, and a
   seek or a revive builds a new producer. Each restart of a heavy session (TrueHD

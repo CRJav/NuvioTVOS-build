@@ -1,0 +1,149 @@
+import Foundation
+
+/// Nuvio host patch: gets a live picture going again that stands still although enough is cut ahead of it.
+///
+/// The field case (Nuvio device check 7, observation F): the source paused about 10 s and the player ran
+/// dry. Then 12 to 18 s were cut above the playhead, and AVPlayer held 2.1 s and did not move for 10 s,
+/// until the host reconnected. Nothing in the engine covered it: AE#1168 waits for its own target (2.5 s
+/// there), the AE#446 watcher only runs for a window that was closed, and the #65 ladder needs whole grace
+/// windows without a single fetch.
+///
+/// Why AVPlayer held so little is not known, so this acts on the state and not on a cause. Two steps, each
+/// at most once per stop and item: play from what is held, then the in-place item swap at the place held.
+/// Pure, with the clock passed in; the engine asks it every `lookSeconds`.
+struct LiveStandstillStep {
+    /// How often the engine asks.
+    static let lookSeconds: Double = 0.5
+    /// A clock that moved less than this since the last look stands still.
+    static let stillBelowSeconds: Double = 0.1
+    /// A stop is over once the clock moved this long without a break, so a short roll between two steps
+    /// does not give the same stop its steps back.
+    static let movingSecondsToEnd: Double = 3
+    /// How long the state must last before the first step. An ordinary resume is quicker.
+    static let resumeAfterSeconds: Double = 1
+    /// Least the player must hold for a resume: the floor AE#440 has for starting a join by hand.
+    static let resumeLeastHeldSeconds: Double = NativeAVPlayerHost.minimumLiveJoinBufferAhead
+    /// How long a resume gets before the swap.
+    static let swapAfterResumeSeconds: Double = 1
+    /// How long the state must last before a swap when nothing could be resumed. AVPlayer ends an ordinary
+    /// stall by itself in about 2 s (one playlist poll).
+    static let swapWithoutResumeSeconds: Double = 2.5
+    /// A fresh item gets this long to start; the slowest seen took 3.7 s.
+    static let itemSettleSeconds: Double = 5
+    /// Between two swaps of this kind, across stops.
+    static let secondsBetweenSwaps: Double = 20
+
+    /// Everything that must be true for a step to be allowed at all.
+    struct Conditions: Equatable {
+        /// A live session on the loopback route whose transport has rolled once.
+        var isRolledLiveLoopback: Bool
+        /// The last play/pause command was play, and neither the engine nor AVPlayer reads paused. A system
+        /// interruption (Siri) keeps the command and pauses AVPlayer.
+        var wantsPlay: Bool
+        var transportIsPaused: Bool
+        /// A seek or an item placement is running or waiting.
+        var seekRunning: Bool
+        var pictureInPicture: Bool
+        /// The app is active. An overlay such as Siri makes it inactive.
+        var appIsActive: Bool
+        /// The window was closed for an outage: the AE#446 watcher owns that swap.
+        var outageWatcherOwnsIt: Bool
+
+        var allowsStep: Bool {
+            isRolledLiveLoopback && wantsPlay && !transportIsPaused && !seekRunning && !pictureInPicture
+                && appIsActive && !outageWatcherOwnsIt
+        }
+    }
+
+    struct Reading {
+        var conditions: Conditions
+        var position: Double
+        /// Which item the player holds; a new number is a new item.
+        var item: Int
+        /// AVPlayer is waiting, not playing: only then can a resume do anything.
+        var isWaiting: Bool
+        /// The item can play (`readyToPlay`).
+        var itemIsReady: Bool
+        /// Seconds AVPlayer holds above the playhead without a gap.
+        var heldSeconds: Double
+        /// Seconds cut above the playhead, nil when the producer cannot say.
+        var cutAheadSeconds: Double?
+        var targetDuration: Double?
+    }
+
+    enum Action: Equatable {
+        case none
+        case resume(stoodFor: Double)
+        case swap(stoodFor: Double)
+        /// The picture has moved again long enough after at least one step.
+        case over
+    }
+
+    private var lastPosition: Double?
+    private var movingSince: Double?
+    /// Since when the clock stands still with enough cut ahead and a step allowed.
+    private var readySince: Double?
+    private var item: Int?
+    private var itemSince = -Double.infinity
+    private var resumedAt: Double?
+    private var swapped = false
+    private var stepTaken = false
+    private var lastSwapAt = -Double.infinity
+
+    mutating func look(now: Double, reading: Reading) -> Action {
+        if item != reading.item {
+            // The first item seen is not a change; a later one is, and it may be resumed once itself.
+            if item != nil { itemSince = now }
+            item = reading.item
+            resumedAt = nil
+        }
+        let moved = lastPosition.map { abs(reading.position - $0) >= Self.stillBelowSeconds } ?? true
+        lastPosition = reading.position
+        if moved {
+            readySince = nil
+            let since = movingSince ?? now
+            movingSince = since
+            guard now - since >= Self.movingSecondsToEnd else { return .none }
+            let wasStopped = stepTaken
+            resumedAt = nil
+            swapped = false
+            stepTaken = false
+            return wasStopped ? .over : .none
+        }
+        movingSince = nil
+
+        guard reading.conditions.allowsStep, let cut = reading.cutAheadSeconds,
+              let targetDuration = reading.targetDuration, targetDuration > 0,
+              cut >= LiveEdgePolicy.outageResumeLeastAheadSeconds(targetDuration: targetDuration) else {
+            readySince = nil
+            return .none
+        }
+        let since = readySince ?? now
+        readySince = since
+        let stood = now - since
+
+        if resumedAt == nil, stood >= Self.resumeAfterSeconds, reading.isWaiting, reading.itemIsReady,
+           reading.heldSeconds.isFinite, reading.heldSeconds >= Self.resumeLeastHeldSeconds {
+            resumedAt = now
+            stepTaken = true
+            return .resume(stoodFor: stood)
+        }
+        let waitedLongEnough = resumedAt.map { now - max($0, since) >= Self.swapAfterResumeSeconds }
+            ?? (stood >= Self.swapWithoutResumeSeconds)
+        guard waitedLongEnough, !swapped, cut >= Self.swapLeastAheadSeconds(targetDuration: targetDuration),
+              now - itemSince >= Self.itemSettleSeconds,
+              now - lastSwapAt >= Self.secondsBetweenSwaps else { return .none }
+        swapped = true
+        stepTaken = true
+        lastSwapAt = now
+        return .swap(stoodFor: stood)
+    }
+
+    /// What must be cut above the place held before this swaps. A fresh item first goes to its own live
+    /// place, the holdback behind its newest segment, and is then put on the place held. With less than
+    /// the holdback above it, that first place lies before the one held, and the viewer could see a moment
+    /// a second time (field export: 4.15 s cut ahead, picture from 5.9 s earlier).
+    static func swapLeastAheadSeconds(targetDuration: Double) -> Double {
+        3 * targetDuration + LiveEdgePolicy.outageResumeAheadMarginSeconds
+    }
+}

@@ -96,10 +96,16 @@ final class TestModeLinkTests: XCTestCase {
     }
 
     func testScreenRule() {
-        func refusal(settled: Bool = true, pin: Bool = false, blocked: Bool = false, covered: Bool = false) -> TestModeResult? {
-            TestModeRules.screenRefusal(settled: settled, pinEntryVisible: pin, linksBlocked: blocked, covered: covered)
+        func refusal(
+            inFront: Bool = true, settled: Bool = true, pin: Bool = false, blocked: Bool = false, covered: Bool = false
+        ) -> TestModeResult? {
+            TestModeRules.screenRefusal(
+                inFront: inFront, settled: settled, pinEntryVisible: pin, linksBlocked: blocked, covered: covered
+            )
         }
         XCTAssertNil(refusal())
+        XCTAssertEqual(refusal(inFront: false), .gate)
+        XCTAssertEqual(refusal(inFront: false, covered: true), .gate)
         XCTAssertEqual(refusal(settled: false), .gate)
         XCTAssertEqual(refusal(pin: true), .gate)
         XCTAssertEqual(refusal(blocked: true, covered: true), .gate)

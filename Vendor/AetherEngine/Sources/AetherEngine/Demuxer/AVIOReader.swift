@@ -1424,17 +1424,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// Demux-thread-only (AVIO callback executes synchronously inside av_read_frame).
     private(set) var lastUnplannedReconnectAt: Date?
 
-    /// How many times this live source went on over a new connection, whatever ended the last one: a
-    /// close by the source itself, an error, a stall or this reader's own refill. Raised when the
-    /// first byte of the new connection is handed out, not when it is requested, because a refill
-    /// starts with up to `winLowWater` of the old connection still unread. `lastUnplannedReconnectAt`
-    /// cannot say this: it leaves out a connection the source closed itself. Demux-thread-only.
-    private(set) var liveConnectionsContinued = 0
-    /// Where the first byte of each live connection not read into yet sits on the read axis, ascending.
-    /// A list, because short connections let several refills start before the first one is read: with
-    /// room for one, the next refill overwrote it and that connection was never counted.
-    private var liveContinuationOffsets: [Int64] = []
-
     /// Seekable-path per-chunk Range-request budget (seconds) and retry passes.
     /// Defaults preserve the historical playback/probe behaviour; still extraction
     /// passes smaller values so a stalled scrub thumbnail aborts fast (issue #27).
@@ -2692,12 +2681,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // slow read that sinks its time into reconnecting names it as `connect=` instead of `unaccounted=`.
         func timedReconnect(seek: Bool, at offset: Int64) {
             diag.recordReconnect()
-            if isLive {
-                // A reposition drops the unread window and the starts in it. A refill keeps them, and
-                // replaces only a connection that delivered nothing and is asked for again here.
-                if seek { liveContinuationOffsets.removeAll() } else { liveContinuationOffsets.removeAll { $0 >= offset } }
-                liveContinuationOffsets.append(offset)
-            }
             let connectStart = DispatchTime.now()
             if seek { seekReconnect(at: offset) } else { startPersistentConnection(at: offset) }
             diag.recordConnect(ms: msSince(connectStart))
@@ -3071,10 +3054,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 window.copyBytes(to: buf.advanced(by: totalRead), from: posInWindow, count: copyNow)
                 position = curPosition + Int64(copyNow)
                 totalRead += copyNow
-                while let first = liveContinuationOffsets.first, position > first {
-                    liveContinuationOffsets.removeFirst()
-                    liveConnectionsContinued += 1
-                }
                 trimWindowLocked()
                 // "Real progress" is the CURRENT generation having delivered — draining read-ahead
                 // is not. An unguarded reset here ran in the same iteration as the faulted-refill

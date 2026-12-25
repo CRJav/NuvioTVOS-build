@@ -34,16 +34,6 @@ struct LiveSourceReplayTests {
         var discImageProbeEnabled: Bool { false }
     }
 
-    /// A value for each time it is asked: the injected clock, and the count of packets looked at.
-    private final class Ticker: @unchecked Sendable {
-        private let lock = NSLock()
-        private var asked = 0
-        private let value: (Int) -> Double
-        init(_ value: @escaping (Int) -> Double) { self.value = value }
-        func next() -> Double { lock.withLock { defer { asked += 1 }; return value(asked) } }
-        var count: Int { lock.withLock { asked } }
-    }
-
     private final class Result: @unchecked Sendable {
         private let lock = NSLock()
         private var exit: HLSSegmentProducer.PumpExitReason?
@@ -86,27 +76,14 @@ struct LiveSourceReplayTests {
     private func run(_ bytes: Data, expected: String, expectedRebases: Int,
                      failAtEnd: Bool = false, mustLeaveUnreadBytes: Bool = false,
                      retainedCache: SegmentCache? = nil,
-                     predecessor: HLSSegmentProducer? = nil,
-                     bridged: Bool = false, residentCap: Int? = nil,
-                     connections: @escaping (Int) -> Int = { $0 == 0 ? 0 : 1 },
-                     clock: Ticker? = nil) async throws -> HLSSegmentProducer {
+                     predecessor: HLSSegmentProducer? = nil) async throws -> HLSSegmentProducer {
         let demuxer = Demuxer()
         let reader = Reader(bytes, failAtEnd: failAtEnd)
         try demuxer.open(reader: reader, formatHint: "mpegts")
         let index = demuxer.videoStreamIndex
         let stream = try #require(demuxer.stream(at: index))
         var audio: HLSSegmentProducer.AudioConfig?
-        if bridged {
-            let stream = try #require(demuxer.stream(at: demuxer.audioStreamIndex))
-            let bridge = try AudioBridge(srcCodecpar: stream.pointee.codecpar,
-                                         srcTimeBase: stream.pointee.time_base, mode: .lossless)
-            audio = .init(codecpar: UnsafePointer(try #require(bridge.encoderCodecpar)),
-                          timeBase: bridge.encoderTimeBase,
-                          sourceStreamIndex: demuxer.audioStreamIndex,
-                          inputTimeBase: bridge.encoderTimeBase,
-                          sourceTimeBase: stream.pointee.time_base,
-                          bridge: bridge)
-        } else if let stream = demuxer.stream(at: demuxer.audioStreamIndex) {
+        if let stream = demuxer.stream(at: demuxer.audioStreamIndex) {
             audio = .init(codecpar: UnsafePointer(stream.pointee.codecpar),
                           timeBase: stream.pointee.time_base,
                           sourceStreamIndex: demuxer.audioStreamIndex,
@@ -124,12 +101,6 @@ struct LiveSourceReplayTests {
             videoFallbackDurationPts: 45_000, desiredFirstVideoTfdtPts: Int64(baseIndex) * 90_000,
             segmentBoundaries: [], isLive: true, bufferAheadSegments: 32)
         if let predecessor { producer.continueLiveReplayHistory(from: predecessor) }
-        if let residentCap { producer.liveResidentCapProvider = { residentCap } }
-        // The fixture is read whole while the demuxer opens, so the reader cannot say where the new
-        // connection starts. `connections` says it instead, by the number of packets looked at.
-        let packets = Ticker { Double($0) }
-        producer.liveConnectionsContinuedProvider = { connections(Int(packets.next())) }
-        if let clock { producer.replayClock = { clock.next() } }
         let result = Result()
         defer {
             producer.stop()
@@ -395,164 +366,6 @@ struct LiveSourceReplayTests {
         #expect(result.packetsWrittenCount == control.packetsWrittenCount)
         #expect(result.damagedPacketCount(.audio, .held) > 0)
         #expect(result.damagedPacketCount(.audio, .discarded) > 0)
-    }
-
-    /// The bridge stamps its output with a sample counter, so equal source packets and equal samples
-    /// with no rebase put every sound after the seam exactly where a session without the seam has it.
-    @Test("a repeated stretch with bridged audio is played once and the bridge never sees it")
-    func bridgedExactOverlap() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let result = try await run(clip.head + clip.replay + clip.tail, expected: "eof",
-                                   expectedRebases: 0, bridged: true)
-        let control = try await run(clip.head + clip.tail, expected: "eof", expectedRebases: 0, bridged: true)
-        #expect(result.packetsWrittenCount == control.packetsWrittenCount)
-        let fed = try #require(result.audioBridgeFeedStats), once = try #require(control.audioBridgeFeedStats)
-        #expect(once.packetsFed > 0)
-        #expect(fed.packetsFed == once.packetsFed)
-        #expect(fed.samplesEnqueued == once.samplesEnqueued)
-        #expect(fed.packetsEmitted == once.packetsEmitted)
-    }
-
-    /// Cut inside an audio packet, as a real connection ends: the torn copy was already played, its
-    /// good copy comes back changed. The stretch still plays once; at most that one frame is lost.
-    @Test("a sound packet torn by the cut does not bring the repeated stretch back", arguments: [49, 54, 59])
-    func bridgedTornAudioPacket(cutPacket: Int) async throws {
-        let data = try Self.audioVideoFixture()
-        let clip = try fixture(data: data, headFrames: 12, replayStartFrame: 2)
-        let resumeAt = clip.head.count - clip.replay.count
-        let result = try await run(Data(data[..<(cutPacket * 188)]) + Data(data[resumeAt...]),
-                                   expected: "eof", expectedRebases: 0, bridged: true)
-        let control = try await run(data, expected: "eof", expectedRebases: 0, bridged: true)
-        #expect(result.packetsWrittenCount == control.packetsWrittenCount)
-        let fed = try #require(result.audioBridgeFeedStats), once = try #require(control.audioBridgeFeedStats)
-        #expect(fed.packetsFed == once.packetsFed)
-        #expect((0...1024).contains(once.samplesEnqueued - fed.samplesEnqueued), "at most one AAC frame")
-    }
-
-    /// 100 changed sound packets are 2.1 s, past the 0.5 s and 64 packets the check bridges. Copied
-    /// audio reopens the source here; bridged audio hands every packet on.
-    @Test("a longer changed run in a repeated stretch with bridged audio keeps every packet")
-    func bridgedChangedRunKeepsEverything() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        var replay = clip.replay
-        var position = 0, index = 0
-        while let adts = replay.range(of: Data([0xFF, 0xF1, 0x4C]), in: position..<replay.count) {
-            if (100..<200).contains(index) { replay[adts.lowerBound + 2] ^= 0x02 }
-            position = adts.upperBound
-            index += 1
-        }
-        #expect(index > 200)
-        let result = try await run(clip.head + replay + clip.tail, expected: "eof", expectedRebases: 1, bridged: true)
-        let control = try await run(clip.head + clip.tail, expected: "eof", expectedRebases: 0, bridged: true)
-        #expect(result.packetsWrittenCount == 26, "12 initial + 10 repeated + 4 trailing pictures")
-        let fed = try #require(result.audioBridgeFeedStats), once = try #require(control.audioBridgeFeedStats)
-        #expect(fed.packetsFed == once.packetsFed + index, "every returned sound packet is played")
-    }
-
-    @Test("a different programme with reused timestamps loses nothing with bridged audio")
-    func bridgedDifferentProgramme() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), divergenceFrame: 2,
-                               divergenceFrames: 10, headFrames: 12, replayStartFrame: 2)
-        let result = try await run(clip.head + clip.diverged + clip.tail, expected: "eof",
-                                   expectedRebases: 1, bridged: true)
-        #expect(result.packetsWrittenCount == 26, "12 initial + 10 changed + 4 trailing pictures")
-    }
-
-    @Test("a repeated stretch with bridged audio that breaks off keeps every packet", arguments: [false, true])
-    func bridgedInterruptedOverlap(failAtEnd: Bool) async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let result = try await run(clip.head + clip.replay, expected: failAtEnd ? "readError(-1)" : "eof",
-                                   expectedRebases: 1, failAtEnd: failAtEnd, bridged: true)
-        #expect(result.packetsWrittenCount == 22, "12 initial + 10 repeated pictures")
-    }
-
-    @Test("a repeated stretch with bridged audio past the packet bound goes on to the output")
-    func bridgedOverlapPastTheBound() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        var bytes = clip.head
-        for _ in 0..<60 { bytes.append(clip.replay) }
-        // The live pump parks at 180 resident segments when nobody plays them; 60 stretches are more.
-        let result = try await run(bytes + clip.tail, expected: "eof", expectedRebases: 60, bridged: true,
-                                   residentCap: 2_000)
-        #expect(result.packetsWrittenCount == 12 + 60 * 10 + 4)
-    }
-
-    /// The packets that prove a repeat can come seconds after the burst that carried it. Up to the
-    /// limit the stretch still plays once; past it nothing is lost, it plays twice.
-    @Test("a pause before the new packets keeps the repeated stretch out, up to the hold limit",
-          arguments: [(5.0, 0), (9.0, 1)])
-    func bridgedPauseBeforeTheProof(pause: Double, rebases: Int) async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let clock = Ticker { $0 < 200 ? 0 : pause }
-        let result = try await run(clip.head + clip.replay + clip.tail, expected: "eof",
-                                   expectedRebases: rebases, bridged: true, clock: clock)
-        #expect(clock.count > 200, "the pause fell inside the hold")
-        #expect(result.packetsWrittenCount == 16 + rebases * 10)
-        #expect(result.bridgedReplayGaveUp == (rebases == 1))
-    }
-
-    @Test("a slate that loops on one connection is never held with bridged audio")
-    func bridgedLoopWithoutReconnect() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let clock = Ticker { _ in 0 }
-        let result = try await run(clip.head + clip.replay + clip.replay + clip.replay + clip.tail,
-                                   expected: "eof", expectedRebases: 3, bridged: true,
-                                   connections: { _ in 0 }, clock: clock)
-        #expect(result.packetsWrittenCount == 12 + 3 * 10 + 4)
-        #expect(clock.count == 0, "nothing was held")
-    }
-
-    /// The clock stands still after the first hold ran out, so a second hold would never end by time:
-    /// the tail would complete it and passes would be missing from the output.
-    @Test("a slate that reconnects on every pass is held once, not on every pass")
-    func bridgedLoopWithReconnects() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let clock = Ticker { Double(min($0, 90)) * 0.1 }
-        let result = try await run(clip.head + clip.replay + clip.replay + clip.replay + clip.tail,
-                                   expected: "eof", expectedRebases: 3, bridged: true,
-                                   connections: { $0 / 50 }, clock: clock)
-        #expect(result.packetsWrittenCount == 12 + 3 * 10 + 4)
-        #expect(result.bridgedReplayGaveUp)
-        #expect(clock.count < 90, "one hold, over at its limit")
-    }
-
-    @Test("sound that does not come back holds the picture no longer than the limit")
-    func bridgedSoundMissingAfterReconnect() async throws {
-        let clip = try fixture(data: Self.audioVideoFixture(), headFrames: 12, replayStartFrame: 2)
-        let returning = clip.replay + clip.tail
-        var silent = Data()
-        for start in stride(from: 0, to: returning.count - 187, by: 188) {
-            let packet = Data(returning[(returning.startIndex + start)..<(returning.startIndex + start + 188)])
-            if Int(packet[1] & 0x1F) << 8 | Int(packet[2]) != 257 { silent.append(packet) }
-        }
-        #expect(silent.count < returning.count)
-        let clock = Ticker { Double($0) } // One second per held packet.
-        let result = try await run(clip.head + silent, expected: "eof", expectedRebases: 1,
-                                   bridged: true, clock: clock)
-        #expect(result.packetsWrittenCount == 26, "12 initial + 10 repeated + 4 trailing pictures")
-        #expect(clock.count <= 10, "released at the limit, not at the end of the source")
-    }
-
-    /// The clock goes back and nothing repeats: a programme seam on the connection already held.
-    @Test("a damaged picture before a backward seam is not held with bridged audio unless the reader reconnected")
-    func bridgedDamagedPictureAtAnOrdinarySeam() async throws {
-        let data = try Self.audioVideoFixture()
-        let aud = Data([0, 0, 0, 1, 9])
-        var frames: [Int] = []
-        var position = 0
-        while let range = data.range(of: aud, in: position..<data.count) {
-            frames.append(range.lowerBound / 188 * 188)
-            position = range.upperBound
-        }
-        var outgoing = Data(data[..<(3 * 188)]) + Data(data[frames[6]..<frames[14]])
-        let last = try #require(outgoing.range(of: aud, options: .backwards))
-        outgoing[last.lowerBound / 188 * 188 + 1] |= 0x80
-        let result = try await run(outgoing + Data(data[..<frames[4]]), expected: "eof", expectedRebases: 1,
-                                   bridged: true, connections: { _ in 0 })
-        #expect(result.packetsWrittenCount == 12, "8 outgoing + 4 incoming pictures")
-        #expect(result.damagedPacketCount(.video, .forwarded) > 0)
-        #expect(result.damagedPacketCount(.video, .held) == 0)
-        #expect(result.damagedPacketCount(.video, .discarded) == 0)
     }
 
     @Test("paired replay interrupted by EOF or read failure never re-enters either timeline")

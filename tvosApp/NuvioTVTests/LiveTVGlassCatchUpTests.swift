@@ -65,6 +65,76 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         }
     }
 
+    // MARK: Device check 7, fault E: 1.05x on a channel whose source delivers in bursts
+
+    /// The starts of the check: enough downloaded, but the player itself held only 1 to 5 s.
+    func testNoStartWhileThePlayerHoldsLittle() {
+        for (ahead, player) in [(18, 5_999), (18, 4_000), (8, 2_000), (11, 1_000), (10, 4_000)] as [(Int64, Int64)] {
+            XCTAssertEqual(
+                Rules.catchUpSpeedStartBlock(bufferAheadSec: ahead, playerAheadMs: player, sourceQuiet: false),
+                "player reserve low", "\(ahead) \(player)"
+            )
+        }
+    }
+
+    func testStartsWithEnoughInThePlayer() {
+        XCTAssertNil(Rules.catchUpSpeedStartBlock(bufferAheadSec: 18, playerAheadMs: 6_000, sourceQuiet: false))
+        XCTAssertEqual(Rules.catchUpSpeedStartBlock(bufferAheadSec: 7, playerAheadMs: 6_000, sourceQuiet: false), "under target")
+        XCTAssertEqual(Rules.catchUpSpeedStartBlock(bufferAheadSec: 18, playerAheadMs: 6_000, sourceQuiet: true), "source quiet")
+    }
+
+    /// The normal 4 to 6 s between two pieces, and the 3.5 s seen on steady channels, do not end it; under 3 s does.
+    func testEndsWhenThePlayersReserveFalls() {
+        for player in [6_000, 4_000, 3_500, 3_000] as [Int64] {
+            XCTAssertNil(Rules.catchUpSpeedStopReason(playerAheadMs: player, sourceQuiet: false), "\(player)")
+        }
+        XCTAssertEqual(Rules.catchUpSpeedStopReason(playerAheadMs: 2_999, sourceQuiet: false), "player reserve low")
+    }
+
+    /// The player is still full from the engine's cache, but nothing new has come.
+    func testEndsWhenTheSourceGoesQuiet() {
+        var watch = LiveTVGlassEdgeWatch()
+        XCTAssertNil(watch.quietMs(nowMs: 0))
+        for second in 0...3 { watch.note(edgeSec: 100 + Double(second) * 2, nowMs: Int64(second) * 1_000) }
+        for second in 4...7 {
+            watch.note(edgeSec: 106, nowMs: Int64(second) * 1_000)
+            XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: Int64(second) * 1_000), targetDurationSec: 3))
+        }
+        watch.note(edgeSec: 106, nowMs: 8_000)
+        let quiet = Rules.catchUpSourceIsQuiet(quietMs: watch.quietMs(nowMs: 8_000), targetDurationSec: 3)
+        XCTAssertEqual(Rules.catchUpSpeedStopReason(playerAheadMs: 5_000, sourceQuiet: quiet), "source quiet")
+    }
+
+    /// A channel with 6 s pieces grows its edge every 6 s: not quiet.
+    func testLongPiecesAreNotAQuietSource() {
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 7_000, targetDurationSec: 6))
+        XCTAssertTrue(Rules.catchUpSourceIsQuiet(quietMs: 8_000, targetDurationSec: 6))
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: 60_000, targetDurationSec: nil))
+        XCTAssertFalse(Rules.catchUpSourceIsQuiet(quietMs: nil, targetDurationSec: 3))
+    }
+
+    /// A fresh item that reports an earlier edge has delivered nothing; growth from there counts again.
+    func testAnEarlierEdgeIsNotGrowth() {
+        var watch = LiveTVGlassEdgeWatch()
+        watch.note(edgeSec: 100, nowMs: 0)
+        watch.note(edgeSec: 94, nowMs: 3_000)
+        XCTAssertEqual(watch.quietMs(nowMs: 4_000), 4_000)
+        watch.note(edgeSec: 96, nowMs: 5_000)
+        XCTAssertEqual(watch.quietMs(nowMs: 5_000), 0)
+    }
+
+    /// After such an end 1.05x stays off through a reconnect, until the next tune-in.
+    func testStaysOffForTheTuneIn() {
+        let runtime = LiveTVGlassTuneInRuntime()
+        runtime.catchUpSpeedOff = true
+        runtime.edgeWatch.note(edgeSec: 100, nowMs: 0)
+        runtime.openedNow()
+        XCTAssertTrue(runtime.catchUpSpeedOff)
+        XCTAssertNil(runtime.edgeWatch.quietMs(nowMs: 9_000))
+        runtime.resetFor(2)
+        XCTAssertFalse(runtime.catchUpSpeedOff)
+    }
+
     func testPauseStillStopsAStart() {
         XCTAssertEqual(Rules.catchUpSampleStep(startsNow: true, sinceWindowStartMs: 0, pausedSinceOpen: true), .skipPaused)
     }

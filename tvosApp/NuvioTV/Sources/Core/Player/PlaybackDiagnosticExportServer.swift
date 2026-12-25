@@ -44,7 +44,7 @@ final class PlaybackDiagnosticExportServer: @unchecked Sendable {
     func start(report: Data, changed: @escaping @Sendable (State) -> Void) {
         start(
             port: .any, path: "/\(UUID().uuidString)/report.json", content: .report(report),
-            connectionLimit: 16, lifetime: 300, changed: changed
+            connectionLimit: 16, lifetime: 300, waitingFails: false, changed: changed
         )
     }
 
@@ -52,13 +52,13 @@ final class PlaybackDiagnosticExportServer: @unchecked Sendable {
     func start(port: UInt16, path: String, text: @escaping TextBody, changed: @escaping @Sendable (State) -> Void) {
         start(
             port: NWEndpoint.Port(rawValue: port) ?? .any, path: path, content: .text(text),
-            connectionLimit: nil, lifetime: nil, changed: changed
+            connectionLimit: nil, lifetime: nil, waitingFails: true, changed: changed
         )
     }
 
     private func start(
         port: NWEndpoint.Port, path: String, content: Content, connectionLimit: Int?, lifetime: TimeInterval?,
-        changed: @escaping @Sendable (State) -> Void
+        waitingFails: Bool, changed: @escaping @Sendable (State) -> Void
     ) {
         queue.async {
             self.stopOnQueue()
@@ -93,7 +93,7 @@ final class PlaybackDiagnosticExportServer: @unchecked Sendable {
                             return
                         }
                         changed(.ready(url))
-                    case .failed:
+                    case _ where NWListener.State.isNotOpen(state, waitingFails: waitingFails):
                         server.stopOnQueue()
                         changed(.failed)
                     default: break
@@ -227,5 +227,16 @@ final class PlaybackDiagnosticExportServer: @unchecked Sendable {
             if let result { return result }
         }
         return nil
+    }
+}
+
+extension NWListener.State {
+    /// The listener failed or, with `waitingFails` (test mode's server, which is opened again), only waits for a network.
+    static func isNotOpen(_ state: NWListener.State, waitingFails: Bool) -> Bool {
+        switch state {
+        case .failed: return true
+        case .waiting: return waitingFails
+        default: return false
+        }
     }
 }

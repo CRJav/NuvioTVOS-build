@@ -43,6 +43,15 @@ final class LiveTVGlassEnginePause {
         return item === endedItem || stoppedAfterStall
     }
 
+    /// 2.4 T100 (device check 7, step 107-E.1): the picture is not moving, and nobody asked for that. Wider than
+    /// `isEnginePause`: after an item change the engine seeks back to the place it held and says `.seeking`, not
+    /// `.paused`, for as long as the source needs to deliver that place. For the status and the Play/Pause key only.
+    func standsStillByItself(enginePaused: Bool, appWantsPlay: Bool, item: AnyObject?, itemReady: Bool) -> Bool {
+        guard appWantsPlay, !stoppedFromOutside else { return false }
+        return !enginePaused
+            || isEnginePause(enginePaused: enginePaused, appWantsPlay: appWantsPlay, item: item, itemReady: itemReady)
+    }
+
     /// What the glass live player takes for the viewer's pause.
     static func viewerPaused(enginePaused: Bool, enginePause: Bool) -> Bool {
         enginePaused && !enginePause

@@ -287,6 +287,47 @@ enum LiveEdgePolicy {
         depthSeconds <= outageCloseDepthReserveSeconds(targetDuration: targetDuration)
     }
 
+    /// AE#446 follow-up (Nuvio host patch): the full look of the outage watcher. It swaps as soon as the
+    /// source cuts again, however little that is.
+    static let outageResumeFullLookSeconds: Double = 3.0
+
+    /// The looks in between. They ask for `outageResumeLeastAheadSeconds` as well.
+    static let outageResumeGlanceSeconds: Double = 0.25
+
+    /// Added to one target duration in `outageResumeLeastAheadSeconds`: time to fetch and take in the
+    /// segment that the second playlist lists.
+    static let outageResumeAheadMarginSeconds: Double = 1.0
+
+    /// What must be cut above the place held before a look in between may swap.
+    ///
+    /// The fresh item reads one playlist when it is mounted and the next one about a target duration
+    /// later, so until then it plays what the first one listed. Less than that runs dry again at once.
+    /// Field exports at TARGETDURATION 3 with 2 s segments: a swap onto 4.15 s played after 0.38 s and
+    /// went on; one onto 2.2 s still stood 2.8 s later. After a gap the first cut gives about 2 s and
+    /// the second about 4 s, so the swap waits for the second.
+    static func outageResumeLeastAheadSeconds(targetDuration: Double) -> Double {
+        targetDuration + outageResumeAheadMarginSeconds
+    }
+
+    /// How long the watcher sleeps before its next look. The full look keeps its own time, so a
+    /// session is never swapped later than it was with that look alone.
+    static func outageResumeNextLookSeconds(sinceFullLook: Double,
+                                            glance: Double = outageResumeGlanceSeconds,
+                                            fullLook: Double = outageResumeFullLookSeconds) -> Double {
+        min(glance, max(0, fullLook - sinceFullLook))
+    }
+
+    /// Whether this look swaps the item. `aheadSeconds` is what the producer holds above the place held,
+    /// nil when it cannot say; that and an unsealed target duration leave the decision to the full look.
+    static func outageResumeSwaps(productionResumed: Bool, aheadSeconds: Double?, targetDuration: Double?,
+                                  sinceFullLook: Double,
+                                  fullLook: Double = outageResumeFullLookSeconds) -> Bool {
+        guard productionResumed else { return false }
+        if sinceFullLook >= fullLook { return true }
+        guard let aheadSeconds, let targetDuration, targetDuration > 0 else { return false }
+        return aheadSeconds >= outageResumeLeastAheadSeconds(targetDuration: targetDuration)
+    }
+
     /// The TARGETDURATION a measured arrival cadence requires: enough that `1.5 x TD` of patience covers
     /// the gap. AE#447: the floor used to enter as `ceil(gap)`, which demands `1.5 x` the gap in patience
     /// and, through the `3 x TD` holdback, `4.5 x` it in startup depth. Nobody chose that margin; it came

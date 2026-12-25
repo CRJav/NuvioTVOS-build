@@ -16977,11 +16977,12 @@ private struct TestModeSettingsRow: View {
             title: L10n.string("tvos_settings_test_mode", fallback: "Test Mode"),
             subtitle: L10n.string(
                 "tvos_settings_test_mode_detail",
-                fallback: "Lets test links open places in the app and shows a status line on your home network. Turn it off after a check."
+                fallback: "Lets test links open places in the app and shows a status line on your home network. It turns itself off after 12 hours."
             ),
             isOn: Binding(get: { center.isOn }, set: { center.setOn($0) }),
             accentColor: accentColor
         )
+        .onAppear { center.expireIfDue() }
     }
 }
 
@@ -17179,7 +17180,10 @@ private struct AdvancedSettingsView: View {
         let center = TestModeCenter.shared
         guard let request = center.take(for: ProfileSettings.activeProfileID, [.diagnostics]) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard center.isCurrent(request.id) else { return }
+            guard center.mayOpen(request.id, on: .settings, profileID: ProfileSettings.activeProfileID) else {
+                center.finish(request.id, .failed) // ignored when the request is over
+                return
+            }
             showingPlaybackHistory = true
             center.finish(request.id, .ok)
         }

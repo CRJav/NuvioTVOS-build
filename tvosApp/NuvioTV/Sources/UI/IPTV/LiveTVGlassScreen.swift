@@ -632,7 +632,8 @@ struct LiveTVGlassScreen: View {
     /// selects the channel's tile or adds one; otherwise the resolved stream is staged and Multiview opens with it.
     /// The guide preview stops before a tile opens (Android LiveTvChannelMenu.kt:88-90); the tile's own open waits
     /// the settle clock (the controller's scheduleOpen).
-    private func addToMultiview(_ channel: IPTVBaseChannel) {
+    /// `mayOpen`: a test link's last word before anything opens (2.4 T103); a viewer's own choice always may.
+    private func addToMultiview(_ channel: IPTVBaseChannel, mayOpen: @escaping @MainActor () -> Bool = { true }) {
         if let session = LiveTVGlassMultiviewController.current, let tileID = session.existingTileID(for: channel) {
             stopPreviewForMultiview()
             session.select(tileID)
@@ -655,6 +656,7 @@ struct LiveTVGlassScreen: View {
                 messageText = L10n.format("multiview_could_not_open", fallback: "Could not open %1$s", name)
                 return
             }
+            guard mayOpen() else { return } // no await from here to the opening
             if let session = LiveTVGlassMultiviewController.current {
                 stopPreviewForMultiview()
                 guard session.add(stream) != nil else {
@@ -974,7 +976,10 @@ struct LiveTVGlassScreen: View {
     /// The screen's play action: IPTVLiveView.swift:2640-2722 on its inline-preview branch. Remembers the
     /// channel for the next guide entry.
     /// `list`: the player's channel list for the glass context (2.3 T1); `play` keeps Start on the last channel's folder.
-    private func playChannel(_ item: IPTVIndexedChannel, list: [IPTVBaseChannel]) {
+    /// `mayOpen`: as `addToMultiview`'s.
+    private func playChannel(
+        _ item: IPTVIndexedChannel, list: [IPTVBaseChannel], mayOpen: @escaping @MainActor () -> Bool = { true }
+    ) {
         // 2.4 T5 (Android LiveTvViewModel.kt:2209 `endMultiviewThen`): a full-screen play ends a showing corner window
         // first (every tile stop notes the settle clock the player's open waits); a no-op otherwise.
         multiviewCorner.endFromCorner()
@@ -1027,7 +1032,7 @@ struct LiveTVGlassScreen: View {
                     return
                 }
                 // 2.3 T25 (R5-1): the captured isActive is stale; the app must still be in the foreground.
-                guard isActive, UIApplication.shared.applicationState == .active else {
+                guard isActive, UIApplication.shared.applicationState == .active, mayOpen() else {
                     LiveTVGlassReminderCenter.shared.watchCancelled(channelID: channel.id)
                     return
                 }
@@ -1099,11 +1104,12 @@ struct LiveTVGlassScreen: View {
     }
 
     /// Takes a handed-over link once and opens its folder or channel through the screen's own actions. Asks again while
-    /// the tab's reload runs (it starts after `ready` was read); the time limit ends that.
+    /// the tab's reload runs (it starts after `ready` was read) or another screen shows; the time limit ends that.
     private func consumeTestLink() {
         let center = TestModeCenter.shared
         guard center.waiting(for: profileID, Self.testLinkKinds) != nil else { return }
-        guard model.isActive, model.sourcesLoaded, !model.loading, !model.preparedLineup.baseChannels.isEmpty else {
+        guard center.screen == .live, model.isActive, model.sourcesLoaded, !model.loading,
+              !model.preparedLineup.baseChannels.isEmpty else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { consumeTestLink() }
             return
         }
@@ -1112,16 +1118,17 @@ struct LiveTVGlassScreen: View {
             center.finish(request.id, .covered)
             return
         }
-        panel = .none
         switch request.link {
         case .live(let folder):
             openTestFolder(folder, request: request.id)
         case .play(let name):
-            openTestChannel(name, request: request.id) { channel in
-                playChannel(IPTVIndexedChannel(number: 0, channel: channel), list: [])
+            openTestChannel(name, request: request.id) { channel, mayOpen in
+                playChannel(IPTVIndexedChannel(number: 0, channel: channel), list: [], mayOpen: mayOpen)
             }
         case .multiview(let name):
-            openTestChannel(name, request: request.id) { channel in addToMultiview(channel) }
+            openTestChannel(name, request: request.id) { channel, mayOpen in
+                addToMultiview(channel, mayOpen: mayOpen)
+            }
         case .profile, .recordings, .diagnostics:
             break // not in `testLinkKinds`
         }
@@ -1162,17 +1169,27 @@ struct LiveTVGlassScreen: View {
         return candidates
     }
 
-    /// As a folder chosen in the dropdown (`onOpened`).
+    /// As a folder chosen in the dropdown (`onOpened`); without a match an open panel and the focus stay.
     private func openTestFolder(_ name: String, request: UUID) {
         guard let id = testMatch(TestModeLink.pick(name, from: testFolders()), request: request) else { return }
+        let panelWasOpen = panel != .none
+        panel = .none
         viewerChoseGuide = true
         model.select(.folder(sourceID: id.sourceID, folderID: id.folderID))
-        enterGuide()
+        if model.selection == nil || model.channels.isEmpty {
+            closePanel(focus: topControlField)
+        } else {
+            enterGuide()
+            if panelWasOpen { scheduleFocusReclaim() } // as `closePanel`
+        }
         TestModeCenter.shared.finish(request, .ok)
     }
 
     /// The channel by its name, then `start`: a corner window ends, and a Multiview just left has released its streams.
-    private func openTestChannel(_ name: String, request: UUID, start: @escaping (IPTVBaseChannel) -> Void) {
+    /// `start` gets the check it must pass again right before it opens: resolving takes time.
+    private func openTestChannel(
+        _ name: String, request: UUID, start: @escaping (IPTVBaseChannel, @escaping @MainActor () -> Bool) -> Void
+    ) {
         let hidden = model.channelPreferences.hiddenChannelKeys
         let channels = model.preparedLineup.baseChannels.filter { !hidden.contains($0.id) }
         let candidates = channels.indices.map { index in
@@ -1188,16 +1205,26 @@ struct LiveTVGlassScreen: View {
         let model = self.model
         Task { @MainActor in
             let center = TestModeCenter.shared
+            let mayOpen: @MainActor () -> Bool = {
+                center.mayOpen(request, on: .live, profileID: ProfileSettings.activeProfileID)
+            }
             for _ in 0..<60 where LiveTVGlassMultiviewController.current != nil {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             guard center.isCurrent(request) else { return }
-            guard LiveTVGlassMultiviewController.current == nil, model.isActive, !menuOrLockOpen else {
+            guard mayOpen(), LiveTVGlassMultiviewController.current == nil, model.isActive, !menuOrLockOpen else {
                 center.finish(request, .failed)
                 return
             }
+            // An open panel closes first, as the search panel's `onPlay`.
+            switch panel {
+            case .none: break
+            case .dropdown: closePanel(focus: .dropdown)
+            case .search: closePanel(focus: .search)
+            }
             testChannelLink = (request, channel.id)
-            start(channel)
+            defer { if testChannelLink?.request == request { testChannelLink = nil } }
+            start(channel, mayOpen)
             // Already opened when the preview's engine was handed over.
             guard center.isCurrent(request) else { return }
             guard let task = playTask else {

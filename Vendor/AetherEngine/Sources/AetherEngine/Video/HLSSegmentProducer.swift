@@ -681,14 +681,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
               configuredAudioSourceStreamIndex == predecessor.configuredAudioSourceStreamIndex,
               audioConfig?.sourceTimeBase.num == predecessor.audioConfig?.sourceTimeBase.num,
               audioConfig?.sourceTimeBase.den == predecessor.audioConfig?.sourceTimeBase.den else { return }
-        // A bridge restarts its clock with the new producer, so a reopen with bridged audio starts
-        // the history over and leaves the seam to the ordinary rebase.
-        if audioConfig?.bridge == nil {
-            liveReplayGuard = (predecessor.interruptedReplayHistory ?? predecessor.liveReplayGuard).sourceContinuation()
-        }
+        liveReplayGuard = (predecessor.interruptedReplayHistory ?? predecessor.liveReplayGuard).sourceContinuation()
         lastVideoSourceDts = predecessor.lastVideoSourceDts
         lastAudioSourceDts = predecessor.lastAudioSourceDts
-        EngineLog.emit("[HLSSegmentProducer] live source replay history \(audioConfig?.bridge == nil ? "continued" : "started over (bridged audio)"): entries=\(liveReplayGuard.historyEntryCount)",
+        EngineLog.emit("[HLSSegmentProducer] live source replay history continued: entries=\(liveReplayGuard.historyEntryCount)",
                        category: .session)
     }
     var replayPending: [ReplayBufferedPacket] = []
@@ -696,18 +692,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
     var replayReadyIndex = 0
     var replayPendingBytes = 0
     var replayDeferredError: Error?
-    /// When the oldest packet in `replayPending` was held, on `replayClock`. Pump state, like the rest.
-    var replayHeldSince: TimeInterval?
-    /// Bridged audio only: see `checksForRepeatedLiveData`.
-    var bridgedReplayPacketsLeft = 0
-    var bridgedReplayConnectionsSeen: Int?
-    var bridgedReplayGaveUp = false
-    /// Replaced by tests, before `start()`.
-    var replayClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    var liveConnectionsContinuedProvider: (() -> Int)?
-    func liveConnectionsContinued() -> Int {
-        liveConnectionsContinuedProvider?() ?? demuxer.liveConnectionsContinued
-    }
     /// Every damaged live packet this producer held, forwarded or discarded, counted before the log
     /// throttle. Pump state.
     private var damagedPacketCounts: [DamagedPacketKey: Int] = [:]
@@ -3516,7 +3500,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 return nil
             }
             let sample = liveReplaySample(packet: read.packet, origin: read.origin)
-            if let sample, checksForRepeatedLiveData() {
+            if let sample {
                 let wasCheckingReplay = liveReplayGuard.isDroppingReplay
                 let decision = liveReplayGuard.inspect(
                     sample.signature, sourceSeconds: sample.seconds,
@@ -3546,7 +3530,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     }
                     logDamagedLivePacket(read.packet, origin: read.origin, action: .held)
                     noCutWatchdog?.noteReplayPacketRead(at: Date())
-                    if replayPending.isEmpty { replayHeldSince = replayClock() }
                     replayPending.append(ReplayBufferedPacket(packet: read.packet, origin: read.origin,
                                                                sample: sample, isDuplicate: decision.drop))
                     replayPendingBytes += max(0, Int(read.packet.pointee.size))
@@ -3575,8 +3558,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             try rollbackReplayCandidate(reason: "bounded overlap check reached its limit")
                         }
                     }
-                    // After the packet was judged: one that completes the proof is never too late.
-                    try releaseBridgedReplayPastHoldLimit()
                     continue
                 }
             }
@@ -3599,7 +3580,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     || replayPending.count > Self.maximumReplayPendingPackets {
                     try rollbackReplayCandidate(reason: "bounded overlap check reached its limit")
                 }
-                try releaseBridgedReplayPastHoldLimit()
                 continue
             }
             // The recording sees the same unique source packets as playback.

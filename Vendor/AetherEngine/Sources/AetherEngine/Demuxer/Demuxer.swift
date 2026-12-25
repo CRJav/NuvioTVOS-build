@@ -594,11 +594,6 @@ public final class Demuxer: @unchecked Sendable {
         (avioProvider as? AVIOReader)?.lastUnplannedReconnectAt
     }
 
-    /// See `AVIOReader.liveConnectionsContinued`; 0 for a source that reconnects nothing itself.
-    var liveConnectionsContinued: Int {
-        (avioProvider as? AVIOReader)?.liveConnectionsContinued ?? 0
-    }
-
     /// #220: sliding-window snapshot of this demuxer's network reader, nil for disc / custom /
     /// file providers that have no window. Surfaced per demuxer (pump and subtitle side reader
     /// are separate readers against the same origin) in the periodic memprobe.

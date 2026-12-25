@@ -152,9 +152,12 @@ enum TestModeResult: String, CaseIterable, Sendable {
 
 /// Which links are refused before anything on screen changes.
 enum TestModeRules {
-    /// Sign-in, profile choice or a PIN is up (`gate`), or something the link must not close is (`covered`).
-    static func screenRefusal(settled: Bool, pinEntryVisible: Bool, linksBlocked: Bool, covered: Bool) -> TestModeResult? {
-        guard settled, !pinEntryVisible, !linksBlocked else { return .gate }
+    /// The app is not in front, or sign-in, profile choice or a PIN is up (`gate`), or something the link must not
+    /// close is (`covered`).
+    static func screenRefusal(
+        inFront: Bool, settled: Bool, pinEntryVisible: Bool, linksBlocked: Bool, covered: Bool
+    ) -> TestModeResult? {
+        guard inFront, settled, !pinEntryVisible, !linksBlocked else { return .gate }
         return covered ? .covered : nil
     }
 

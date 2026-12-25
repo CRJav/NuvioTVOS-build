@@ -1,5 +1,9 @@
+import AVFoundation
 import Foundation
 import CoreGraphics
+#if os(iOS) || os(tvOS)
+import UIKit
+#endif
 
 extension AetherEngine {
 
@@ -58,6 +62,85 @@ extension AetherEngine {
                                        + self.liveSessionShiftSeconds + self.liveItemAxisOffsetSeconds)
             }
         }
+    }
+
+    /// Nuvio host patch: asks `LiveStandstillStep` and does what it says. Ends with the session that
+    /// started it, like the timer above. Loopback live only.
+    func startLiveStandstillWatch(host: NativeAVPlayerHost) {
+        liveStandstillTask?.cancel()
+        guard isLive else { return }
+        let generation = loadGeneration
+        liveStandstillTask = Task { @MainActor [weak self, weak host] in
+            var step = LiveStandstillStep()
+            let start = DispatchTime.now()
+            // Fetches when the clock last moved, so a step can say whether the player still asked for media.
+            var fetchesWhenMoving: UInt64 = 0
+            var lastPosition = Double.nan
+            while true {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(LiveStandstillStep.lookSeconds * 1_000_000_000))
+                } catch { return }
+                guard let self, let host, !Task.isCancelled, self.loadGeneration == generation else { return }
+                let position = self.currentTime
+                let fetches = self.nativeVideoSession?.mediaFetchCountSnapshot ?? 0
+                if position != lastPosition { fetchesWhenMoving = fetches }
+                lastPosition = position
+                let reading = self.liveStandstillReading(host: host, position: position)
+                let action = step.look(now: NativeAVPlayerHost.secondsSince(start), reading: reading)
+                let name: String
+                switch action {
+                case .none: continue
+                case .resume(let stood): name = "resume after \(String(format: "%.1f", stood))s"
+                case .swap(let stood): name = "swap after \(String(format: "%.1f", stood))s"
+                case .over: name = "over, moving again"
+                }
+                // The host keeps 160 characters of this line.
+                let at = String(format: "%.1f", position), held = String(format: "%.1f", reading.heldSeconds)
+                let cut = reading.cutAheadSeconds.map { String(format: "%.1fs", $0) } ?? "-"
+                let target = reading.targetDuration.map { String(format: "%.0f", $0) } ?? "-"
+                let waiting = reading.isWaiting ? 1 : 0
+                EngineLog.emit(
+                    "[AetherEngine] standstill: \(name) item=\(reading.item) at=\(at)s held=\(held)s cut=\(cut) "
+                    + "td=\(target) waiting=\(waiting) fetched=\(fetches &- fetchesWhenMoving)",
+                    category: .engine)
+                switch action {
+                case .none, .over: break
+                case .resume: host.resumeStandingLive()
+                case .swap:
+                    // The #65 ladder of this stall would nudge or swap the fresh item once more.
+                    self.stallReengageTask?.cancel()
+                    self.stallReengageTask = nil
+                    self.reloadStalledConsumerItem(position: position,
+                                                   liveRejoinOverride: position > 0 ? position : nil)
+                }
+            }
+        }
+    }
+
+    private func liveStandstillReading(host: NativeAVPlayerHost, position: Double) -> LiveStandstillStep.Reading {
+        #if os(iOS) || os(tvOS)
+        let appIsActive = UIApplication.shared.applicationState == .active && !isBackgrounded
+        #else
+        let appIsActive = !isBackgrounded
+        #endif
+        let session = nativeVideoSession
+        return LiveStandstillStep.Reading(
+            conditions: LiveStandstillStep.Conditions(
+                isRolledLiveLoopback: isLive && session != nil && hasTransportRolled,
+                wantsPlay: host.transportIntentIsPlaying,
+                transportIsPaused: state != .playing || host.timeControlStatus == .paused,
+                seekRunning: isSeeking || host.seekInFlight || host.isMountSeekPending
+                    || pendingPreReadySeek != nil || liveItemPlacementPending,
+                pictureInPicture: pictureInPictureActive,
+                appIsActive: appIsActive,
+                outageWatcherOwnsIt: session?.liveOutageEndlistActive ?? false),
+            position: position,
+            item: host.itemGeneration,
+            isWaiting: host.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            itemIsReady: host.isReady,
+            heldSeconds: host.bufferedAheadOfPlayhead,
+            cutAheadSeconds: residentLiveRangeSessionSeconds().map { $0.upperBound - position },
+            targetDuration: liveTargetDurationSeconds)
     }
 
     /// How far behind a live-only session (no DVR window) must be on resume before the playhead counts as

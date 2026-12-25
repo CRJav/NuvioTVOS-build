@@ -45,6 +45,16 @@ enum LiveTVGlassTuneInRules {
     static let CATCH_UP_WINDOW_MS: Int64 = 30_000
     /// A catch-up on PCM that has not finished after this long is ended, in ms.
     static let CATCH_UP_MAX_MS: Int64 = 10 * 60_000
+    /// tvOS only (2.4 T105, device check 7 fault E): what the system player itself must hold before 1.05x starts, in ms.
+    /// The channel of the check has regular source gaps of 5.3 s; its failed runs started with 4 and 5 s. The player
+    /// holds 4 to 6 s and was never seen over 6.7 s, so a higher limit would mean never.
+    static let CATCH_UP_START_PLAYER_MS: Int64 = 6_000
+    /// tvOS only: 1.05x ends under this. Channels that deliver steadily were never seen under 3.5 s, so the normal
+    /// up and down between two pieces does not end it.
+    static let CATCH_UP_STOP_PLAYER_MS: Int64 = 3_000
+    /// tvOS only: the source counts as quiet when the live edge has not grown for the target duration plus this. On a
+    /// steady channel the player sees new pieces at least once per target duration, read here once a second.
+    static let CATCH_UP_QUIET_MARGIN_SEC: Double = 2
     /// Android `P/PlayerLiveTuneIn.kt` `SEEK_RESULT_LOG_DELAY_MS`: the seek's result line comes this long after it.
     static let SEEK_RESULT_LOG_DELAY_MS: Int64 = 2_000
 
@@ -110,6 +120,26 @@ enum LiveTVGlassTuneInRules {
         bufferAheadSec < CATCH_UP_TARGET_SEC
     }
 
+    /// tvOS only: false without an edge or a target duration (the other routes); the player's reserve decides there.
+    static func catchUpSourceIsQuiet(quietMs: Int64?, targetDurationSec: Double?) -> Bool {
+        guard let quietMs, let targetDurationSec, targetDurationSec.isFinite, targetDurationSec > 0 else { return false }
+        return Double(quietMs) >= (targetDurationSec + CATCH_UP_QUIET_MARGIN_SEC) * 1_000
+    }
+
+    /// Why a PCM catch-up may not start now; nil = it may. Android's rule first, then the two of tvOS.
+    static func catchUpSpeedStartBlock(bufferAheadSec: Int64, playerAheadMs: Int64, sourceQuiet: Bool) -> String? {
+        if !catchUpSpeedShouldStart(bufferAheadSec: bufferAheadSec) { return "under target" }
+        if sourceQuiet { return "source quiet" }
+        return playerAheadMs < CATCH_UP_START_PLAYER_MS ? "player reserve low" : nil
+    }
+
+    /// tvOS only: why a running PCM catch-up must end before its target; nil = it may go on. The downloaded total cannot
+    /// say it: it adds the hold-back, so it still read 8 s when the player had played everything.
+    static func catchUpSpeedStopReason(playerAheadMs: Int64, sourceQuiet: Bool) -> String? {
+        if playerAheadMs < CATCH_UP_STOP_PLAYER_MS { return "player reserve low" }
+        return sourceQuiet ? "source quiet" : nil
+    }
+
     /// Android `catchUpSpeedFor`: 1.05 while running, exactly 1.0 when not.
     static func catchUpSpeedFor(running: Bool) -> Float {
         running ? CATCH_UP_SPEED : 1.0
@@ -125,6 +155,34 @@ enum LiveTVGlassTuneInRules {
     }
 }
 
+/// tvOS only (2.4 T105): how long the live edge has not grown, asked once a second.
+struct LiveTVGlassEdgeWatch {
+    private static let GROWTH_SEC = 0.5
+    private var edgeSec: Double?
+    private var grownAtMs: Int64 = 0
+
+    mutating func note(edgeSec new: Double?, nowMs: Int64) {
+        guard let new, new.isFinite else { return }
+        guard let old = edgeSec else {
+            edgeSec = new
+            grownAtMs = nowMs
+            return
+        }
+        if new >= old + Self.GROWTH_SEC {
+            edgeSec = new
+            grownAtMs = nowMs
+        } else if new <= old - Self.GROWTH_SEC {
+            // A fresh item can report an earlier edge: count on from there, but nothing new was delivered.
+            edgeSec = new
+        }
+    }
+
+    /// nil = no edge seen since the open.
+    func quietMs(nowMs: Int64) -> Int64? {
+        edgeSec == nil ? nil : max(0, nowMs - grownAtMs)
+    }
+}
+
 /// Android `P/PlayerLiveTuneIn.kt:75-170` `LiveTuneInRuntime`: the catch-up fields, and (2.4 T11) the rejoin state and
 /// the own-open log. Per tune-in; touched on the main actor only, except the own opens, which are lock-guarded. A
 /// "player" is one load generation of the session coordinator (Android: one ExoPlayer instance).
@@ -133,6 +191,11 @@ final class LiveTVGlassTuneInRuntime {
     var generation = -1
     var readySinceMs: Int64 = 0
     var catchUpDone = false
+    /// 2.4 T105: 1.05x was ended by a small reserve, a quiet source or the stream's end; it stays off for this tune-in,
+    /// a reconnect included.
+    var catchUpSpeedOff = false
+    /// 2.4 T105: the live edge since this device's last open.
+    var edgeWatch = LiveTVGlassEdgeWatch()
     var fast = false
     /// The load generation the 1.05x catch-up started on (Android `fastPlayer`); another one runs at the viewer's speed.
     var fastLoadGeneration: UInt64?
@@ -203,6 +266,7 @@ final class LiveTVGlassTuneInRuntime {
     func openedNow() {
         noteOwnOpen()
         pausedSinceOpen = false
+        edgeWatch = LiveTVGlassEdgeWatch()
     }
 
     func resetFor(_ newGeneration: Int) {
@@ -213,6 +277,8 @@ final class LiveTVGlassTuneInRuntime {
         rejoinResolved = false
         rejoinTuneIn = UUID()
         catchUpDone = false
+        catchUpSpeedOff = false
+        edgeWatch = LiveTVGlassEdgeWatch()
         fast = false
         seekResultLogAtMs = 0
         ownOpensLock.lock()

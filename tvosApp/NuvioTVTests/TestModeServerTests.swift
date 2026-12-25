@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import NuvioTV
 
@@ -62,6 +63,18 @@ final class TestModeServerTests: XCTestCase {
             XCTAssertEqual(text, "v=1 seq=\(count)\n")
             XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Type"), "text/plain; charset=utf-8")
             XCTAssertNil(response.value(forHTTPHeaderField: "Content-Disposition"))
+        }
+    }
+
+    func testOnlyTheStateServerTakesWaitingAsNotOpen() {
+        let waiting = NWListener.State.waiting(.posix(.ENETDOWN))
+        XCTAssertTrue(NWListener.State.isNotOpen(waiting, waitingFails: true), "The state server")
+        XCTAssertFalse(NWListener.State.isNotOpen(waiting, waitingFails: false), "Export")
+        for waitingFails in [true, false] {
+            XCTAssertTrue(NWListener.State.isNotOpen(.failed(.posix(.EADDRINUSE)), waitingFails: waitingFails))
+            XCTAssertFalse(NWListener.State.isNotOpen(.setup, waitingFails: waitingFails))
+            XCTAssertFalse(NWListener.State.isNotOpen(.ready, waitingFails: waitingFails))
+            XCTAssertFalse(NWListener.State.isNotOpen(.cancelled, waitingFails: waitingFails))
         }
     }
 
