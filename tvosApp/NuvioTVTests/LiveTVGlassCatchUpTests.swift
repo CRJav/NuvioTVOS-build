@@ -89,14 +89,83 @@ final class LiveTVGlassCatchUpTests: XCTestCase {
         XCTAssertEqual(block(18, quiet: true), "source quiet")
     }
 
-    /// The normal 4 to 6 s between two pieces, and the 3.5 s seen on steady channels, do not end it; under 3 s does.
+    /// The normal 4 to 6 s between two pieces and a late piece do not end it; under 1.5 s does (3 s until 2.4 T113).
     func testEndsWhenThePlayersReserveFalls() {
-        for player in [6_000, 4_000, 3_500, 3_000] as [Int64] {
+        for player in [6_000, 4_000, 3_000, 2_999, 1_501, 1_500] as [Int64] {
             XCTAssertNil(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: player, sourceQuiet: false), "\(player)")
         }
-        XCTAssertEqual(
-            Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: 2_999, sourceQuiet: false), "player reserve low"
-        )
+        for player in [1_499, 1_000, 0] as [Int64] {
+            XCTAssertEqual(
+                Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: player, sourceQuiet: false),
+                "player reserve low", "\(player)"
+            )
+        }
+    }
+
+    /// Device check 9: the five runs that ended by `player reserve low` with `left=` as here and `player=2s`, which is 2.0
+    /// to 2.99 s. The two other limits still end a run with such a reserve.
+    func testTheEarlyEndsOfDeviceCheck9GoOn() {
+        for left in [8.03, 14.15, 14.87, 15.96, 11.14] {
+            for player in [2_000, 2_990] as [Int64] {
+                XCTAssertNil(
+                    Rules.catchUpSpeedStopReason(edgeDistanceSec: left, unknownLooks: 0, playerAheadMs: player, sourceQuiet: false),
+                    "\(left) \(player)"
+                )
+            }
+        }
+        XCTAssertEqual(Rules.catchUpSpeedStopReason(edgeDistanceSec: 2.07, unknownLooks: 0, playerAheadMs: 2_000, sourceQuiet: false), "near live edge")
+        XCTAssertEqual(Rules.catchUpSpeedStopReason(edgeDistanceSec: 9, unknownLooks: 0, playerAheadMs: 2_000, sourceQuiet: true), "source quiet")
+    }
+
+    /// The start still wants 3 s in the player, so a run never starts next to its own end limit.
+    func testAStartHasRoomToTheReserveLimit() {
+        XCTAssertEqual(Rules.CATCH_UP_START_PLAYER_MS, 3_000)
+        XCTAssertGreaterThanOrEqual(Rules.CATCH_UP_START_PLAYER_MS - Rules.CATCH_UP_STOP_PLAYER_MS, 1_500)
+    }
+
+    // MARK: The run's lowest reserve in the export (2.4 T113)
+
+    func testTheLowestReserveOfARun() {
+        var low = LiveTVGlassReserveLow()
+        XCTAssertEqual(low.text, "lowest=-")
+        for ms in [4_800, 2_040, 5_900] as [Int64] { low.note(playerAheadMs: ms) }
+        XCTAssertEqual(low.lowestMs, 2_040)
+        XCTAssertEqual(low.text, "lowest=2.0s")
+    }
+
+    /// Rounded down: an end under the limit must not read as the limit.
+    func testTheLowestReserveIsRoundedDown() {
+        for (ms, text) in [(1_499, "1.4s"), (1_500, "1.5s"), (2_999, "2.9s"), (12_050, "12.0s"), (40, "0.0s")] as [(Int64, String)] {
+            var low = LiveTVGlassReserveLow()
+            low.note(playerAheadMs: ms)
+            XCTAssertEqual(low.text, "lowest=\(text)")
+        }
+    }
+
+    /// The engine says 0 for an empty player and for one it cannot read: counted, never the lowest value.
+    func testAnUnreadableReserveIsNotZero() {
+        var low = LiveTVGlassReserveLow()
+        low.note(playerAheadMs: 0)
+        XCTAssertNil(low.lowestMs)
+        XCTAssertEqual(low.text, "lowest=- unread=1")
+        low.note(playerAheadMs: 3_100)
+        low.note(playerAheadMs: 0)
+        XCTAssertEqual(low.text, "lowest=3.1s unread=2")
+    }
+
+    func testTheLowestReserveStartsAnewWithEachRun() {
+        let runtime = LiveTVGlassTuneInRuntime()
+        runtime.fastStarted(aheadSec: 20, playerAheadMs: 4_200, loadGeneration: 7, nowMs: 1_000)
+        XCTAssertTrue(runtime.fast)
+        XCTAssertEqual(runtime.fastLoadGeneration, 7)
+        XCTAssertEqual(runtime.fastStartAheadSec, 20)
+        XCTAssertEqual(runtime.fastStartedAtMs, 1_000)
+        XCTAssertEqual(runtime.reserveLow.text, "lowest=4.2s")
+        runtime.reserveLow.note(playerAheadMs: 1_700)
+        runtime.reserveLow.note(playerAheadMs: 0)
+        XCTAssertEqual(runtime.reserveLow.text, "lowest=1.7s unread=1")
+        runtime.fastStarted(aheadSec: 18, playerAheadMs: 5_300, loadGeneration: 8, nowMs: 60_000)
+        XCTAssertEqual(runtime.reserveLow.text, "lowest=5.3s")
     }
 
     /// The player is still full from the engine's cache, but nothing new has come.

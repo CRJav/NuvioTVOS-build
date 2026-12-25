@@ -64,11 +64,14 @@ enum LiveTVGlassTuneInRules {
     /// tvOS only (2.4 T109): how often the distance is read while 1.05x runs, in ms.
     static let CATCH_UP_LOOK_MS: Int64 = 250
     /// tvOS only (2.4 T105, device check 7 fault E): what the system player itself must hold before 1.05x starts, in ms.
-    /// 2.4 T109: the distance to the live edge decides now; this only keeps a run from starting under its own end limit.
+    /// 2.4 T109: the distance to the live edge decides now; this only keeps a run from starting close to its own end limit.
+    /// 2.4 T113: stays; the seven starts of device check 9 had 4 to 6 s, none was refused by it, and it is 1.5 s over the end.
     static let CATCH_UP_START_PLAYER_MS: Int64 = 3_000 // was 6_000: the player mostly holds 4 to 6 s, so it hardly ever ran
-    /// tvOS only: 1.05x ends under this. Channels that deliver steadily were never seen under 3.5 s, so the normal
-    /// up and down between two pieces does not end it.
-    static let CATCH_UP_STOP_PLAYER_MS: Int64 = 3_000
+    /// tvOS only: 1.05x ends under this, looked at once a second. The player holds 4 to 6 s at either speed (the engine asks
+    /// for 4 s, one piece is 2 s). In device check 9 (2.4 T112) a late piece took it to 2.0 to 2.99 s for a moment, and with
+    /// 3 s that ended five of seven runs. 3 s protected little: 1.05x plays them out only 0.14 s sooner than 1.0x, 1.5 s
+    /// only 0.07 s sooner. 1.5 s is chosen, not measured.
+    static let CATCH_UP_STOP_PLAYER_MS: Int64 = 1_500 // was 3_000
     /// tvOS only: the source counts as quiet when the live edge has not grown for one step of it plus this (2.4 T111: was
     /// the target duration plus this; with gaps of 5.3 s at 3 s that ended a healthy run). Read here once a second.
     static let CATCH_UP_QUIET_MARGIN_SEC: Double = 2
@@ -311,6 +314,27 @@ struct LiveTVGlassEdgeWatch {
     }
 }
 
+/// tvOS only (2.4 T113): the least the system player held at the looks of one 1.05x run, for the export's end line.
+struct LiveTVGlassReserveLow {
+    private(set) var lowestMs: Int64?
+    /// Looks that read 0: the engine gives 0 for an empty player and for one it cannot read, so it is counted, not written.
+    private(set) var unreadLooks = 0
+
+    mutating func note(playerAheadMs: Int64) {
+        guard playerAheadMs > 0 else {
+            unreadLooks += 1
+            return
+        }
+        lowestMs = min(lowestMs ?? playerAheadMs, playerAheadMs)
+    }
+
+    /// Rounded down as `player=` is, so a reserve under the limit of 1.5 s never reads `1.5s`.
+    var text: String {
+        let lowest = lowestMs.map { "\($0 / 1_000).\($0 % 1_000 / 100)s" } ?? "-"
+        return "lowest=\(lowest)" + (unreadLooks > 0 ? " unread=\(unreadLooks)" : "")
+    }
+}
+
 /// Android `P/PlayerLiveTuneIn.kt:75-170` `LiveTuneInRuntime`: the catch-up fields, and (2.4 T11) the rejoin state and
 /// the own-open log. Per tune-in; touched on the main actor only, except the own opens, which are lock-guarded. A
 /// "player" is one load generation of the session coordinator (Android: one ExoPlayer instance).
@@ -331,6 +355,8 @@ final class LiveTVGlassTuneInRuntime {
     var fastLoadGeneration: UInt64?
     var fastStartAheadSec: Int64 = 0
     var fastStartedAtMs: Int64 = 0
+    /// 2.4 T113: the player's lowest reserve in the running (or last) 1.05x run; new with each run (`fastStarted`).
+    var reserveLow = LiveTVGlassReserveLow()
     /// 2.4 T110: the Dolby jump was asked for in this tune-in; there is no second one, a reconnect included.
     var jumped = false
     /// The clock right after the engine's seek came back (nil = still under way), and how long that took.
@@ -391,6 +417,16 @@ final class LiveTVGlassTuneInRuntime {
         ownOpensLock.lock()
         defer { ownOpensLock.unlock() }
         return (ownOpensEpochSec, ownOpensUptimeMs.map { Double(nowUptimeMs - $0) / 1_000 })
+    }
+
+    /// 2.4 T113: a 1.05x run starts; its first look is the one that let it start.
+    func fastStarted(aheadSec: Int64, playerAheadMs: Int64, loadGeneration: UInt64, nowMs: Int64) {
+        fast = true
+        fastLoadGeneration = loadGeneration
+        fastStartAheadSec = aheadSec
+        fastStartedAtMs = nowMs
+        reserveLow = LiveTVGlassReserveLow()
+        reserveLow.note(playerAheadMs: playerAheadMs)
     }
 
     /// Android `openedNow`: a new open of this device's stream is noted, and ends a pause's effect.

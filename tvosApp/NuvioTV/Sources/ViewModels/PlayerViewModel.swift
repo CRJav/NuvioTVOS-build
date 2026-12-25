@@ -9942,7 +9942,7 @@ class PlayerViewModel: ObservableObject {
             rt.fast = false
             rt.catchUpDone = true
             print("[LiveTVGlass] catch-up method=SPEED end=-1s start=\(rt.fastStartAheadSec)s reason=player released (Home or left the player) elapsed=\((Self.liveTVGlassNowMs() - rt.fastStartedAtMs) / 1_000)s")
-            LiveTVGlassLiveTrace.log("catchup end reason=player released start=\(rt.fastStartAheadSec)s")
+            LiveTVGlassLiveTrace.log("catchup end reason=player released start=\(rt.fastStartAheadSec)s \(rt.reserveLow.text)")
         }
         rt.fastLoadGeneration = nil
         rt.lastLoadGeneration = nil
@@ -10020,12 +10020,13 @@ class PlayerViewModel: ObservableObject {
             logLiveTVGlassCatchUpEdge("end rebuilt", engine) // 2.4 T109: already the new item's values
             engine.setRate(playbackSpeed.rawValue)
             print("[LiveTVGlass] catch-up method=SPEED ended: the player was rebuilt (new instance runs at the viewer's speed)")
-            LiveTVGlassLiveTrace.log("catchup end reason=player rebuilt start=\(rt.fastStartAheadSec)s")
+            LiveTVGlassLiveTrace.log("catchup end reason=player rebuilt start=\(rt.fastStartAheadSec)s \(rt.reserveLow.text)")
         }
         // A running PCM catch-up ends when the buffer is under the target, the setting goes off, or the track turns Dolby.
         // 2.4 T11: the channel the rejoin watch reads (nil on a Home start: the watch reads nothing).
         let rejoinChannel = IPTVLivePlaybackBridge.shared.currentChannel ?? liveTVGlass?.channel
         if rt.fast {
+            rt.reserveLow.note(playerAheadMs: buffer.aheadMs) // 2.4 T113
             let path = Self.liveTVGlassAudioPath(engine)
             if rt.reopenRunning {
                 // 2.4 T11: a rejoin reopen's break is named as such.
@@ -10584,10 +10585,10 @@ class PlayerViewModel: ObservableObject {
             } else {
                 logLiveTVGlassCatchUpEdge("start \(stepText)", engine) // before the rate changes
                 engine.setRate(LiveTVGlassTuneInRules.catchUpSpeedFor(running: true))
-                rt.fast = true
-                rt.fastLoadGeneration = sessionCoordinator.loadGeneration
-                rt.fastStartAheadSec = aheadSec
-                rt.fastStartedAtMs = nowMs
+                rt.fastStarted(
+                    aheadSec: aheadSec, playerAheadMs: buffer.aheadMs,
+                    loadGeneration: sessionCoordinator.loadGeneration, nowMs: nowMs
+                )
                 startLiveTVGlassCatchUpLook()
                 // Android also calls AutoDelayStore.noteLagChanged (the Sports card delay): 2.6/2.7 (R2.3-005).
                 print("[LiveTVGlass] catch-up method=SPEED start=\(aheadSec)s speed=\(LiveTVGlassTuneInRules.CATCH_UP_SPEED) audio=\(audio) channel=\(key)")
@@ -10732,10 +10733,11 @@ class PlayerViewModel: ObservableObject {
         )
         // 2.4 T111: an item change leaves the edge unread for a moment.
         rt.unknownEdgeLooks = edgeDistanceSec == nil ? rt.unknownEdgeLooks + 1 : 0
+        let playerAheadMs = aether.liveTVGlassBufferAheadMs().aheadMs
+        rt.reserveLow.note(playerAheadMs: playerAheadMs) // 2.4 T113
         guard let stop = LiveTVGlassTuneInRules.catchUpEdgeStop(
             edgeDistanceSec: edgeDistanceSec, unknownLooks: rt.unknownEdgeLooks
         ) else { return }
-        let playerAheadMs = aether.liveTVGlassBufferAheadMs().aheadMs
         rt.catchUpSpeedOff = true
         endLiveTVGlassCatchUpSpeed(
             reason: stop,
@@ -10776,7 +10778,7 @@ class PlayerViewModel: ObservableObject {
         let elapsedMs = Self.liveTVGlassNowMs() - rt.fastStartedAtMs
         print("[LiveTVGlass] catch-up method=SPEED end=\(endAheadSec ?? -1)s start=\(rt.fastStartAheadSec)s reason=\(reason) elapsed=\(elapsedMs / 1_000)s")
         let player = playerAheadSec.map { " player=\($0)s" } ?? ""
-        LiveTVGlassLiveTrace.log("catchup end reason=\(reason) ahead=\(endAheadSec ?? -1)s\(player) start=\(rt.fastStartAheadSec)s elapsed=\(elapsedMs / 1_000)s")
+        LiveTVGlassLiveTrace.log("catchup end reason=\(reason) ahead=\(endAheadSec ?? -1)s\(player) start=\(rt.fastStartAheadSec)s elapsed=\(elapsedMs / 1_000)s \(rt.reserveLow.text)")
     }
 
     // MARK: - Glass live player open errors and backup stream (2.3 T8)
