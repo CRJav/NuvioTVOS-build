@@ -350,7 +350,8 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
         let traceShare = maxBytes / 2
         while var trace = candidate.liveTrace, !trace.isEmpty,
               let traceData = try? encoder.encode(trace), traceData.count > traceShare {
-            trace.removeFirst(min(Self.traceTrimStep, trace.count)) // 2.4 T95: was a third (600, 400, 267 lines)
+            // 2.4 T95: was a third (600, 400, 267 lines). 2.4 T109: the item ends and catch-up readings go last.
+            trace = LiveTVGlassTraceDetail.newest(trace, maximum: max(0, trace.count - Self.traceTrimStep)) { $0.message }
             candidate.liveTrace = trace
             if let data = try? encoder.encode(candidate), data.count <= maxBytes {
                 return data
@@ -364,7 +365,7 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
             }
         }
         while var trace = candidate.liveTrace, !trace.isEmpty {
-            trace.removeFirst(min(max(1, trace.count / 3), trace.count))
+            trace = LiveTVGlassTraceDetail.newest(trace, maximum: trace.count - max(1, trace.count / 3)) { $0.message }
             candidate.liveTrace = trace
             if let data = try? encoder.encode(candidate), data.count <= maxBytes {
                 return data

@@ -87,6 +87,9 @@ final class TestModeCenter: ObservableObject {
     ) -> (@MainActor () -> Void)
 
     @Published private(set) var isOn: Bool
+    /// 2.4 T110: "Catch up after tune-in" takes every track for Dolby, so its jump runs on an AAC channel. Never stored:
+    /// off at every switch-on, at every start of the app and with the mode.
+    @Published private var asDolby = false
     /// The request a screen may take now (`handOver`).
     @Published private(set) var pending: Request?
 
@@ -156,9 +159,17 @@ final class TestModeCenter: ObservableObject {
         }
         defaults.set(now().timeIntervalSince1970, forKey: TestModeSwitch.sinceKey)
         defaults.set(true, forKey: TestModeSwitch.key)
+        asDolby = false
         isOn = true
         openServer()
         startExpiryWatch()
+    }
+
+    /// The override as it counts now; read by the catch-up decision only, which never changes the sound.
+    var catchUpAsDolby: Bool { asDolby && isLive }
+
+    func setCatchUpAsDolby(_ on: Bool) {
+        asDolby = on && isLive
     }
 
     /// Turns the mode off when its 12 hours are over or the clock was set back before its start.
@@ -171,6 +182,7 @@ final class TestModeCenter: ObservableObject {
         defaults.set(false, forKey: TestModeSwitch.key)
         defaults.removeObject(forKey: TestModeSwitch.sinceKey)
         if let current { end(current, .failed) }
+        asDolby = false
         isOn = false
         stopExpiryWatch()
         closeServer()
@@ -368,6 +380,7 @@ final class TestModeCenter: ObservableObject {
             memoryMB: memory.virtualMB,
             availableMB: memory.availableMB,
             avioMB: TestModeAvio.last,
+            asDolby: catchUpAsDolby,
             link: link,
             probe: Self.focusProbe()
         )

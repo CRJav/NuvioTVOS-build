@@ -66,8 +66,58 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         for kind in Detail.allCases {
             XCTAssertEqual(kept.filter { Detail.of(traceLine: $0) == kind }.count, kind.maximumKept)
         }
-        XCTAssertEqual(kept.count - opens.count, 66)
+        XCTAssertEqual(kept.count - opens.count, 76) // was 66 before 2.4 T109: 4 more `eng-end`, 6 `catch-edge`
         XCTAssertEqual(kept.last, ring.last)
+    }
+
+    // MARK: - Where the item ended (2.4 T109)
+
+    /// A full trace drops the oldest other line first; the ends and the catch-up readings go only when nothing else is left.
+    func testItemEndsAndCatchUpReadingsLeaveLast() {
+        let end = stored("eng-end item at=1.00s"), start = stored("catch-edge start at=1.00s")
+        let opens = (0..<10).map { stored("open site=zap \($0)", $0) }
+        let ring = [end, start] + opens
+        XCTAssertEqual(Detail.newest(ring, maximum: 12) { $0 }, ring)
+        XCTAssertEqual(Detail.newest(ring, maximum: 4) { $0 }, [end, start] + opens.suffix(2))
+        XCTAssertEqual(Detail.newest(ring, maximum: 1) { $0 }, [start])
+        XCTAssertEqual(Detail.newest(ring, maximum: 0) { $0 }, [])
+        XCTAssertEqual(Detail.newest([stored("eng-65 a"), opens[0]], maximum: 1) { $0 }, [opens[0]])
+    }
+
+    /// The export's own cut keeps them too, although they are the oldest lines of the trace.
+    func testTheExportKeepsAnOldItemEnd() throws {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let old = [stored("catch-edge start at=1.00s"), stored("eng-end item at=2.00s"), stored("catch-edge end at=2.00s")]
+        let opens = (0..<590).map { stored("open site=player-zap \($0) " + String(repeating: "y", count: 200)) }
+        let report = PlaybackDiagnosticsExportReport(
+            exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, httpErrors: [], recentLogs: [],
+            timeline: nil, liveTrace: (old + opens).map { .init(timestamp: at, source: "LiveTVGlassTrace", message: $0) }
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let trace = try XCTUnwrap(
+            decoder.decode(PlaybackDiagnosticsExportReport.self, from: XCTUnwrap(report.encoded())).liveTrace
+        ).map(\.message)
+        XCTAssertLessThan(trace.count, old.count + opens.count)
+        XCTAssertEqual(Array(trace.prefix(3)), old)
+        XCTAssertEqual(trace.last, opens.last)
+    }
+
+    func testTheEdgeReading() {
+        typealias Reading = LiveTVGlassEdgeReading
+        XCTAssertEqual(
+            Reading(
+                positionSec: 18.37, liveEdgeSec: 14.47, targetDurationSec: 2,
+                lastRateChange: .init(reason: "playheadReachedLiveEdge", rate: 1, atMs: 1_000)
+            ).text(nowMs: 3_500),
+            "at=18.37s edge=14.47s left=-3.90s td=2.00s lastRate=playheadReachedLiveEdge to=1.00 ago=2.50s"
+        )
+        XCTAssertEqual(
+            Reading(positionSec: 5, liveEdgeSec: nil, targetDurationSec: nil, lastRateChange: nil).text(nowMs: 0),
+            "at=5.00s edge=- left=- td=- lastRate=-"
+        )
+        XCTAssertEqual(Reading.shortReason("AVPlayerRateDidChangeReasonSetRateCalled"), "SetRateCalled")
+        XCTAssertEqual(Reading.shortReason("http://192.168.1.100/a b"), "http1921681100ab")
     }
 
     /// The export cuts the trace to its share; the kept details may not cost a third of the other lines.

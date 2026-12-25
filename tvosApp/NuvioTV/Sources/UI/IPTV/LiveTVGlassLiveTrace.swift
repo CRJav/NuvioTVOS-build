@@ -441,17 +441,12 @@ enum LiveTVGlassLiveTrace {
         trimLocked()
     }
 
-    /// Caller holds the lock: oldest lines go first.
+    /// Caller holds the lock: oldest lines go first, those that outlive the others (2.4 T109) after them.
     private static func trimLocked() {
-        var drop = 0
-        var bytes = state.bytes
-        while state.lines.count - drop > maximumLines || bytes > maximumBytes, drop < state.lines.count {
-            bytes -= state.lines[drop].text.utf8.count + 1
-            drop += 1
+        while !state.lines.isEmpty, state.lines.count > maximumLines || state.bytes > maximumBytes {
+            state.lines = LiveTVGlassTraceDetail.newest(state.lines, maximum: state.lines.count - 1) { $0.text }
+            state.bytes = state.lines.reduce(0) { $0 + $1.text.utf8.count + 1 }
         }
-        guard drop > 0 else { return }
-        state.lines.removeFirst(drop)
-        state.bytes = bytes
     }
 
     /// The previous run's ring, read once (before any new line in memory), with no handler or observer installed.
@@ -481,7 +476,8 @@ enum LiveTVGlassLiveTrace {
         }
         state.fileLineCount = lines.count
         // 2.4 T95: the file keeps every line until its next rewrite, so the places are counted here too.
-        return Array(LiveTVGlassTraceDetail.pruned(lines) { $0.text }.suffix(maximumLines))
+        let pruned = LiveTVGlassTraceDetail.pruned(lines) { $0.text }
+        return LiveTVGlassTraceDetail.newest(pruned, maximum: maximumLines) { $0.text } // 2.4 T109: was `suffix`
     }
 
     private static func encode(_ line: Line) -> String {

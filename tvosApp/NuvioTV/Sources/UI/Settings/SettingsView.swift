@@ -16986,6 +16986,26 @@ private struct TestModeSettingsRow: View {
     }
 }
 
+/// 2.4 T110: Test Mode's override for the Dolby jump of "Catch up after tune-in"; no row while the mode is off.
+private struct TestModeDolbyRow: View {
+    let accentColor: Color
+    @ObservedObject private var center = TestModeCenter.shared
+
+    var body: some View {
+        if center.isOn {
+            SettingsToggleRow(
+                title: L10n.string("tvos_settings_test_mode_dolby", fallback: "Test Mode: Treat Sound as Dolby"),
+                subtitle: L10n.string(
+                    "tvos_settings_test_mode_dolby_detail",
+                    fallback: "Makes Catch up after tune-in jump forward as it does with Dolby. The sound stays as it is. Off again when Test Mode or the app ends."
+                ),
+                isOn: Binding(get: { center.catchUpAsDolby }, set: { center.setCatchUpAsDolby($0) }),
+                accentColor: accentColor
+            )
+        }
+    }
+}
+
 private struct AdvancedSettingsView: View {
     let accentColor: Color
 
@@ -17054,6 +17074,7 @@ private struct AdvancedSettingsView: View {
                         closeCover: { showingPlaybackHistory = false },
                         consume: { openHistoryForTestLink() }
                     ))
+                TestModeDolbyRow(accentColor: accentColor)
                 #endif
 
                 // Whether the app can hand its rows to the Top Shelf extension: a sideloaded

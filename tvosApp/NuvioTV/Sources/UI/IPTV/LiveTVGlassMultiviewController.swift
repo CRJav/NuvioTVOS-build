@@ -610,6 +610,7 @@ final class LiveTVGlassMultiviewController: ObservableObject {
             )
             // The pane's `load` binds with aspect-fill; the tile fits the picture instead.
             pane.engine.videoGravity = .resizeAspect
+            LiveTVGlassEdgeTrace.shared.follow(pane.engine) // 2.4 T109: trace only
         }
     }
 

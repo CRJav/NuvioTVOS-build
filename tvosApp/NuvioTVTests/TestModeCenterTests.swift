@@ -97,6 +97,36 @@ final class TestModeCenterTests: XCTestCase {
         XCTAssertEqual(server.stops, 1)
     }
 
+    // MARK: 2.4 T110: the Dolby override
+
+    func testTheOverrideWorksOnlyWithTheModeOn() throws {
+        let center = try makeCenter(on: false)
+        center.setCatchUpAsDolby(true)
+        XCTAssertFalse(center.catchUpAsDolby)
+        center.setOn(true)
+        XCTAssertFalse(center.catchUpAsDolby, "Off at the switch-on")
+        center.setCatchUpAsDolby(true)
+        XCTAssertTrue(center.catchUpAsDolby)
+        center.setOn(false)
+        XCTAssertFalse(center.catchUpAsDolby)
+        center.setOn(true)
+        XCTAssertFalse(center.catchUpAsDolby, "Off at every switch-on")
+    }
+
+    func testTheOverrideEndsWithTheTwelveHoursAndIsNotStored() throws {
+        let clock = Clock()
+        let center = try makeCenter(clock: clock)
+        let defaults = try suite()
+        let stored = defaults.persistentDomain(forName: suiteName)?.keys.sorted()
+        center.setCatchUpAsDolby(true)
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?.keys.sorted(), stored)
+        XCTAssertFalse(makeCenter(defaults: defaults, clock: clock).catchUpAsDolby, "Off after a restart of the app")
+        clock.now.addTimeInterval(12 * 3600)
+        XCTAssertFalse(center.catchUpAsDolby)
+        center.setCatchUpAsDolby(true)
+        XCTAssertFalse(center.catchUpAsDolby)
+    }
+
     func testRequestIsTakenOnceByItsProfile() throws {
         let center = try makeCenter()
         let request = try XCTUnwrap(center.begin(.play(channel: "One"), profileID: "1"))

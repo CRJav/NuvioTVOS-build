@@ -14,19 +14,25 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
     case timeStep = "eng-step"
     /// 2.4 T104: the engine got a standing picture going again, or changed the item for a new playlist.
     case standstill = "eng-stand"
+    /// 2.4 T109: where the playhead and the live edge were as the faster speed started and ended (`LiveTVGlassEdgeReading`).
+    case catchUpEdge = "catch-edge"
 
-    /// Places in the trace, 66 together. `still` holds two whole stops.
+    /// Places in the trace, 76 together (was 66). `still` holds two whole stops.
     var maximumKept: Int {
         switch self {
         case .still: return 2 * LiveTVGlassStillWatch.maximumLinesPerStop
         case .slowRead: return 5
         case .window: return 10
         case .consumer: return 6
-        case .itemEnd: return 4
+        case .itemEnd: return 8 // was 4; two lines for one end since 2.4 T109
         case .timeStep: return 3
         case .standstill: return 8
+        case .catchUpEdge: return 6 // three runs; more would cost the export too many opens
         }
     }
+
+    /// 2.4 T109: these few lines leave a full trace or export last, not oldest first.
+    var outlivesOthers: Bool { self == .itemEnd || self == .catchUpEdge }
 
     /// Healthy live channels read up to 5.3 s in one piece (check 6).
     static let SLOW_READ_MIN_MS = 7_000
@@ -51,6 +57,25 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
             result.append(line)
         }
         return result.reversed()
+    }
+
+    /// `lines` (oldest first) cut to `maximum`: the oldest go first, those that outlive the others only after them.
+    static func newest<Line>(_ lines: [Line], maximum: Int, text: (Line) -> String) -> [Line] {
+        guard lines.count > maximum else { return lines }
+        let outlives = lines.map { of(traceLine: text($0))?.outlivesOthers == true }
+        var others = min(lines.count - max(0, maximum), outlives.filter { !$0 }.count)
+        var kept = lines.count - max(0, maximum) - others
+        var result: [Line] = []
+        for (line, stays) in zip(lines, outlives) {
+            if stays, kept > 0 {
+                kept -= 1
+            } else if !stays, others > 0 {
+                others -= 1
+            } else {
+                result.append(line)
+            }
+        }
+        return result
     }
 
     /// The trace event for an engine line worth keeping; nil for the rest.
@@ -85,6 +110,38 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
         // `ledger` is one line per piece of a film or recording.
         if line.contains("] #65 ") { return line.contains("#65 ledger") ? nil : .consumer }
         return nil
+    }
+}
+
+/// 2.4 T109: where a live item stands against its own live edge. Numbers and fixed words only.
+struct LiveTVGlassEdgeReading: Equatable {
+    /// The player's last rate change that named a reason. The stop at an item's end names none and would hide it.
+    struct RateChange: Equatable {
+        let reason: String
+        let rate: Float
+        let atMs: Int64
+    }
+
+    let positionSec: Double
+    let liveEdgeSec: Double?
+    let targetDurationSec: Double?
+    let lastRateChange: RateChange?
+
+    /// The reason as AVFoundation names it, without its prefix.
+    static func shortReason(_ rawValue: String) -> String {
+        let prefix = "AVPlayerRateDidChangeReason"
+        let name = rawValue.hasPrefix(prefix) ? rawValue.dropFirst(prefix.count) : Substring(rawValue)
+        return String(name.filter { $0.isLetter || $0.isNumber }.prefix(60))
+    }
+
+    func text(nowMs: Int64) -> String {
+        func hundredths(_ value: Double?) -> String { value.map { String(format: "%.2fs", $0) } ?? "-" }
+        let left = LiveTVGlassTuneInRules.edgeDistanceSec(positionSec: positionSec, liveEdgeSec: liveEdgeSec)
+        let rate = lastRateChange.map {
+            "\($0.reason) to=\(String(format: "%.2f", $0.rate)) ago=\(hundredths(Double(max(0, nowMs - $0.atMs)) / 1_000))"
+        }
+        return "at=\(hundredths(positionSec)) edge=\(hundredths(liveEdgeSec)) left=\(hundredths(left)) "
+            + "td=\(hundredths(targetDurationSec)) lastRate=\(rate ?? "-")"
     }
 }
 

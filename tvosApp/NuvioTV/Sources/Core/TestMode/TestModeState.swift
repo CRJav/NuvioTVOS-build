@@ -55,6 +55,8 @@ struct TestModeState: Equatable, Sendable {
     var memoryMB: Double?
     var availableMB: Double?
     var avioMB: Int?
+    /// 2.4 T110: the override is on, so a jump of "Catch up after tune-in" is no proof of Dolby.
+    var asDolby = false
     var link: Link?
     var probe: Probe?
 
@@ -71,6 +73,7 @@ struct TestModeState: Equatable, Sendable {
             "memMB=\(Self.number(memoryMB))",
             "availMB=\(Self.number(availableMB))",
             "avioMB=\(avioMB.map(String.init) ?? "-")",
+            "asDolby=\(asDolby ? "on" : "off")",
             "link=\(link.map { "\($0.kind?.rawValue ?? "-"):\($0.result.rawValue)" } ?? "-")",
             "probe=\(probe.map { "\($0.className),label:\($0.hasLabel ? "y" : "n"),id:\($0.hasID ? "y" : "n")" } ?? "none")",
         ].joined(separator: " ")

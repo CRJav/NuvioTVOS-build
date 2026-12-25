@@ -335,6 +335,7 @@ enum LiveTVGlassStreamSettle {
             return
         }
         self.controller = controller
+        LiveTVGlassEdgeTrace.shared.follow(controller.engine) // 2.4 T109: trace only
         // 2.3 T9: the preview's open is a new open on the app's one sid list (Android LiveTvPreviewVideo).
         let headers = LiveTVGlassOpenSids.merged(resolved.headers, with: LiveTVGlassOpenSids.shared.nextOpenHeaders())
         let target = Target(url: resolved.url, headers: headers)

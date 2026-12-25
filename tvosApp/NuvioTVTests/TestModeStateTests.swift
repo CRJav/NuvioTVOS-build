@@ -19,15 +19,21 @@ final class TestModeStateTests: XCTestCase {
         XCTAssertEqual(
             state.line,
             "v=1 seq=41 screen=player focus=player.action.captions player=playing pos=63 len=3600 tiles=0 memMB=536 "
-                + "availMB=1561 avioMB=1011 link=play:ok probe=UIKitFocusableViewResponderItem,label:n,id:n"
+                + "availMB=1561 avioMB=1011 asDolby=off link=play:ok probe=UIKitFocusableViewResponderItem,label:n,id:n"
         )
     }
 
     func testEmptyLine() {
         XCTAssertEqual(
             TestModeState().line,
-            "v=1 seq=0 screen=other focus=other player=none pos=- len=- tiles=0 memMB=- availMB=- avioMB=- link=- probe=none"
+            "v=1 seq=0 screen=other focus=other player=none pos=- len=- tiles=0 memMB=- availMB=- avioMB=- asDolby=off link=- probe=none"
         )
+    }
+
+    func testTheOverrideShows() {
+        var state = TestModeState()
+        state.asDolby = true
+        XCTAssertTrue(state.line.contains(" asDolby=on "))
     }
 
     func testNumbersThatAreNone() {
@@ -75,7 +81,7 @@ final class TestModeStateTests: XCTestCase {
                 state.probe = .init(className: secret, hasLabel: true, hasID: true)
                 XCTAssertEqual(
                     state.line,
-                    "v=1 seq=0 screen=other focus=other player=none pos=- len=- tiles=0 memMB=- availMB=- avioMB=- "
+                    "v=1 seq=0 screen=other focus=other player=none pos=- len=- tiles=0 memMB=- availMB=- avioMB=- asDolby=off "
                         + "link=\(link.kind.rawValue):no-match probe=other,label:y,id:y"
                 )
             }
