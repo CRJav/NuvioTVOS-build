@@ -28,7 +28,8 @@ struct LiveStandstillStep {
     /// How long the state must last before a swap when nothing could be resumed. AVPlayer ends an ordinary
     /// stall by itself in about 2 s (one playlist poll).
     static let swapWithoutResumeSeconds: Double = 2.5
-    /// A fresh item gets this long to start; the slowest seen took 3.7 s.
+    /// A fresh item gets this long to start; the slowest seen took 3.7 s. The session's first item gets it
+    /// from its first picture, which can show while the join is still held.
     static let itemSettleSeconds: Double = 5
     /// Between two swaps of this kind, across stops.
     static let secondsBetweenSwaps: Double = 20
@@ -74,6 +75,7 @@ struct LiveStandstillStep {
     enum Action: Equatable {
         case none
         case resume(stoodFor: Double)
+        /// Counts only once the caller says `didSwap`; a swap that was refused is asked for again.
         case swap(stoodFor: Double)
         /// The picture has moved again long enough after at least one step.
         case over
@@ -85,6 +87,7 @@ struct LiveStandstillStep {
     private var readySince: Double?
     private var item: Int?
     private var itemSince = -Double.infinity
+    private var hasRolled = false
     private var resumedAt: Double?
     private var swapped = false
     private var stepTaken = false
@@ -92,10 +95,15 @@ struct LiveStandstillStep {
 
     mutating func look(now: Double, reading: Reading) -> Action {
         if item != reading.item {
-            // The first item seen is not a change; a later one is, and it may be resumed once itself.
+            // The first item seen is not a change (its time starts at the roll, below); a later one is, and
+            // it may be resumed once itself.
             if item != nil { itemSince = now }
             item = reading.item
             resumedAt = nil
+        }
+        if !hasRolled, reading.conditions.isRolledLiveLoopback {
+            hasRolled = true
+            itemSince = now
         }
         let moved = lastPosition.map { abs(reading.position - $0) >= Self.stillBelowSeconds } ?? true
         lastPosition = reading.position
@@ -133,10 +141,14 @@ struct LiveStandstillStep {
         guard waitedLongEnough, !swapped, cut >= Self.swapLeastAheadSeconds(targetDuration: targetDuration),
               now - itemSince >= Self.itemSettleSeconds,
               now - lastSwapAt >= Self.secondsBetweenSwaps else { return .none }
+        return .swap(stoodFor: stood)
+    }
+
+    /// The item was really swapped, at the look that asked for it.
+    mutating func didSwap(now: Double) {
         swapped = true
         stepTaken = true
         lastSwapAt = now
-        return .swap(stoodFor: stood)
     }
 
     /// What must be cut above the place held before this swaps. A fresh item first goes to its own live

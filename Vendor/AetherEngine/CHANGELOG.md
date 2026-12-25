@@ -29,7 +29,8 @@ the public-API contract.
   window for the outage watcher. The engine now looks every 0.5 s on a loopback live session. After 1 s in
   that state it plays from what AVPlayer holds (1.5 s or more); 1 s later, or after 2.5 s when nothing could
   be resumed, it swaps the item at the place held. Each step runs once per stop and item, a swap only with
-  the holdback plus 1 s cut ahead, not within 5 s of another item change and at most every 20 s. Never
+  the holdback plus 1 s cut ahead, not within 5 s of the first picture or of another item change and at
+  most every 20 s; a swap that a guard held back is neither logged nor counted. Never
   during a pause, a seek, picture in picture, in the background or while the outage watcher owns the swap.
   The `standstill:` log line names the step and what was held. `LiveStandstillStepTests`.
 - **A live session goes on sooner once its source cuts again (AE#446 follow-up, Nuvio host patch).** When

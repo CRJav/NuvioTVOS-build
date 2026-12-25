@@ -86,12 +86,22 @@ extension AetherEngine {
                 if position != lastPosition { fetchesWhenMoving = fetches }
                 lastPosition = position
                 let reading = self.liveStandstillReading(host: host, position: position)
-                let action = step.look(now: NativeAVPlayerHost.secondsSince(start), reading: reading)
+                let now = NativeAVPlayerHost.secondsSince(start)
+                let action = step.look(now: now, reading: reading)
                 let name: String
                 switch action {
                 case .none: continue
                 case .resume(let stood): name = "resume after \(String(format: "%.1f", stood))s"
-                case .swap(let stood): name = "swap after \(String(format: "%.1f", stood))s"
+                case .swap(let stood):
+                    // Logged and counted only when it happened: the swap has guards of its own.
+                    guard self.reloadStalledConsumerItem(
+                        position: position, liveRejoinOverride: position > 0 ? position : nil,
+                        reason: "live picture stood still") else { continue }
+                    step.didSwap(now: now)
+                    // The #65 ladder of this stall would nudge or swap the fresh item once more.
+                    self.stallReengageTask?.cancel()
+                    self.stallReengageTask = nil
+                    name = "swap after \(String(format: "%.1f", stood))s"
                 case .over: name = "over, moving again"
                 }
                 // The host keeps 160 characters of this line.
@@ -103,16 +113,7 @@ extension AetherEngine {
                     "[AetherEngine] standstill: \(name) item=\(reading.item) at=\(at)s held=\(held)s cut=\(cut) "
                     + "td=\(target) waiting=\(waiting) fetched=\(fetches &- fetchesWhenMoving)",
                     category: .engine)
-                switch action {
-                case .none, .over: break
-                case .resume: host.resumeStandingLive()
-                case .swap:
-                    // The #65 ladder of this stall would nudge or swap the fresh item once more.
-                    self.stallReengageTask?.cancel()
-                    self.stallReengageTask = nil
-                    self.reloadStalledConsumerItem(position: position,
-                                                   liveRejoinOverride: position > 0 ? position : nil)
-                }
+                if case .resume = action { host.resumeStandingLive() }
             }
         }
     }

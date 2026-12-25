@@ -31,9 +31,11 @@ struct LiveStandstillStepTests {
     }
 
     /// Looks every 0.5 s for `seconds`. `change` sets the player before a look, `react` after an action.
+    /// A swap happens unless `refusesSwap` says otherwise at that time.
     private func run(_ player: inout Player, step: inout LiveStandstillStep, seconds: Double,
                      change: (inout Player, Double) -> Void = { _, _ in },
-                     react: (inout Player, String, Double) -> Void = { _, _, _ in }) -> [Event] {
+                     react: (inout Player, String, Double) -> Void = { _, _, _ in },
+                     refusesSwap: (Double) -> Bool = { _ in false }) -> [Event] {
         var events: [Event] = []
         for look in 0..<Int(seconds / LiveStandstillStep.lookSeconds) {
             let now = Double(look) * LiveStandstillStep.lookSeconds
@@ -47,7 +49,10 @@ struct LiveStandstillStepTests {
             switch action {
             case .none: continue
             case .resume: kind = "resume"
-            case .swap: kind = "swap"
+            case .swap:
+                if refusesSwap(now) { continue }
+                step.didSwap(now: now)
+                kind = "swap"
             case .over: kind = "over"
             }
             events.append(Event(at: now, kind: kind))
@@ -98,9 +103,37 @@ struct LiveStandstillStepTests {
     func swapAlone() {
         var player = Player()
         player.held = 0.4
-        let events = run(player)
+        var step = LiveStandstillStep()
+        // It plays first: a session that has just begun gets the settle time instead.
+        let events = run(&player, step: &step, seconds: 60, change: { $0.moving = $1 < 10 })
         #expect(events.map(\.kind) == ["swap"])
-        #expect((events.first?.at ?? 99) <= 3)
+        #expect((events.first?.at ?? 99) <= 13)
+    }
+
+    @Test("a join still held after its first picture is not swapped for 5 s, however long the open took",
+          arguments: [0.0, 4, 12])
+    func heldJoin(firstPictureAt: Double) {
+        // The first picture shows, the clock stands, too little is held for a resume, enough is cut.
+        func swaps(startsAfter: Double) -> [Double] {
+            var player = Player()
+            player.held = 0.4
+            var step = LiveStandstillStep()
+            return run(&player, step: &step, seconds: 40, change: { player, now in
+                player.conditions.isRolledLiveLoopback = now >= firstPictureAt
+                player.moving = now >= firstPictureAt + startsAfter
+            }).map(\.at)
+        }
+        #expect(swaps(startsAfter: 4.5).isEmpty)
+        #expect(swaps(startsAfter: 100) == [firstPictureAt + 5], "a join that never starts still gets its swap")
+    }
+
+    @Test("a swap that did not happen is not counted: the same stop asks again")
+    func refusedSwap() {
+        var player = Player()
+        player.held = 0.4
+        var step = LiveStandstillStep()
+        let events = run(&player, step: &step, seconds: 60, refusesSwap: { $0 < 8 })
+        #expect(events == [Event(at: 8, kind: "swap")])
     }
 
     @Test("a fresh item that stands although it holds enough is started once, and not swapped again")

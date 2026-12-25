@@ -4498,24 +4498,28 @@ public final class AetherEngine: ObservableObject {
     ///   `LiveReloadPolicy.recoveryRejoinPosition` cannot. A window closed with ENDLIST is a finite asset
     ///   whose seekable end IS the playhead, so the distance-behind-live that policy reads is zero and it
     ///   would aim at the edge, discarding the rewind the viewer kept through the whole outage.
+    /// - Parameter reason: what the log line names as the cause of a swap on the same URL.
+    /// - Returns: whether the item was swapped; false when a guard held it back.
+    @discardableResult
     func reloadStalledConsumerItem(position: Double, allowPausedConsumer: Bool = false,
                                    liveRejoinOverride: Double? = nil,
-                                   preserveLivePosition: Double? = nil, replacementURL: URL? = nil) {
+                                   preserveLivePosition: Double? = nil, replacementURL: URL? = nil,
+                                   reason: String = "#65 nudge did not revive the consumer") -> Bool {
         guard let host = nativeHost, let player = currentAVPlayer,
-              let url = replacementURL ?? (player.currentItem?.asset as? AVURLAsset)?.url else { return }
+              let url = replacementURL ?? (player.currentItem?.asset as? AVURLAsset)?.url else { return false }
         #if os(iOS) || os(tvOS)
         if UIApplication.shared.applicationState != .active || isBackgrounded {
             pendingInactiveRecovery = true
             EngineLog.emit(
                 "[AetherEngine] reloadStalledConsumerItem held because application is inactive/backgrounded",
                 category: .engine)
-            return
+            return false
         }
         #endif
         // Item death parks tcs at .paused; only that trigger may bypass the user-pause guard.
         guard Self.stalledConsumerRecoveryAllowed(
             consumerIsPaused: player.timeControlStatus == .paused,
-            allowPausedConsumer: allowPausedConsumer) else { return }
+            allowPausedConsumer: allowPausedConsumer) else { return false }
         // AE#422: mirror, not `currentTime()`. See `reengageStalledConsumer`; this path runs one
         // grace window deeper into the same stall.
         let anchor = Self.recoveryAnchorPosition(
@@ -4552,7 +4556,7 @@ public final class AetherEngine: ObservableObject {
         } ?? "the live edge (rejoin)"
         EngineLog.emit(
             (replacementURL == nil
-                ? "[AetherEngine] #65 nudge did not revive the consumer; reloading item at "
+                ? "[AetherEngine] \(reason); reloading item at "
                 : "[AetherEngine] live playlist timing changed; replacing item at ")
             + (isLive ? liveTarget : "\(String(format: "%.2f", anchor))s")
             + Self.recoveryAnchorLogSuffix(
@@ -4585,7 +4589,7 @@ public final class AetherEngine: ObservableObject {
             } else {
                 if preserveLivePosition != nil {
                     EngineLog.emit("[AetherEngine] video presentation repair deferred: current position is not resident; preserving playback", category: .engine)
-                    return
+                    return false
                 }
                 EngineLog.emit(
                     "[AetherEngine] #454 the place it held is not in a segment the producer still "
@@ -4625,6 +4629,7 @@ public final class AetherEngine: ObservableObject {
             // not-ready window; the stores are already filled, so the pre-fill returns fast.
             applyNativeSubtitleSelection(track: ordinal)
         }
+        return true
     }
 
     /// Pure decision (#93 PiP skips): does a rendered-time transition qualify as a seek-like jump?
