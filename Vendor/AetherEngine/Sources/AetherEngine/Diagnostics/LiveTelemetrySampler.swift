@@ -535,7 +535,7 @@ final class LiveTelemetrySampler {
         let judgedPlayhead = parked ? engine.nativeEndJudgeSeconds(raw: playhead) : playhead
         let judgedLoadedEnd = parked ? engine.nativeEndJudgeSeconds(raw: loadedEnd) : loadedEnd
         let qualifies = AetherEngine.endOfMediaParkTickQualifies(
-            isLive: engine.isLive || engine.mediaEndIsOpen,
+            isLive: engine.isLive,
             duration: engine.duration,
             playhead: judgedPlayhead,
             loadedEnd: judgedLoadedEnd,

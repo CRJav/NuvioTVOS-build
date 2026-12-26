@@ -20,16 +20,21 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     case pcm
     case compressedEAC3JOC
     /// E-AC-3 JOC decoded by the system's Atmos decoder into the speaker bed, delivered as PCM
-    /// (`SoftwareEAC3AtmosDecoder`). tvOS, where the renderer plays the compressed stream silent.
+    /// (`SoftwareEAC3AtmosDecoder`). On tvOS always, where the renderer plays the compressed stream silent;
+    /// on iOS and macOS under a shaping that runs on the bed, since the compressed stream has no PCM to shape.
     case decodedEAC3JOC(SpatialSpeakerLayout)
     case apac(SpatialSpeakerLayout)
     /// The rendered bed as PCM in its own layout, as opposed to `.pcm`, the source's decode.
     case pcmBed(SpatialSpeakerLayout)
     /// The rendered bed as binaural stereo PCM for headphones (`AudioShaping.binaural`).
     case binauralBed(SpatialSpeakerLayout)
+    /// AC-3, E-AC-3 or DTS wrapped into IEC 61937 bursts for the receiver to decode
+    /// (`SoftwareBitstreamPassthrough`), played as stereo PCM at `sampleRate`.
+    case bitstream(sampleRate: Int)
 
     /// The route for a track. `confirmedJOC` is whether the first E-AC-3 packets carry the JOC flag
-    /// (a container does not declare it reliably, so the host reads it off the stream).
+    /// (a container does not declare it reliably, so the host reads it off the stream). `shapesBed` is
+    /// whether the session's shaping runs on a bed (`AudioShaping.shapesBedInPlace`).
     ///
     /// Live sessions stay PCM: their timeline folds and splices re-time audio in ways a compressed
     /// stream, and the APAC encoder's priming, do not follow.
@@ -42,6 +47,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         isLive: Bool,
         rendering: ObjectAudioRendering,
         confirmedJOC: Bool,
+        shapesBed: Bool = false,
         osSupportsAPAC: Bool = ObjectAudioRendering.isAvailable,
         decodesJOC: Bool = SoftwareAtmosRoute.decodesJOCOnThisPlatform,
         routeFormat: @autoclosure () -> SpatialBedFormat = SpatialBedFormat.forCurrentRoute()
@@ -53,8 +59,9 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
             guard confirmedJOC, channels == 6, sampleRate == 48_000,
                   framesPerPacket == 0 || framesPerPacket == 1536 else { return .pcm }
             // A PCM bed only: over AirPlay the TrueHD route sends APAC, and a decoded JOC bed there is
-            // unmeasured, so that route keeps the compressed stream it had.
-            if decodesJOC, rendering.bedFormat(routeFormat: routeFormat()) == .lpcm {
+            // unmeasured, so that route keeps the compressed stream it had. A shaping that runs on the bed
+            // (AE#923) needs the decoded bed on every platform: the compressed hand-off has no PCM to shape.
+            if decodesJOC || shapesBed, rendering.bedFormat(routeFormat: routeFormat()) == .lpcm {
                 return .decodedEAC3JOC(layout)
             }
             return .compressedEAC3JOC
@@ -92,8 +99,10 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         return nil
     }
 
-    /// Whether E-AC-3 JOC is decoded here rather than handed to the renderer compressed: tvOS, where
-    /// `AVSampleBufferAudioRenderer` plays the compressed stream silent (`SoftwareEAC3AtmosDecoder`).
+    /// Whether E-AC-3 JOC is always decoded here rather than handed to the renderer compressed: tvOS, where
+    /// `AVSampleBufferAudioRenderer` plays the compressed stream silent (`SoftwareEAC3AtmosDecoder`). It is
+    /// also the one platform that opens the decoder without registering it first. Elsewhere a shaping on the
+    /// bed decodes it too (`route`'s `shapesBed`).
     static var decodesJOCOnThisPlatform: Bool {
         #if os(tvOS)
         return true
@@ -102,11 +111,22 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         #endif
     }
 
+    /// How a track on this route reaches the renderer, in the loopback route's terms: the PCM decode is
+    /// `.decoded`, compressed E-AC-3 JOC arrives as authored (`.streamCopy`), and a bed rendered or
+    /// decoded by the system is `.bridged`, which is how the loopback route reports the same APAC.
+    var audioDelivery: AudioDelivery {
+        switch self {
+        case .pcm: return .decoded
+        case .compressedEAC3JOC, .bitstream: return .streamCopy
+        case .apac, .pcmBed, .binauralBed, .decodedEAC3JOC: return .bridged
+        }
+    }
+
     /// Whether the route needs the Atmos decoder registered first (`AtmosDecoderPrimer`).
     var needsAtmosDecoder: Bool {
         switch self {
         case .compressedEAC3JOC, .decodedEAC3JOC: return true
-        case .pcm, .apac, .pcmBed, .binauralBed: return false
+        case .pcm, .apac, .pcmBed, .binauralBed, .bitstream: return false
         }
     }
 
@@ -115,7 +135,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     /// stereo or 7.1 PCM, heights folded away. Not a binaural bed, which is stereo on purpose.
     var takesAtmosOutputActivator: Bool {
         switch self {
-        case .pcm, .binauralBed: return false
+        case .pcm, .binauralBed, .bitstream: return false
         case .compressedEAC3JOC, .decodedEAC3JOC, .apac, .pcmBed: return true
         }
     }
@@ -127,11 +147,14 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         takesAtmosOutputActivator || (self == .pcm && decodesWidePCM)
     }
 
-    /// Whether audio shaping reaches the output on this route: the PCM decode, and the binaural bed.
-    var carriesShaping: Bool {
+    /// Whether `shaping` reaches the output on this route: always on the PCM decode and the binaural
+    /// bed, on a rendered or system-decoded bed when it runs there at full width (`shapesBedInPlace`),
+    /// never on compressed E-AC-3, which the renderer decodes itself.
+    func carriesShaping(_ shaping: AudioShaping) -> Bool {
         switch self {
         case .pcm, .binauralBed: return true
-        case .compressedEAC3JOC, .decodedEAC3JOC, .apac, .pcmBed: return false
+        case .decodedEAC3JOC, .apac, .pcmBed: return shaping.shapesBedInPlace
+        case .compressedEAC3JOC, .bitstream: return false
         }
     }
 

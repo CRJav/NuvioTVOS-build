@@ -202,12 +202,15 @@ public actor FrameExtractor: StillSource {
     /// AE#792: an extractor over the session's own source, whose requests follow
     /// `updateRequestHeaders(_:)` like the session's other readers.
     init(url: URL, requestHeaderStore: RequestHeaderStore, selectTitleID: Int?,
-         discImageHint: Bool = false, decryption: ClearKeyDecryption? = nil, yieldWhile: (@Sendable () -> Bool)?) {
+         discImageHint: Bool = false, decryption: ClearKeyDecryption? = nil,
+         sourceByteStore: SourceByteStore? = nil,
+         yieldWhile: (@Sendable () -> Bool)?) {
         self.init(context: FrameDecodeContext(url: url, httpHeaders: requestHeaderStore.current,
                                               selectTitleID: selectTitleID,
                                               discImageHint: discImageHint,
                                               requestHeaderStore: requestHeaderStore,
-                                              decryption: decryption),
+                                              decryption: decryption,
+                                              sourceByteStore: sourceByteStore),
                   yieldWhile: yieldWhile)
     }
 
@@ -234,9 +237,9 @@ public actor FrameExtractor: StillSource {
     }
 
     init(residentReader: IOReader, formatHint: String, identity: String,
-         residentBudget: Duration = .milliseconds(750)) {
+         residentBudget: Duration = .milliseconds(750), toneMapper: HDRToneMapper? = nil) {
         self.init(context: FrameDecodeContext(reader: residentReader, formatHint: formatHint,
-                                              residentBudget: residentBudget),
+                                              residentBudget: residentBudget, toneMapper: toneMapper),
                   yieldWhile: nil, residentIdentity: identity, idleInterval: Self.residentIdleInterval)
     }
 
@@ -641,6 +644,13 @@ public actor FrameExtractor: StillSource {
     /// suite's time limit on a fixed ten-second sleep.
     func setIdleIntervalForTesting(_ interval: Duration) {
         idleInterval = interval
+    }
+
+    /// Tests that park a read on an I/O gate widen the still read deadline: a runner that stalls
+    /// past 8 s between parking and releasing it otherwise fails the read, not the logic under test.
+    func setReadDeadlineForTesting(_ seconds: TimeInterval) async {
+        let context = self.context
+        await runOnQueue { context.readDeadlineSeconds = seconds }
     }
 
     /// Restart the idle countdown (called after every request). After `idleInterval`

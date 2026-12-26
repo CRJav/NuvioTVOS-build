@@ -85,6 +85,9 @@ final class MP4SegmentMuxer {
         /// decoder restarts on the window (`HEVCConformanceCrop.modelNeedsCropFreeSPS`); tests turn it
         /// on elsewhere.
         let clearsUHDPaddingCrop: Bool
+        /// AE#1260: the host's picture area (`LoadOptions.declaredPictureArea`), declared as a centred
+        /// `clap` where `declaredApertureCrop(for:)` allows it. nil leaves the sample entry alone.
+        let declaredPictureArea: CGRect?
 
         init(
             codecpar: UnsafePointer<AVCodecParameters>,
@@ -96,7 +99,8 @@ final class MP4SegmentMuxer {
             convertsAnnexBSamples: Bool = false,
             nalFramingLatch: NALFramingLatch? = nil,
             stereo: StereoVideoSignal? = nil,
-            clearsUHDPaddingCrop: Bool = VideoConfig.clearsUHDPaddingCropByDefault
+            clearsUHDPaddingCrop: Bool = VideoConfig.clearsUHDPaddingCropByDefault,
+            declaredPictureArea: CGRect? = nil
         ) {
             self.codecpar = codecpar
             self.timeBase = timeBase
@@ -108,6 +112,7 @@ final class MP4SegmentMuxer {
             self.nalFramingLatch = nalFramingLatch
             self.stereo = stereo
             self.clearsUHDPaddingCrop = clearsUHDPaddingCrop
+            self.declaredPictureArea = declaredPictureArea
         }
 
         #if os(tvOS)
@@ -333,26 +338,43 @@ final class MP4SegmentMuxer {
     /// AE#464 offset in (that is where AVPlayer has the sound). Reset at every cut, unlike the live
     /// sound span, which only the live finalizer consumes.
     private var segmentAudioStartPts: Int64 = Int64.min
-    /// AE#1211: how far after its first video frame the segment cut last began its audio, in seconds,
-    /// never negative; 0 for a segment without audio or video. AVPlayer reports a run as held from
-    /// where both tracks have samples, so a run opening on that segment reads this much late.
-    private(set) var lastCutAudioLeadInSeconds: Double = 0
+    /// AE#1319: the pts of the keyframe that opened the segment being written, Int64.min when its first
+    /// video sample is not one. An open GOP's leading pictures present before it.
+    private var segmentOpeningSyncPts: Int64 = Int64.min
+    private var segmentHasVideoSample = false
+    /// Where AVPlayer reports a run opening on the segment cut last as held from, in seconds against the
+    /// keyframe that opened it, which AVPlayer puts at the advertised start. It reports a run from where both tracks have samples: later than the keyframe when the audio starts late (AE#1211),
+    /// earlier when leading pictures and audio lie before it (AE#1319). 0 without video.
+    private(set) var lastCutHeldStartOffsetSeconds: Double = 0
+    /// AE#1319: where the keyframe that opened the segment cut last presents, in item seconds. nil when
+    /// the segment did not open on one.
+    private(set) var lastCutOpeningSyncSeconds: Double?
 
-    static func audioLeadInSeconds(
-        videoStartPts: Int64, videoTimeBase: AVRational, audioStartPts: Int64, audioTimeBase: AVRational
+    static func heldStartOffsetSeconds(
+        videoStartPts: Int64, openingSyncPts: Int64 = Int64.min, videoTimeBase: AVRational,
+        audioStartPts: Int64, audioTimeBase: AVRational
     ) -> Double {
-        guard videoStartPts != Int64.min, audioStartPts != Int64.min,
-              videoTimeBase.den > 0, audioTimeBase.den > 0 else { return 0 }
-        let leadIn = Double(audioStartPts) * av_q2d(audioTimeBase)
-            - Double(videoStartPts) * av_q2d(videoTimeBase)
-        return leadIn.isFinite ? max(0, leadIn) : 0
+        guard videoStartPts != Int64.min, videoTimeBase.den > 0 else { return 0 }
+        let videoStart = Double(videoStartPts) * av_q2d(videoTimeBase)
+        let opening = openingSyncPts == Int64.min ? videoStart : Double(openingSyncPts) * av_q2d(videoTimeBase)
+        var held = videoStart
+        if audioStartPts != Int64.min, audioTimeBase.den > 0 {
+            held = max(held, Double(audioStartPts) * av_q2d(audioTimeBase))
+        }
+        let offset = held - opening
+        return offset.isFinite ? offset : 0
     }
 
-    private func noteSegmentAudioLeadInAndReset() {
-        lastCutAudioLeadInSeconds = Self.audioLeadInSeconds(
-            videoStartPts: segmentVideoStartPts, videoTimeBase: muxerVideoTimeBase,
+    private func noteSegmentHeldStartAndReset() {
+        lastCutHeldStartOffsetSeconds = Self.heldStartOffsetSeconds(
+            videoStartPts: segmentVideoStartPts, openingSyncPts: segmentOpeningSyncPts,
+            videoTimeBase: muxerVideoTimeBase,
             audioStartPts: segmentAudioStartPts, audioTimeBase: muxerAudioTimeBase)
+        lastCutOpeningSyncSeconds = segmentOpeningSyncPts == Int64.min || muxerVideoTimeBase.den <= 0
+            ? nil : Double(segmentOpeningSyncPts) * av_q2d(muxerVideoTimeBase)
         segmentAudioStartPts = Int64.min
+        segmentOpeningSyncPts = Int64.min
+        segmentHasVideoSample = false
     }
 
     /// Decode time of the last video sample written, Int64.min before the first or after a sample
@@ -413,6 +435,7 @@ final class MP4SegmentMuxer {
         onStorageExhausted: (@Sendable () -> Void)? = nil,
         admitStagingBytes: (@Sendable (URL, Int) -> SegmentWriteAdmission)? = nil,
         discardStaging: (@Sendable (URL) -> Void)? = nil,
+        onStagingBytesWritten: (@Sendable () -> Void)? = nil,
         isOneShot: Bool = false,
         onInitCaptured: @escaping (Data) -> Void
     ) throws {
@@ -459,7 +482,7 @@ final class MP4SegmentMuxer {
         do {
             firstFd = try Self.openPosix(path: firstPath)
         } catch {
-            if Self.isOutOfSpace(error) { onStorageExhausted?() }
+            if SegmentCache.isOutOfSpace(error) { onStorageExhausted?() }
             throw error
         }
         self.fd = firstFd
@@ -472,6 +495,7 @@ final class MP4SegmentMuxer {
         counter.admitStagingBytes = admitStagingBytes
         counter.discardStaging = discardStaging
         counter.onStorageExhausted = onStorageExhausted
+        counter.onBytesWritten = onStagingBytesWritten
         self.byteCounter = counter
 
         let sampleEntryOverride = audio?.soundSampleEntryOverride
@@ -539,7 +563,11 @@ final class MP4SegmentMuxer {
                     written += n
                 }
                 counter.bytesWrittenCurrentSegment += count
+                counter.unnotifiedBytes += count
                 counter.noteFragmentBytes(count)
+                if counter.unnotifiedBytes >= ByteCounter.notifyThresholdBytes {
+                    counter.notifyBytesWrittenIfNeeded()
+                }
             }
         )
 
@@ -756,6 +784,8 @@ final class MP4SegmentMuxer {
             av_packet_side_data_remove(videoStream.pointee.codecpar.pointee.coded_side_data,
                                        &videoStream.pointee.codecpar.pointee.nb_coded_side_data,
                                        AV_PKT_DATA_FRAME_CROPPING)
+        } else if let crop = Self.declaredApertureCrop(for: video) {
+            Self.setCropSideData(videoStream.pointee.codecpar, crop)
         }
         if video.stereo == .multiview {
             // movenc writes `lhvC` (the second layer's parameter sets, which the extradata carries after
@@ -857,6 +887,7 @@ final class MP4SegmentMuxer {
             if packet.pointee.dts != Int64.min { packet.pointee.dts &+= audioDelayTicks }
         }
 
+        let isSyncSample = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
         guard let clean = timestampSanitizer.sanitize(
             streamIndex: packet.pointee.stream_index,
             pts: packet.pointee.pts,
@@ -1011,6 +1042,10 @@ final class MP4SegmentMuxer {
                 writtenVideoEndPts = max(writtenVideoEndPts, clean.pts &+ writtenDuration)
                 segmentVideoStartPts = segmentVideoStartPts == Int64.min
                     ? clean.pts : min(segmentVideoStartPts, clean.pts)
+                if !segmentHasVideoSample {
+                    segmentHasVideoSample = true
+                    if isSyncSample { segmentOpeningSyncPts = clean.pts }
+                }
             } else if streamIndex == audioOutputStreamIndex {
                 writtenAudioEndPts = max(writtenAudioEndPts, clean.pts &- audioDelayTicks &+ writtenDuration)
             }
@@ -1052,6 +1087,7 @@ final class MP4SegmentMuxer {
             moovFlushed = true
             _ = av_write_frame(ctx, nil)
         }
+        byteCounter.notifyBytesWrittenIfNeeded()
     }
 
     /// Bytes staged for the segment currently being written. Zero right after a moov prime, whose fragment
@@ -1146,6 +1182,7 @@ final class MP4SegmentMuxer {
             return
         }
         byteCounter.bytesWrittenCurrentSegment = 0
+        byteCounter.unnotifiedBytes = 0
         byteCounter.discardStaging?(currentStagingPath)
     }
 
@@ -1175,9 +1212,10 @@ final class MP4SegmentMuxer {
             moovFlushed = true
             _ = av_write_frame(ctx, nil)
         }
+        byteCounter.notifyBytesWrittenIfNeeded()
         // New segment starts a fresh buffered-fragment window (#64).
         fragmentWindowFirstVideoDts = Int64.min
-        noteSegmentAudioLeadInAndReset()
+        noteSegmentHeldStartAndReset()
         segmentVideoStartPts = Int64.min
 
         // 2. Snapshot the completed segment + reset counters.
@@ -1188,6 +1226,7 @@ final class MP4SegmentMuxer {
         fd = -1
         byteCounter.fd = -1
         byteCounter.bytesWrittenCurrentSegment = 0
+        byteCounter.unnotifiedBytes = 0
 
         if completedFailed || completedBytes == 0 {
             try? FileManager.default.removeItem(at: completedPath)
@@ -1208,7 +1247,7 @@ final class MP4SegmentMuxer {
             byteCounter.currentPath = nextPath
             byteCounter.ownedPaths.insert(nextPath)
         } catch {
-            if Self.isOutOfSpace(error) { byteCounter.onStorageExhausted?() }
+            if SegmentCache.isOutOfSpace(error) { byteCounter.onStorageExhausted?() }
             // isWedged: splitter would silently discard next fragment bytes until the pump failed a cut later.
             EngineLog.emit(
                 "[MP4SegmentMuxer] open next staging file seg-\(nextIdx) FAILED: \(error)",
@@ -1242,7 +1281,8 @@ final class MP4SegmentMuxer {
         _ = av_interleaved_write_frame(ctx, nil)
         _ = av_write_frame(ctx, nil)
         _ = av_write_trailer(ctx)
-        noteSegmentAudioLeadInAndReset()
+        byteCounter.notifyBytesWrittenIfNeeded()
+        noteSegmentHeldStartAndReset()
 
         let finalPath = currentStagingPath
         let finalBytes = byteCounter.bytesWrittenCurrentSegment
@@ -1292,11 +1332,6 @@ final class MP4SegmentMuxer {
             throw MuxerError.openStagingFileFailed(errno: errno)
         }
         return fd
-    }
-
-    private static func isOutOfSpace(_ error: Error) -> Bool {
-        if case MuxerError.openStagingFileFailed(let code) = error { return code == ENOSPC }
-        return false
     }
 
     // MARK: - Internal cleanup
@@ -1500,6 +1535,50 @@ final class MP4SegmentMuxer {
         }
     }
 
+    /// AE#1260: the centred crop the init segment declares for the host's picture area, or nil when
+    /// the load gave none or the track must not get one:
+    /// - the source carries a crop of its own (its `clap` or a conformance window FFmpeg exported),
+    ///   which always wins;
+    /// - the UHD padding crop replaces the window on this device (`cropFreeConfiguration`);
+    /// - the track is PQ, HLG or Dolby Vision, where AVFoundation squeezes every coded line into the
+    ///   aperture instead of cropping (AE#1094, `dropsSourceCleanAperture`);
+    /// - `DeclaredPictureArea.crop` finds no bar worth declaring.
+    /// Reads the output stream's geometry from `codecpar`, which for the transcode route is the encoder's.
+    static func declaredApertureCrop(for video: VideoConfig) -> DeclaredPictureArea.Crop? {
+        guard let area = video.declaredPictureArea else { return nil }
+        let source = video.codecpar
+        let sideData = source.pointee.coded_side_data
+        let count = source.pointee.nb_coded_side_data
+        guard av_packet_side_data_get(sideData, count, AV_PKT_DATA_FRAME_CROPPING) == nil,
+              av_packet_side_data_get(sideData, count, AV_PKT_DATA_DOVI_CONF) == nil,
+              cropFreeConfiguration(for: video) == nil else { return nil }
+        switch video.colorOverride?.trc ?? source.pointee.color_trc {
+        case AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67:
+            return nil
+        default:
+            break
+        }
+        return DeclaredPictureArea.crop(for: area, width: Int(source.pointee.width),
+                                        height: Int(source.pointee.height))
+    }
+
+    /// Replaces any crop side data with `crop`, which movenc writes as the sample entry's `clap`.
+    /// A failed allocation only leaves the bars in the presentation, so it does not fail the session.
+    private static func setCropSideData(_ codecpar: UnsafeMutablePointer<AVCodecParameters>,
+                                        _ crop: DeclaredPictureArea.Crop) {
+        av_packet_side_data_remove(codecpar.pointee.coded_side_data, &codecpar.pointee.nb_coded_side_data,
+                                   AV_PKT_DATA_FRAME_CROPPING)
+        guard let item = av_packet_side_data_new(
+            &codecpar.pointee.coded_side_data, &codecpar.pointee.nb_coded_side_data,
+            AV_PKT_DATA_FRAME_CROPPING, 16, 0),
+              let raw = item.pointee.data else { return }
+        // Four little-endian UInt32 in movenc's order: top, bottom, left, right.
+        for (index, edge) in [crop.top, crop.bottom, crop.left, crop.right].enumerated() {
+            let value = UInt32(edge)
+            for byte in 0..<4 { raw[index * 4 + byte] = UInt8(truncatingIfNeeded: value >> (8 * UInt32(byte))) }
+        }
+    }
+
     /// Strip AV_PKT_DATA_DOVI_CONF from coded_side_data; hvc1+dvcC trips VT -12906.
     static func stripDolbyVisionSideData(
         _ codecpar: UnsafeMutablePointer<AVCodecParameters>
@@ -1616,10 +1695,22 @@ private final class ByteCounter {
     var admitStagingBytes: (@Sendable (URL, Int) -> SegmentWriteAdmission)?
     var discardStaging: (@Sendable (URL) -> Void)?
     var fd: Int32 = -1
+    /// Batch progressive-reader wakeups up to 256 KiB during large fragments; smaller fragments
+    /// still wake immediately at the end of `flushPendingFragment`, `cutFragmentForNextSegment`, or `finalize`.
+    static let notifyThresholdBytes = 256 * 1024
     var bytesWrittenCurrentSegment: Int = 0
+    var unnotifiedBytes: Int = 0
     var writeFailed: Bool = false
     /// Reports a staging write that hit a full volume to the session's cache.
     var onStorageExhausted: (@Sendable () -> Void)?
+    /// Tells a progressive reader of the staging file that it grew (`SegmentCache.noteStagingGrew`).
+    var onBytesWritten: (@Sendable () -> Void)?
+
+    func notifyBytesWrittenIfNeeded() {
+        guard unnotifiedBytes > 0 else { return }
+        unnotifiedBytes = 0
+        onBytesWritten?()
+    }
 
     /// The two lifetime totals are read by the diagnostics heartbeat while the pump writes them (AE#966).
     private let diagnosticLock = NSLock()

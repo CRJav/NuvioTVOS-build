@@ -25,18 +25,9 @@ struct CardAppearance: Equatable {
     var blurUnwatchedEpisodes = false
     var hideUnwatchedEpisodeTitles = false
     var hideUnwatchedEpisodeDescriptions = false
-    /// Streaming Home tile scale for a Home poster row (`StreamingHome.tileAppearance`); nil elsewhere.
-    var streamingTileScale: CGFloat? = nil
-    /// Streaming Home poster tile width for a Home poster row (`StreamingHome.tileAppearance`); nil elsewhere.
-    var streamingPosterWidth: CGFloat? = nil
 
     /// Card/poster width·height multiplier for the selected card size (1.0 = Standard).
-    var sizeScale: CGFloat { streamingTileScale ?? AppCardStyle.cardSizeScale(for: cardSize) }
-
-    /// Poster card width: the Streaming Home tile width when set, else the layout's width x `sizeScale`.
-    func posterWidth(layoutMode: String) -> CGFloat {
-        streamingPosterWidth ?? round((layoutMode == "Compact" ? 170 : 210) * sizeScale)
-    }
+    var sizeScale: CGFloat { AppCardStyle.cardSizeScale(for: cardSize) }
 
     /// The values saved in `defaults`, for views outside ContentView's tree.
     static func stored(in defaults: UserDefaults) -> CardAppearance {

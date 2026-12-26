@@ -29,13 +29,7 @@ struct IPTVPlaylistLoader {
         try await loadPlaylist(url: url, sourceID: sourceID, userAgent: userAgent).channels
     }
 
-    /// `progress` (2.2 T6, default nil): bytes read and the expected total (-1 when unknown), per received chunk.
-    func loadPlaylist(
-        url: URL,
-        sourceID: String,
-        userAgent: String? = nil,
-        progress: (@Sendable (Int64, Int64) -> Void)? = nil
-    ) async throws -> IPTVLoadedPlaylist {
+    func loadPlaylist(url: URL, sourceID: String, userAgent: String? = nil) async throws -> IPTVLoadedPlaylist {
         guard Self.isWebURL(url) else { throw IPTVPlaylistLoadError.invalidURL }
         guard !sourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IPTVPlaylistLoadError.invalidSourceID }
         try Task.checkCancellation()
@@ -47,8 +41,7 @@ struct IPTVPlaylistLoader {
             response = try await IPTVBoundedDataDownloader.download(
                 request,
                 in: session,
-                maximumBytes: Self.maximumBytes,
-                progress: progress
+                maximumBytes: Self.maximumBytes
             )
         } catch IPTVBoundedDownloadError.invalidResponse {
             throw IPTVPlaylistLoadError.invalidResponse
@@ -130,22 +123,20 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
     private var data = Data()
     private var httpResponse: HTTPURLResponse?
     private var finished = false
-    /// 2.2 T6: called outside the lock after each appended chunk; nil for every caller before T6.
-    private let progress: (@Sendable (Int64, Int64) -> Void)?
+    private let redirectObserver: (@Sendable (Int, Bool, String?) -> Void)?
 
-    private init(maximumBytes: Int, progress: (@Sendable (Int64, Int64) -> Void)? = nil) {
+    private init(maximumBytes: Int, redirectObserver: (@Sendable (Int, Bool, String?) -> Void)?) {
         self.maximumBytes = maximumBytes
-        self.progress = progress
+        self.redirectObserver = redirectObserver
     }
 
-    /// `progress` (2.2 T6, default nil): bytes read so far and the response's expected length (-1 when unknown).
     static func download(
         _ request: URLRequest,
         in session: URLSession,
         maximumBytes: Int,
-        progress: (@Sendable (Int64, Int64) -> Void)? = nil
+        redirectObserver: (@Sendable (Int, Bool, String?) -> Void)? = nil
     ) async throws -> IPTVBoundedDownloadResponse {
-        let receiver = IPTVBoundedDataDownloader(maximumBytes: maximumBytes, progress: progress)
+        let receiver = IPTVBoundedDataDownloader(maximumBytes: maximumBytes, redirectObserver: redirectObserver)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 receiver.start(request, in: session, continuation: continuation)
@@ -153,6 +144,12 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
         } onCancel: {
             DispatchQueue.global(qos: .utility).async { receiver.cancel() }
         }
+    }
+
+    /// Called by the authenticated session's redirect guard so observation
+    /// does not replace or bypass the existing redirect policy.
+    func recordRedirect(status: Int, followed: Bool, detail: String? = nil) {
+        redirectObserver?(status, followed, detail)
     }
 
     private func start(
@@ -254,10 +251,7 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
             return
         }
         data.append(incomingData)
-        let bytesRead = Int64(data.count)
-        let totalBytes = httpResponse?.expectedContentLength ?? -1
         lock.unlock()
-        progress?(bytesRead, totalBytes)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

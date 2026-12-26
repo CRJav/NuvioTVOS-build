@@ -46,13 +46,6 @@ struct IPTVRecentChannelStore {
         else { defaults.set(remaining, forKey: Self.key) }
     }
 
-    /// Forgets one key from the history.
-    func remove(_ key: String) {
-        let remaining = loadAll().filter { $0 != key }
-        if remaining.isEmpty { defaults.removeObject(forKey: Self.key) }
-        else { defaults.set(remaining, forKey: Self.key) }
-    }
-
     private static func deduplicated(_ values: [String]) -> [String] {
         var seen = Set<String>()
         return values.filter { seen.insert($0).inserted }.prefix(limit).map { $0 }

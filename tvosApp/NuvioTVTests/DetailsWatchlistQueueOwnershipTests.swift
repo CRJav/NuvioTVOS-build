@@ -81,12 +81,6 @@ private final class QueueOwnershipFixture {
             ProfileSettings.clearActiveProfile()
         }
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profile)")
-        // The MDBList key and its markers live outside the profile's settings.
-        let account = "\(profile):\(SettingsKey.mdbListApiKey)"
-        _ = SystemProviderCredentialKeychain.shared.delete(service: ProviderCredentialStore.service, account: account)
-        UserDefaults.standard.removeObject(forKey: "nuvio.tv.security.providerCredentialDeletionPending.\(account)")
-        UserDefaults.standard.removeObject(forKey: "nuvio.tv.security.providerCredentialExplicitlyCleared.\(account)")
-        ProviderKeyTestProfile.removeTraktLogins(for: [profile])
         tokens.removeAll()
     }
 
@@ -126,13 +120,10 @@ private final class QueueOwnershipFixture {
                                                 store: store, tokenStorage: tokens)
             }
         case .mdbAPIKey:
-            // As Settings saves it. Activating a new secondary profile marks this key as
-            // cleared, and a value written straight to UserDefaults is then discarded on read.
-            XCTAssertTrue(
-                ProviderCredentialStore.set("api-key-\(suffix)", forKey: SettingsKey.mdbListApiKey,
-                                            in: store, profileScope: profile),
-                "The MDBList key was not saved: these tests need a simulator with a keychain (a signed test host)"
-            )
+            // Activating a secondary profile marks its MDBList key as cleared, and the store
+            // ignores the legacy mirror seeded here for as long as the marker stays.
+            forgetClearedProviderCredentials(profileScope: profile)
+            store.set("api-key-\(suffix)", forKey: SettingsKey.mdbListApiKey)
         }
         store.set(mode.source.rawValue, forKey: SettingsKey.traktLibrarySourceMode)
     }
@@ -147,9 +138,7 @@ private final class QueueOwnershipFixture {
         case .mdbOAuth:
             MdbListAuthStore.clearAuth(profileScope: profile, store: store, tokenStorage: tokens)
         case .mdbAPIKey:
-            // As Settings clears it.
-            XCTAssertTrue(ProviderCredentialStore.set(nil, forKey: SettingsKey.mdbListApiKey,
-                                                      in: store, profileScope: profile))
+            store.removeObject(forKey: SettingsKey.mdbListApiKey)
         }
     }
 }

@@ -11,12 +11,6 @@ struct SourceFailureDiagnosticsTests {
         func snapshot() -> [SourceNetworkDiagnostics.Event] { lock.withLock { values } }
     }
 
-    /// `.started` goes out before the request is sent, so it has no status yet; every later event carries
-    /// the one the head answered with.
-    private static func statusesMatch(_ events: [SourceNetworkDiagnostics.Event], _ status: Int) -> Bool {
-        events.allSatisfy { $0.status == ($0.phase == .started ? nil : status) }
-    }
-
     /// Feed the real task delegate a response before failing the transport. URLProtocol buffers
     /// its response until completion, so its ordinary client API cannot model a mid-body failure.
     private final class FailedPartialResponse: URLProtocol, @unchecked Sendable {
@@ -251,11 +245,9 @@ struct SourceFailureDiagnosticsTests {
             #expect(status == 403)
         }
         let captured = events.snapshot().filter { $0.originalURL == url }
-        #expect(captured.filter { $0.phase == .started }.count == 1)
         #expect(captured.filter { $0.phase == .response }.count == 1)
         #expect(captured.filter { $0.phase == .completed }.count == 1)
-        #expect(captured.allSatisfy { $0.context == original && $0.role == .hlsSegment })
-        #expect(Self.statusesMatch(captured, status))
+        #expect(captured.allSatisfy { $0.context == original && $0.role == .hlsSegment && $0.status == status })
         #expect(Set(captured.map(\.requestID)).count == 1)
     }
 
@@ -289,10 +281,8 @@ struct SourceFailureDiagnosticsTests {
         #expect(try await body.next() == nil)
         body.abandon()
         let captured = events.snapshot()
-        // `.started` leads every held request: it is reported before the first send.
-        #expect(captured.map(\.phase) == [.started, .response, .completed])
-        #expect(captured.allSatisfy { $0.context == owner && $0.role == .hlsSegment })
-        #expect(Self.statusesMatch(captured, status))
+        #expect(captured.map(\.phase) == [.response, .completed])
+        #expect(captured.allSatisfy { $0.context == owner && $0.status == status && $0.role == .hlsSegment })
         #expect(Set(captured.map(\.requestID)).count == 1)
         #expect(captured.last?.bytes == Int64(received.count))
     }
@@ -320,9 +310,8 @@ struct SourceFailureDiagnosticsTests {
             #expect(error.limit == 16)
         }
         let captured = events.snapshot()
-        // `.started` leads every held request: it is reported before the first send.
-        #expect(captured.map(\.phase) == [.started, .response, .bodyLimitExceeded])
-        #expect(Self.statusesMatch(captured, 200), "the terminal event keeps the status the head carried")
+        #expect(captured.map(\.phase) == [.response, .bodyLimitExceeded])
+        #expect(captured.allSatisfy { $0.status == 200 }, "the terminal event keeps the status the head carried")
         #expect(captured.allSatisfy { $0.context == nil && $0.role == .hlsSegment })
         #expect(Set(captured.map(\.requestID)).count == 1)
     }
@@ -349,9 +338,7 @@ struct SourceFailureDiagnosticsTests {
             _ = try await transport.get(url, headers: [:], limit: 16, role: .hlsSegment)
         }
         let captured = events.snapshot()
-        // One `.started` for the whole request, before the first hop's send: the redirect stays this request.
-        #expect(captured.map(\.phase) == [.started, .response, .redirect, .response, .bodyLimitExceeded])
-        #expect(captured.map(\.status) == [nil, 302, 302, 200, 200])
+        #expect(captured.map(\.phase) == [.response, .redirect, .response, .bodyLimitExceeded])
         let terminal = try #require(captured.last)
         #expect(terminal.url?.path == "/moved.ts")
         #expect(terminal.status == 200)
@@ -379,9 +366,7 @@ struct SourceFailureDiagnosticsTests {
         }
         body = nil
         try await waitFor { events.snapshot().contains { $0.phase == .abandoned } }
-        // `.started` leads every held request: it is reported before the first send.
-        #expect(events.snapshot().map(\.phase) == [.started, .response, .abandoned])
-        #expect(Self.statusesMatch(events.snapshot(), 200))
+        #expect(events.snapshot().map(\.phase) == [.response, .abandoned])
         #expect(Set(events.snapshot().map(\.requestID)).count == 1)
     }
 

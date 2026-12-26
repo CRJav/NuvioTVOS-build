@@ -72,7 +72,6 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
               diagnosticContext: SourceNetworkDiagnostics.Context? = nil,
               role: SourceNetworkDiagnostics.Role = .boundedBody) async throws -> Body {
         let trace = SourceNetworkDiagnostics.Trace(role: role, context: diagnosticContext)
-        trace.started(url: url)  // before the first hop's send; redirects and reconnects stay this request
         let hop = OpenHop(url: url)
         do {
             return try await open(url, headers: headers, limit: limit, trace: trace, hop: hop)

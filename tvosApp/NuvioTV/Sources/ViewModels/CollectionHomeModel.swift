@@ -107,6 +107,51 @@ enum CollectionSidebarPreferences {
     }
 }
 
+/// TV App card styles set in a collection's folder editor, per profile, on this Apple TV only.
+/// As with the sidebar placement above, nothing is added to the synced collection JSON, so other
+/// devices and Nuvio's other apps keep each folder's tile shape.
+enum CollectionTVAppCardStyles {
+    static let storageKey = "collectionTVAppCardStyles"
+
+    /// A collection's styles by folder id.
+    static func styles(collectionID: String, profileID: String?) -> [String: TVAppHome.FolderCardStyle] {
+        styles(collectionID: collectionID, in: ProfileSettings.store(for: profileID))
+    }
+
+    static func styles(collectionID: String, in defaults: UserDefaults) -> [String: TVAppHome.FolderCardStyle] {
+        let all = defaults.dictionary(forKey: storageKey) as? [String: [String: String]] ?? [:]
+        return (all[collectionID] ?? [:]).compactMapValues(TVAppHome.FolderCardStyle.init(rawValue:))
+    }
+
+    /// Replaces a collection's styles. A folder left out has its tile shape's size.
+    static func setStyles(
+        _ styles: [String: TVAppHome.FolderCardStyle],
+        collectionID: String,
+        profileID: String?
+    ) {
+        setStyles(styles, collectionID: collectionID, in: ProfileSettings.store(for: profileID))
+    }
+
+    static func setStyles(
+        _ styles: [String: TVAppHome.FolderCardStyle],
+        collectionID: String,
+        in defaults: UserDefaults
+    ) {
+        guard !collectionID.isEmpty else { return }
+        var all = defaults.dictionary(forKey: storageKey) as? [String: [String: String]] ?? [:]
+        let raw = styles.isEmpty ? nil : styles.mapValues(\.rawValue)
+        // An unchanged write still posts UserDefaults.didChangeNotification, which both settings
+        // syncs answer with a snapshot compare.
+        guard all[collectionID] != raw else { return }
+        all[collectionID] = raw
+        if all.isEmpty {
+            defaults.removeObject(forKey: storageKey)
+        } else {
+            defaults.set(all, forKey: storageKey)
+        }
+    }
+}
+
 struct CollectionHomeRevision: Hashable {
     let id: CollectionHomeID
     let folder: TVCollectionFolderItem
@@ -116,8 +161,6 @@ struct CollectionHomeRevision: Hashable {
 struct CollectionHomeFailure: Identifiable, Equatable {
     let id: String
     let title: String
-    /// 2.4 T79: failed only because the profile has no TMDB key; always false with Streaming Home off.
-    var needsTmdbKey: Bool = false
 }
 
 /// Owns a single collection folder's data. It never calls the global Home loader and
@@ -132,10 +175,7 @@ final class CollectionHomeModel: ObservableObject {
     private var generation: UInt = 0
     private var pageTasks: [String: Task<Void, Never>] = [:]
     private var sourcesByRow: [String: NuvioCollectionSource] = [:]
-    /// Failed rows, each with its `CollectionFolderFailureLog.errorKind` word (never shown; was the unread text).
     private var sourceErrors: [String: String] = [:]
-    /// Title of the error screen for the last failed `load`; nil keeps "Catalog failed" (2.4 T79).
-    private(set) var loadFailureTitle: String?
     /// Installed add-on catalog names, so a row/folder titled only by its
     /// `catalogId` resolves to the catalogue's display name (as the grid
     /// browser does via `loadAddonCatalogNames`).
@@ -238,7 +278,6 @@ final class CollectionHomeModel: ObservableObject {
     /// strips render while catalogs stream in, then finalizes in source order.
     func load(identity: TVHomeContentIdentity, force: Bool) async -> String? {
         let signature = inputSignature
-        loadFailureTitle = nil
         if !force, store.isLoaded(for: identity), sourceErrors.isEmpty,
            lastInputSignature == signature {
             heroMetadataContext = CinemetaCatalogRepository.metadataCacheContext
@@ -378,7 +417,7 @@ final class CollectionHomeModel: ObservableObject {
         for (index, source) in indexedSources {
             let rowID = "platform:\(destination.id.key):\(index)"
             guard let page = pages[index] else {
-                errors[rowID] = batch.errorKinds[index] ?? "unknown"
+                errors[rowID] = L10n.string("catalog_load_failed", fallback: "Catalog failed")
                 continue
             }
             let pagination = Self.calculatePagination(
@@ -398,13 +437,7 @@ final class CollectionHomeModel: ObservableObject {
             store.cancelLoad(token, for: identity)
             return nil
         }
-        // 2.4 T63 (fault 3): which of the two failures it was; Streaming Home on only, nothing shown.
-        let settingsChanged = signature != inputSignature
-        CollectionFolderFailureLog.note(
-            at: "open", sources: destination.folder.sources, errorKinds: batch.errorKinds,
-            settingsChanged: settingsChanged, settings: ProfileSettings.store(for: destination.id.profileID)
-        )
-        guard !settingsChanged else {
+        guard signature == inputSignature else {
             store.cancelLoad(token, for: identity)
             return L10n.string("account_error_generic_retry", fallback: "Something went wrong. Please try again.")
         }
@@ -419,36 +452,18 @@ final class CollectionHomeModel: ObservableObject {
         heroMetadataContext = CinemetaCatalogRepository.metadataCacheContext
         prefetchHeroLogos()
         if rows.allSatisfy({ $0.items.isEmpty }) {
-            guard !errors.isEmpty else {
-                return L10n.string("collection_folder_empty", fallback: "No titles found in this folder")
-            }
-            // 2.4 T79: Streaming Home on only; a missing TMDB key is named, any other failure keeps its words.
-            let words = CollectionFolderFailureWords.screen(
-                reason: CollectionFolderFailureWords.reason(
-                    sources: destination.folder.sources, errorKinds: batch.errorKinds
-                ),
-                streamingHomeActive: isStreamingHomeActive,
-                otherWords: L10n.string("account_error_generic_retry", fallback: "Something went wrong. Please try again.")
-            )
-            loadFailureTitle = words.title
-            return words.message
+            return errors.isEmpty
+                ? L10n.string("collection_folder_empty", fallback: "No titles found in this folder")
+                : L10n.string("account_error_generic_retry", fallback: "Something went wrong. Please try again.")
         }
         return nil
     }
 
-    private var isStreamingHomeActive: Bool {
-        CollectionFolderFailureLog.isActive(settings: ProfileSettings.store(for: destination.id.profileID))
-    }
-
     private func refreshFailures() {
-        let namesMissingKey = isStreamingHomeActive
         failures = sourceErrors.keys.sorted { (rowOrder[$0] ?? 0) < (rowOrder[$1] ?? 0) }
             .compactMap { id in
                 sourcesByRow[id].map { CollectionHomeFailure(
-                    id: id, title: CollectionSourceResolver.label(for: $0, installedCatalogs: installedAddonCatalogs),
-                    needsTmdbKey: namesMissingKey && CollectionFolderFailureWords.isTmdbKeyMissing(
-                        source: $0, errorKind: sourceErrors[id]
-                    )
+                    id: id, title: CollectionSourceResolver.label(for: $0, installedCatalogs: installedAddonCatalogs)
                 ) }
             }
     }
@@ -616,13 +631,8 @@ final class CollectionHomeModel: ObservableObject {
                 self.sourceErrors[rowID] = nil
             } catch {
                 guard self.isCurrent(expected) else { return }
-                CollectionFolderFailureLog.note( // 2.4 T63
-                    at: replacingInitialFailure ? "retry" : "more", sources: [source],
-                    errorKinds: [0: CollectionFolderFailureLog.errorKind(error)],
-                    settings: ProfileSettings.store(for: self.destination.id.profileID)
-                )
                 // Preserve cards and cursor; retry is an explicit native button.
-                self.sourceErrors[rowID] = CollectionFolderFailureLog.errorKind(error)
+                self.sourceErrors[rowID] = L10n.string("catalog_load_failed", fallback: "Catalog failed")
             }
         }
     }

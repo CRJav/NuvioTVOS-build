@@ -181,31 +181,6 @@ final class PlaybackDiagnosticLogStoreTests: XCTestCase {
         XCTAssertTrue(json.contains("509"))
     }
 
-    /// 2.4 T93 (device check 6, 106-6a): a preview's log lines pushed the Rejoin decision out of the export's 120.
-    func testTheLastRejoinDecisionOutlivesTheLog() throws {
-        let logStore = PlaybackDiagnosticLogStore()
-        let last = LiveTVGlassRejoinLast()
-        let store = PlaybackDiagnosticsSnapshotStore()
-        XCTAssertNil(store.makeExportReport(logStore: logStore, rejoinLast: last).lastRejoin)
-
-        let at = Date(timeIntervalSince1970: 1_700_000_000)
-        last.note(
-            .decision(.rejoin, rule: .ip, aheadSec: 18, needSec: 15, clients: 2, own: 1, other: 1), tuneIn: UUID(), at: at
-        )
-        for index in 0..<200 { logStore.append(source: "AetherEngine", message: "line \(index)") }
-        let report = store.makeExportReport(logStore: logStore, rejoinLast: last)
-        XCTAssertEqual(report.recentLogs.count, PlaybackDiagnosticsSnapshotStore.maximumExportedLogs)
-        XCTAssertEqual(report.lastRejoin, [
-            .init(
-                timestamp: at, source: "LiveTVGlassRejoin",
-                message: "decision=REJOIN rule=ip ahead=18s need=over 15s clients=2 ownClients=1 otherClients=1"
-            )
-        ])
-        // It also outlives the trimming of a report that is too big.
-        let trimmed = try XCTUnwrap(report.encoded(maxBytes: 1_500))
-        XCTAssertTrue(String(decoding: trimmed, as: UTF8.self).contains("decision=REJOIN"))
-    }
-
     /// Lines that can't hold an HTTP error skip the regexes; the ones that
     /// can still extract as before, and the summary is the sanitized line, not sanitized again.
     func testHTTPErrorPreCheckSkipsOrdinaryLinesAndKeepsMatches() {
@@ -234,5 +209,89 @@ final class PlaybackDiagnosticLogStoreTests: XCTestCase {
         XCTAssertEqual(errorLog?.code, -1100)
         XCTAssertEqual(errorLog?.domain, "NSURLErrorDomain")
         XCTAssertNil(errorLog?.statusCode)
+    }
+
+    func testStickyBitstreamLogsSurviveEvictionAndBytePressure() throws {
+        let logStore = PlaybackDiagnosticLogStore(maxEntries: 3, maxStoredBytes: 64 * 1024, maxMessageBytes: 4096)
+        logStore.append(source: "AetherEngine", message: "[Passthrough] 8-channel check: tvOS grants 8")
+        logStore.append(source: "AetherEngine", message: "[RemoteIOBurst] AE#1302 started: 8 ch 192000 Hz Int16 in")
+        for i in 0..<10 {
+            logStore.append(source: "AetherEngine", message: "[AetherState] filler line \(i) " + String(repeating: "x", count: 80))
+        }
+
+        XCTAssertEqual(logStore.snapshot().count, 3)
+        XCTAssertEqual(logStore.bitstreamSnapshot().count, 2)
+
+        let sessionSnapshot = PlaybackDiagnosticAudioSessionSnapshot(
+            category: "AVAudioSessionCategoryPlayback",
+            mode: "AVAudioSessionModeDefault",
+            routeSharingPolicy: "0",
+            sampleRate: 192_000,
+            preferredSampleRate: 192_000,
+            outputNumberOfChannels: 8,
+            preferredOutputNumberOfChannels: 0,
+            maximumOutputNumberOfChannels: 8,
+            outputLatencyMs: 22.5,
+            outputs: ["HDMI:Q990C"],
+            hdmiBitstreamPassthrough: "lossless",
+            hdmiBitstreamDTSHDHighBitRate: true,
+            losslessAudioBridge: true,
+            trueHDSpatialAudio: false,
+            trueHDSpatialAudioLayout: "9.1.6",
+            binauralAudio: "off",
+            loudnessNormalizer: false,
+            preserveSubwooferBassInStereo: false,
+            envOverrides: ["AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK": "1"]
+        )
+        let snapshotStore = PlaybackDiagnosticsSnapshotStore()
+        let report = snapshotStore.makeExportReport(
+            timeline: nil,
+            logStore: logStore,
+            audioSession: sessionSnapshot
+        )
+        XCTAssertEqual(report.schemaVersion, 3)
+        XCTAssertEqual(report.bitstreamLogs?.count, 2)
+        XCTAssertEqual(report.audioSession?.sampleRate, 192_000)
+        XCTAssertEqual(report.audioSession?.outputs, ["HDMI:Q990C"])
+
+        let encoded = try XCTUnwrap(report.encoded(maxBytes: 1_500))
+        let json = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(json.contains("8-channel check"))
+        XCTAssertTrue(json.contains("RemoteIOBurst"))
+        XCTAssertTrue(json.contains("AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK"))
+    }
+
+    func testBitstreamDiagnosticOverridesSetAndClearEnvVars() {
+        let suiteName = "nuvio.tests.bitstream-overrides.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            BitstreamDiagnosticOverrides.resetAll(defaults: defaults)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        BitstreamDiagnosticOverrides.resetAll(defaults: defaults)
+        XCTAssertFalse(BitstreamDiagnosticOverrides.hasActiveOverride(defaults: defaults))
+        XCTAssertFalse(BitstreamDiagnosticOverrides.mediaClockDisabled(defaults: defaults))
+
+        BitstreamDiagnosticOverrides.setMediaClockDisabled(true, defaults: defaults)
+        BitstreamDiagnosticOverrides.setKeepMovieMode(true, defaults: defaults)
+        BitstreamDiagnosticOverrides.setRendererCopyMode(.silentZeros, defaults: defaults)
+        BitstreamDiagnosticOverrides.setUseLegacyRenderer(true, defaults: defaults)
+        BitstreamDiagnosticOverrides.setIdlePauseBursts(true, defaults: defaults)
+
+        XCTAssertTrue(BitstreamDiagnosticOverrides.hasActiveOverride(defaults: defaults))
+        XCTAssertTrue(BitstreamDiagnosticOverrides.mediaClockDisabled(defaults: defaults))
+        XCTAssertEqual(ProcessInfo.processInfo.environment[BitstreamDiagnosticOverrides.envKeepMode], "1")
+        XCTAssertEqual(ProcessInfo.processInfo.environment[BitstreamDiagnosticOverrides.envRendererCopy], "1")
+        XCTAssertEqual(ProcessInfo.processInfo.environment[BitstreamDiagnosticOverrides.envSilentRenderer], "1")
+        XCTAssertEqual(ProcessInfo.processInfo.environment[BitstreamDiagnosticOverrides.envLegacyRenderer], "1")
+        XCTAssertEqual(ProcessInfo.processInfo.environment[BitstreamDiagnosticOverrides.envIdle], "pause")
+
+        BitstreamDiagnosticOverrides.resetAll(defaults: defaults)
+        XCTAssertFalse(BitstreamDiagnosticOverrides.hasActiveOverride(defaults: defaults))
+        XCTAssertFalse(BitstreamDiagnosticOverrides.mediaClockDisabled(defaults: defaults))
+        for key in BitstreamDiagnosticOverrides.allEnvKeys {
+            XCTAssertNil(ProcessInfo.processInfo.environment[key])
+        }
     }
 }

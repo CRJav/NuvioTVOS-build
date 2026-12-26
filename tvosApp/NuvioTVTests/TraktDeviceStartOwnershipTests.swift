@@ -30,7 +30,6 @@ final class TraktDeviceStartOwnershipTests: XCTestCase {
         for id in [profileID, otherProfileID] {
             UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(id)")
         }
-        ProviderKeyTestProfile.removeTraktLogins(for: [profileID, otherProfileID])
         super.tearDown()
     }
 

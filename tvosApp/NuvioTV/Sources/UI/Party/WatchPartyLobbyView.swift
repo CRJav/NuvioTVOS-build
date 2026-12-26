@@ -6,7 +6,7 @@ struct WatchPartyLobbyView: View {
     @ObservedObject var owner: WatchPartyAppOwner
     @ObservedObject var service: WatchPartyService
     var onChooseSharedSource: (WatchPartyStream) -> Void = { _ in }
-    var onReturnToPlayer: () -> Void = {}
+    var onReturnToPlayer: () -> Bool = { false }
     let canUseAccount: Bool
     let isChoosing: Bool
     let onCreate: () -> Void
@@ -36,16 +36,7 @@ struct WatchPartyLobbyView: View {
     @FocusState private var accountGateFocused: Bool
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
-    @AppStorage(SettingsKey.useTopNavigation) private var storedUseTopNavigation = false
-    @AppStorage(SettingsKey.streamingHome) private var streamingHome = false
-    @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
-    /// Streaming Home forces the top bar on; the stored value is never written.
-    private var useTopNavigation: Bool {
-        StreamingHome.effectiveTopNavigation(
-            stored: storedUseTopNavigation,
-            active: StreamingHome.isActive(enabled: streamingHome, homeLayout: homeLayout)
-        )
-    }
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
 
     var body: some View {
         ScrollView(.vertical) {
@@ -1110,7 +1101,12 @@ struct WatchPartyLobbyView: View {
     private func primaryRoomAction(_ room: WatchPartySession, party: WatchPartyInfo) -> some View {
         if owner.presentation?.mount.isCurrent == true {
             Button {
-                onReturnToPlayer()
+                if !onReturnToPlayer() {
+                    owner.message = L10n.string(
+                        "party_return_to_player_unavailable",
+                        fallback: "Playback isn't active right now. Choose your source to rejoin the player."
+                    )
+                }
             } label: {
                 roomActionLabel(
                     symbol: "play.rectangle.fill",

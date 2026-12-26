@@ -534,12 +534,14 @@ enum AniListAccount {
     }
 
     /// The viewer's score out of 100; 0 removes it.
-    static func setScore(_ score: Int, entryID: Int) async {
+    @discardableResult
+    static func setScore(_ score: Int, entryID: Int) async -> Bool {
         await save(Change(scoreRaw: max(0, min(100, score))), entryID: entryID, reason: "Score changed")
     }
 
-    static func save(_ change: Change, entryID: Int, reason: String) async {
-        guard isLoggedIn, let login else { return }
+    @discardableResult
+    static func save(_ change: Change, entryID: Int, reason: String) async -> Bool {
+        guard isLoggedIn, let login else { return false }
         var variables: [String: Any?] = [
             "mediaId": entryID,
             "status": change.status,
@@ -549,11 +551,13 @@ enum AniListAccount {
         ]
         if change.startsToday { variables["startedAt"] = today() }
         if change.completesToday { variables["completedAt"] = today() }
+        var succeeded = false
         do {
             let answer = try await AniListClient.shared.answer(AniListQueries.saveEntry, variables: variables, ttl: 0, token: login.token, saves: false)
             if let saved = try decoder.decode(AniListSavedEntryResponse.self, from: answer.data).data?.SaveMediaListEntry {
                 store(saved: saved)
                 AniListDiagnostics.note(.account, "\(reason): \(describe(saved))")
+                succeeded = true
             }
         } catch {
             AniListDiagnostics.note(.account, "\(reason): couldn't write to AniList: \(AniListDiagnostics.describe(error))")
@@ -561,6 +565,7 @@ enum AniListAccount {
         forgetLists()
         // A new status moves the title between the list rows on Home; progress alone doesn't.
         changed(homeToo: change.status != nil)
+        return succeeded
     }
 
     /// The "+" in Details on an AniList title. Added: onto the AniList list as Planning, unless it
@@ -711,17 +716,35 @@ enum AniListAccount {
     }
 
     private static func favourites(_ login: Login) async -> [AniListMedia] {
+        await favourites { page in
+            try? await AniListClient.shared.answer(
+                AniListQueries.favourites, variables: ["userId": login.viewerID, "page": page], ttl: listTTL, token: login.token
+            ).data
+        }
+    }
+
+    static let favouritePages = 10
+
+    /// AniList gives favourites a page at a time; a page that fails keeps the ones before it.
+    static func favourites(page: (Int) async -> Data?) async -> [AniListMedia] {
         struct Response: Decodable {
-            struct Nodes: Decodable { var nodes: [AniListMedia]? = nil }
+            struct Nodes: Decodable {
+                var pageInfo: AniListPageInfo? = nil
+                var nodes: [AniListMedia]? = nil
+            }
             struct Favourites: Decodable { var anime: Nodes? = nil }
             struct Viewer: Decodable { var favourites: Favourites? = nil }
             struct DataField: Decodable { var User: Viewer? = nil }
             var data: DataField? = nil
         }
-        guard let answer = try? await AniListClient.shared.answer(
-            AniListQueries.favourites, variables: ["userId": login.viewerID, "page": 1], ttl: listTTL, token: login.token
-        ) else { return [] }
-        return (try? decoder.decode(Response.self, from: answer.data))?.data?.User?.favourites?.anime?.nodes ?? []
+        var result: [AniListMedia] = []
+        for number in 1...favouritePages {
+            guard let data = await page(number),
+                  let block = (try? decoder.decode(Response.self, from: data))?.data?.User?.favourites?.anime else { break }
+            result += block.nodes ?? []
+            if block.pageInfo?.hasNextPage != true { break }
+        }
+        return result
     }
 
     static func forgetLists() {
@@ -735,7 +758,9 @@ enum AniListAccount {
             for variables in variants {
                 await AniListClient.shared.forget(AniListQueries.lists, variables: variables, token: login.token)
             }
-            await AniListClient.shared.forget(AniListQueries.favourites, variables: ["userId": login.viewerID, "page": 1], token: login.token)
+            for page in 1...favouritePages {
+                await AniListClient.shared.forget(AniListQueries.favourites, variables: ["userId": login.viewerID, "page": page], token: login.token)
+            }
         }
     }
 }

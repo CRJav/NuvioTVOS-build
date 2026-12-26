@@ -90,13 +90,7 @@ enum DebridCredentials {
     }
 
     @discardableResult
-    static func save(
-        _ token: String,
-        for provider: DebridAccountProvider,
-        store: UserDefaults,
-        profileScope: String? = nil,
-        keychain: ProviderCredentialKeychain = SystemProviderCredentialKeychain.shared
-    ) -> Bool {
+    static func save(_ token: String, for provider: DebridAccountProvider, store: UserDefaults) -> Bool {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String
         switch provider {
@@ -104,57 +98,28 @@ enum DebridCredentials {
         case .premiumize: key = SettingsKey.premiumizeAccessToken
         case .realDebrid: key = SettingsKey.realDebridAccessToken
         }
-        guard ProviderCredentialStore.set(
-            value,
-            forKey: key,
-            in: store,
-            profileScope: profileScope,
-            keychain: keychain
-        ) else { return false }
+        guard ProviderCredentialStore.set(value, forKey: key, in: store) else { return false }
 
         // Keep the legacy selected-provider value in step with a new device
         // connection so stream resolution works immediately.
         store.set(provider.debridKind.rawValue, forKey: SettingsKey.debridProvider)
-        _ = ProviderCredentialStore.set(
-            value,
-            forKey: SettingsKey.debridApiKey,
-            in: store,
-            profileScope: profileScope,
-            keychain: keychain
-        )
+        _ = ProviderCredentialStore.set(value, forKey: SettingsKey.debridApiKey, in: store)
         return true
     }
 
-    /// Disconnects a service, also when the Keychain refuses to delete its key.
-    /// `ProviderCredentialStore.set` then marks the key as cleared, which stops
-    /// every read of it, and tries the deletion again later.
-    static func remove(
-        provider: DebridAccountProvider,
-        store: UserDefaults,
-        profileScope: String? = nil,
-        keychain: ProviderCredentialKeychain = SystemProviderCredentialKeychain.shared
-    ) {
-        func clear(_ key: String) -> Bool {
-            ProviderCredentialStore.set(nil, forKey: key, in: store, profileScope: profileScope, keychain: keychain)
-        }
-
+    static func remove(provider: DebridAccountProvider, store: UserDefaults) {
         let key: String
         switch provider {
         case .torbox: key = SettingsKey.torboxAccessToken
         case .premiumize: key = SettingsKey.premiumizeAccessToken
         case .realDebrid: key = SettingsKey.realDebridAccessToken
         }
-        var deleted = clear(key)
+        guard ProviderCredentialStore.set(nil, forKey: key, in: store) else { return }
 
         let selected = DebridProviderKind(settingsValue: store.string(forKey: SettingsKey.debridProvider))
-        if selected == provider.debridKind {
-            // The older single-key slot holds the selected service's key too.
-            deleted = clear(SettingsKey.debridApiKey) && deleted
-            store.set(DebridProviderKind.none.rawValue, forKey: SettingsKey.debridProvider)
-        }
-        // A refused deletion sends no change notice of its own. Without one,
-        // Settings keeps showing the service and the account keeps its key.
-        if !deleted { ProviderCredentialStore.notifyChanged() }
+        guard selected == provider.debridKind else { return }
+        _ = ProviderCredentialStore.set(nil, forKey: SettingsKey.debridApiKey, in: store)
+        store.set(DebridProviderKind.none.rawValue, forKey: SettingsKey.debridProvider)
     }
 }
 
@@ -515,7 +480,7 @@ final class DebridAccountConnectionViewModel: ObservableObject {
         guard self.generation == generation else { return }
         self.authorization = authorization
         state = .awaitingApproval
-        statusMessage = "Waiting for approval…"
+        statusMessage = L10n.string("trakt_waiting_approval", fallback: "Waiting for approval…")
 
         flowTask = Task { [weak self, service] in
             while !Task.isCancelled {
@@ -550,7 +515,7 @@ final class DebridAccountConnectionViewModel: ObservableObject {
         guard self.generation == generation else { return true }
         switch result {
         case .pending:
-            statusMessage = "Waiting for approval…"
+            statusMessage = L10n.string("trakt_waiting_approval", fallback: "Waiting for approval…")
             return false
         case .authorized(let token):
             guard DebridCredentials.save(token, for: authorization.provider, store: ProfileSettings.current) else {

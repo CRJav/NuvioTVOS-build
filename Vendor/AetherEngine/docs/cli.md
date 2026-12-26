@@ -244,7 +244,7 @@ Opens the demuxer, prints what it finds, then exits. No HLS server is started. I
 
 - the container format and the duration,
 - the video track: codec, resolution, frame rate, pixel format, bit depth and profile (`pixels:`), primaries, transfer, matrix and range (`colour:`), and for Dolby Vision the profile and `blCompatID` (#1032),
-- for a disc image, the titles with chapter count, `playlist=` and `titleSet=` (#1032, #1034), the title the probe opened marked `(probed)`, and under each Blu-ray title its play items (`clip`, `in=`, `out=`, `stc=`, `cc=`) and STN streams (`stream`, `pid=`, `coding=`, `codec=`, `lang=`), then the probed title's chapters (AE#1172),
+- for a disc image, the titles with chapter count, `playlist=` and `titleSet=` (#1032, #1034), the title the probe opened marked `(probed)`, and under each Blu-ray title its play items (`clip`, `in=`, `out=`, `stc=`, `cc=`) and STN streams (`stream`, `pid=`, `coding=`, `codec=`, `lang=`), then the probed title's chapters (AE#1172), and for a Blu-ray the `playlist scan:` line (complete, or where it stopped) with the playlists that are not titles, grouped by reason (AE#1255),
 - the audio track list: codec, channels, language, Atmos flag, `(default)`, `(audio description)`, `(commentary)`, then sample rate, bit depth, sample format, channel layout, profile and the track title,
 - the subtitle track list with language, `(default)` and title,
 - the parsed container metadata (`MediaMetadata`): title, artist, album, and the size of embedded cover art (`artwork: N bytes`).
@@ -371,6 +371,9 @@ open 'http://127.0.0.1:<port>/<token>/master.m3u8'   # macOS QuickTime
 | `--native-subs <index>` | Turns on the native WebVTT subtitle renditions. `<index>` is ignored. | off |
 | `--iframes` | Lists an I-frame rendition in the master (AE#682). | off |
 | `--stereo auto\|mono\|sbs\|ou` | `LoadOptions.stereoPresentation` for a 3D source. Any other value means `auto`. | what this system gets |
+| `--picture-area x,y,w,h` | `LoadOptions.declaredPictureArea`, normalized to the frame with the origin top-left. On SDR the init declares it as a centred `clap`. | no `clap` |
+| `--detect-picture-area` | Runs the `PictureAreaSurvey` a load runs for `LoadOptions.declaresDetectedPictureArea`, prints it, and serves with the area it would declare. `--picture-area` wins. | off |
+| `--picture-area-budget S` | The survey's budget in seconds (`pictureAreaDetectionBudgetSeconds`). | 3 |
 | `--no-dv`, `--force-dv`, `--dv-base-layer` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
 | `--start-position S`, `--throttle-kbps N` | See [Shared flags](#shared-flags). | none, no cap |
 | `--atmos-bed <layout>`, `--bed-format apac\|lpcm\|auto`, `--audio-index <n>` | Object-audio bed and audio stream. See [Shared flags](#shared-flags). | off, `apac`, engine choice |
@@ -408,6 +411,10 @@ The master then carries `#EXT-X-I-FRAME-STREAM-INF`, and the server answers `ifr
 - HDR and Dolby Vision: a tone-mapped Motion JPEG (`CODECS="mjpg"`).
 
 The log line says which it was: `[HLSVideoEngine] i-frame rendition: served segments=<n> format=keyframes|jpeg`, or `absent reason=<reason>`. `curl` the playlist and a fragment next to the printed playback URL to look at them.
+
+### Picture area (`--picture-area`)
+
+`--picture-area x,y,w,h` serves the session with `LoadOptions.declaredPictureArea` set (AE#1260). For a 2.39:1 film painted into 1920x1080 with 132 lines of bars top and bottom that is `--picture-area 0,0.1222,1,0.7556`. The log's `AE#1260 clap declares 1920x816 of 1920x1080` line names the box, or `picture area not declared` says it was refused (HDR, Dolby Vision, a source crop, bars under 1%). Open the printed URL in QuickTime Player or Safari and the window takes the aperture's shape.
 
 ### Stereo 3D (`--stereo`)
 
@@ -511,6 +518,8 @@ Each 1 Hz line shows the transport state, then the network half of the same `liv
   t=12 state=playing phase=playing cur=11.84 src=11.84 buf=24.00 dur=600.0 rfd=y net=38.20Mbps rx=41.3MB origin=41.3MB ahead=6.2MB cushion=0.48s drop=3
 ```
 
+When `activeAudioDecoder` changes after load, a line `  audio pipeline now: <label>` goes out before the next tick. The E-AC-3 JOC check does that: it decides when AVPlayer first asks for the init, after the load printed its `audio delivery=` line ([Dolby Atmos](formats.md#dolby-atmos)).
+
 | Field | Meaning |
 |---|---|
 | `t` | Tick, one per second. |
@@ -528,12 +537,14 @@ Each 1 Hz line shows the transport state, then the network half of the same `liv
 | `net` | Throughput. |
 | `rx` | What the playback consumer pulled over its own link. |
 | `origin` | What the session pulled from the SOURCE. |
+| `bytes` | `[<label>=<MB> ...]`: network MB each source reader pulled, by reader label (`pump`, `prefetch`, `subs`, `extract`, `iframe`, `attachments`, ...), for the whole process. With shared source bytes on, the MB the session source byte store served that reader follow a slash (`pump=40.2/12.0`). |
 | `ahead` | Fetched but not yet consumed. |
 | `cushion` | Decoded video past the clock (software path). |
 | `fwd` | Native forward buffer (native path). |
 | `obj`, `up`, `bed`, `hch` | Object audio: active/declared objects, how many are overhead, the bed layout, height channels. Only with `--atmos-bed`. |
 | `drop` / `delay` | Dropped and delayed frames. |
 | `pic`, `picItem`, `axisErr`, `capErr`, `capFr` | Picture probe readings. Only with `--picture-probe`, see [Picture probe](#picture-probe---picture-probe). |
+| `nft`, `nftHit` | Native frame times. Only with `--frame-times`, see [Frame times](#frame-times---frame-times---present-times). |
 | `ft`, `ftLast`, `ftGen`, `ooo`, `tb`, `disp` | Software frame times, the presentation timebase and the display rectangle. Only with `--frame-times`, see [Frame times](#frame-times---frame-times---present-times). |
 
 Things to know when reading them:
@@ -548,6 +559,7 @@ Other lines `play` prints:
 - **`PHASE <phase> t+Ns`** on every `playbackPhase` edge, stamped from the load call on the same clock as `FIRSTFRAME`. The 1 Hz tick only samples the phase. That is far too coarse to tell a start signal from the moment the rate rolls. A healthy native join is exactly two edges: `loading` at the load and `playing` at the roll (AE#440).
 - **`ESCALATION at <s> duringStartup=<bool> absorbed=<domain>/<code> <kind>`** whenever the AE#561 rebuild onto the software path is taken.
 - **`subtitle tracks`** at the end of the run: the settled list a host's picker would show, with `*` marking external ids.
+- **`bytes: <label>=<n> ... network=<n> store=<n>`** at the end of the run: the network bytes of every reader label, the store-served bytes per label (`<label>.store=<n>`) when any, and both totals. A second reader on the same source shows up here by name, which `origin` (the pump only) cannot show.
 
 ### Exit codes and verdicts
 
@@ -586,6 +598,7 @@ Other lines `play` prints:
 | `--throttle-kbps N` | See [Shared flags](#shared-flags). | no cap |
 | `--prewarm` | Warms the source before the load (AE#551) with the engine's default budget (8 MB). | off |
 | `--prewarm-bytes N` | Warms N bytes instead. | none |
+| `--prewarm-start` | Also warms the bytes at `--start-position`. | off |
 
 **Live**
 
@@ -605,6 +618,7 @@ Other lines `play` prints:
 | `--trust-any-certificate` | Answers `EngineTLS.serverTrustEvaluator` for every origin (AE#495). | off |
 | `--socks5 HOST:PORT` | Sets `EngineNetwork.proxyConfigurations` to one SOCKS5 proxy for every origin (AE#1196). | off |
 | `--record <path>` | Records the live source to a file (AE#560). | off |
+| `--record-behind N` | With `--record`: plays `N + 5` s, then records from `N` s behind the playhead through `startRecording(to:from:)`, with `recordingLookbackSeconds` at `max(60, 2N)` (AE#1257). | off |
 
 **Subtitles**
 
@@ -653,9 +667,12 @@ Other lines `play` prints:
 | `--dv-pin <spec>` | DEBUG: pulses a pinned frame's DV metadata. | off |
 | `--upscale` | `LoadOptions.upscalesLowResolutionVideo` (#846). | off |
 | `--line-art` | `LoadOptions.upscaleScaler = .lineArt` (AE#1039); implies `--upscale`. | off |
+| `--line-art-preset MODE[,SIZE]` | `LoadOptions.lineArt` (AE#1317): `restore`, `restoreSoft`, `denoise` or `upscaleOnly`, then `small`, `medium` or `large`; implies `--line-art`. | `restore,small` |
 | `--upscale-fullhd` | `LoadOptions.upscalesFullHDVideo`: Lanczos-3 for SDR 1080p sources. | off |
+| `--ewa-lanczos SPEC` | Sets `LoadOptions.ewaLanczos`, EWA Lanczos for every Lanczos plan whose ratio repeats: 1080p under `--upscale-fullhd`, and 720p under `--upscale` (AE#1229). `SPEC` is libplacebo's filter name (`ewa_lanczos`, `ewa_lanczossharp`, `ewa_lanczos4sharpest`), then optionally `,antiring=X` (0 to 1) and `,sigmoid`. | off |
 | `--tone-map <nits>` | `LoadOptions.videoProcessing` with this `targetPeakNits` (#957). | off |
 | `--deinterlace-field-rate field\|frame` | `LoadOptions.deinterlaceFieldRate` (AE#492). | `field` |
+| `--deinterlace-decomb` | `LoadOptions.deinterlaceDecomb` (AE#1230): `bwdecomb_videotoolbox` in `bwdif_videotoolbox`'s place. | off |
 | `--inverse-telecine auto\|off\|force` | `LoadOptions.inverseTelecine` (#853). | `auto` |
 | `--native-video-frame-diagnostics` | `LoadOptions.nativeVideoFrameDiagnostics`. | off |
 | `--native-video-frame-recovery` | Bounded SDR native decoded-output repair. | off |
@@ -670,6 +687,12 @@ Other lines `play` prints:
 | `--no-progressive-segments` | Sets `LoadOptions.progressiveSegmentDelivery` to false. `--progressive-segments` is still accepted, changes nothing and prints a note saying so. | on |
 | `--forward-buffer-segments N` | `LoadOptions.forwardBufferSegments`. `2700` is the opt-in whole-source prefetch. | engine default |
 | `--session-cache-mb N` | `LoadOptions.sessionCacheByteBudget`, in MiB. | engine default |
+| `--vod-segment-duration S` | `LoadOptions.vodSegmentDuration`. | engine default |
+| `--vod-starts-promptly` | `LoadOptions.vodStartsPromptly`. Logs `VOD prompt start: ending the stall-avoidance wait` each time it acts. | off |
+| `--tail-prefetch-kb N` | `LoadOptions.sourceTailPrefetchBytes`, in KiB. | engine default |
+| `--bound-resumed-head` | `LoadOptions.boundsResumedHeadFetch`. Pair with `--start-position`. | off |
+| `--shares-source-bytes` | `LoadOptions.sharesSourceBytes`: readers share the session's fetched bytes. Read `bytes=` on the tick, the `bytes:` summary line and `store=` on the memprobe. | off |
+| `--source-store-mb N` | `LoadOptions.sourceByteStoreMemoryBytes`, in MiB (4 to 4096). | platform budget |
 | `--max-concurrent-requests N` | `LoadOptions.maxConcurrentSourceRequests` (#377). See [Shared flags](#shared-flags). | engine default |
 
 **Corrections and reloads**
@@ -684,7 +707,7 @@ Other lines `play` prints:
 | Flag | Meaning | Default |
 |---|---|---|
 | `--served-url` | Prints `SERVED <url>` with the loopback token in clear. | off |
-| `--frame-times` | Installs the #311 software frame-time observer. | off |
+| `--frame-times` | Installs the software (#311) and native (#260) frame-time observers. | off |
 | `--present-times` | Counts distinct frames presented on the native path. | off |
 | `--picture-probe` | Decodes the source time out of the picture itself. | off |
 | `--picture-origin S` | Where the source's timeline starts, for `--picture-probe` (AE#534). | 0 |
@@ -1025,6 +1048,12 @@ Pair it with a header-logging origin to read the correction from the other end. 
 - the session dispatches `codec=27 → software` off the seekable TS ingest,
 - `--start-position` and `--seek-pattern` land (30.00 s and 41.29 s on a 60 s 1080i H.264 fixture with 5 reference frames, MP2 plus AC-3).
 
+**Growing EVENT recording (AE#1249).** Serve a single-file TS (`ffmpeg ... -f hls -hls_flags single_file`) as an `EVENT` playlist that lists one more `BYTERANGE` segment every target duration and adds `EXT-X-ENDLIST` at the end. Measured on a 60 s H.264 fixture with 4 s segments and 12 s recorded at start:
+
+- `play --sw` logs `AE#1249: growing EVENT MPEG-TS HLS`, then `[HLSVODIngest] EVENT grew` per new segment. `dur=` on the telemetry follows it (12.0, 16.0, ... 60.0), a seek to 45 s with 52 s recorded lands at 45.00, and `EVENT playlist complete` ends the session as `ended`.
+- With 8 s recorded and `--start-position 5`, the playhead runs at the newest segment for 40 s, `state=playing` throughout, no failure.
+- MP2 audio, with the segments scrambled for AVPlayer as described below. Plain `play` prints `#561 AVPlayer refused the media`, `ESCALATION`, the AE#1249 line and `VERDICT: OK`. A build before AE#1249 logs `#461: preferredDecodePath=.software ignored on the nativeRemoteHLS bypass` and ends in `.error` with exit 2.
+
 The refusal half needs a native mount that fails on its media, and macOS AVPlayer plays that fixture. To get one, use an origin that serves AVFoundation (`User-Agent` containing `AppleCoreMedia`) the segments with every PES payload byte scrambled, and serves the engine's own fetcher the real ones. Plain `play` then prints `#561 AVPlayer refused the media (CoreMediaErrorDomain/-12976)`, `ESCALATION at 0.00s`, the AE#990 line and `VERDICT: OK`. A build without AE#990 (main at the time) ends in `.error` with exit 2.
 
 **`play --no-sw-escalation`** sets `LoadOptions.escalatesToSoftwarePath = false` (AE#629). Together with the `ESCALATION` line, this is the A/B for a host's own fallback ladder. On a 40 s HEVC fixture from `Scripts/nal-overrun-fixture.py --after 20`, played with `AETHER_DISABLE_NAL_SANITIZER=1`:
@@ -1057,17 +1086,21 @@ See [dolby-vision-fel.md](dolby-vision-fel.md).
 
 **`--assert-dv`** sets `LoadOptions.panelPresentsDolbyVision` (AE#493), the host's claim that its display presents Dolby Vision. macOS has no per-mode display capability API, so a Mac run reports a Dolby Vision source as `effective-format=hdr10` at load, even though AVFoundation applies its RPU. At `readyToPlay` the published `videoFormat` moves to `dolbyVision` for any Profile 5, 8.1 or 7 the engine served with its record (AE#515, Sodalite#268). The flag sets that label from the start and moves the tvOS criteria request.
 
-- It does not change the packaging of a Profile 5 source. A Profile 8.1, 8.4 or converted Profile 7 source carries its Dolby Vision record on every display, and its `SUPPLEMENTAL-CODECS` only with this claim or a Dolby Vision display.
-- AV1 Dolby Vision is still gated on it.
+- It does not change the packaging of a Profile 5 / 8.1 / 8.4 source. Those carry their `dvcC` and `SUPPLEMENTAL-CODECS` on every display since 6.72.0 / 6.73.0.
+- Profile 7 and AV1 Dolby Vision are still gated on it.
 - A wrong claim costs one in-place media-playlist fallback, not the item.
 
 ### Upscaling (`--upscale`)
 
 `--upscale` opts in to upscaling sub-1080p SDR video to the display (`LoadOptions.upscalesLowResolutionVideo`, #846). It logs one `[Upscale]` line, and an `UPSCALE` line once the first frame is upscaled.
 
-`--line-art` runs the line-art scaler instead (`LoadOptions.upscaleScaler = .lineArt`, AE#1039) and implies `--upscale`. It also takes 1080p and 10-bit SDR. The `UPSCALE` line then ends in `scaler=lineArt`, and the `[Upscale] timing` lines show the chain's GPU time under `metal`.
+`--line-art` runs the line-art scaler instead (`LoadOptions.upscaleScaler = .lineArt`, AE#1039) and implies `--upscale`. It also takes 1080p and 10-bit SDR. The `UPSCALE` line then ends in `scaler=lineArt lineArt=<mode>,<size>`, and the `[Upscale] timing` lines show the chain's GPU time under `metal`.
+
+`--line-art-preset MODE[,SIZE]` picks the Anime4K mode and network size (`LoadOptions.lineArt`, AE#1317) and implies `--line-art`. A rung that overruns steps down, which the `UPSCALE` line shows with the new rung and `degraded`.
 
 `--upscale-fullhd` opts in to Lanczos-3 for SDR 1080p sources (`LoadOptions.upscalesFullHDVideo`). It combines with `--upscale`; the source's size picks the scaler. The `UPSCALE` line then ends in `scaler=lanczos`.
+
+`--ewa-lanczos ewa_lanczos` runs those Lanczos plans as EWA Lanczos (`LoadOptions.ewaLanczos`); `--ewa-lanczos ewa_lanczos4sharpest,antiring=0.5,sigmoid` sets all three settings. The `UPSCALE` line then ends in `scaler=lanczos ewa=ewa_lanczos`.
 
 ### Tone map (`--tone-map`)
 
@@ -1115,6 +1148,8 @@ With `--frame-times` the output reads `ft=24` a second and the `[SWDiag]` lines 
 | `ooo` | Reports that arrived out of presentation order. These are reported after the reorder buffer, so it must stay 0. This is the API's own claim under test. |
 | `tb` | The timebase read at the same instant. Its closeness to `ftLast` is the point: both are on the source axis with nothing to convert between them. |
 
+On the native path the same flag installs `setNativeVideoFrameTimeObserver` and appends `nft`, the frames reported since the last tick, and `nftHit`, whether a table that keeps only the newest epoch holds the frame at the item clock. The run ends with `native frame times: held=<n> clockReadsWithAFrame=<hits>/<reads>`. With `--host-calls stopreopen@N` that shows whether reused segments report their frames (AE#1319).
+
 **`--present-times`** counts what actually reached the screen on the NATIVE path. `--frame-times` reads the software renderer's own reports; the native path has no frame observable of its own. Without this flag, a judder report on the AVPlayer route can only be argued from `AVPlayerItemTrack.currentVideoFrameRate`. AVFoundation documents that as an estimate, not a frame count, and it reads 0 in a CLI run, where nothing binds a render surface.
 
 - It attaches an `AVPlayerItemVideoOutput` to the engine's own item and counts DISTINCT presentation times.
@@ -1139,6 +1174,8 @@ With `--frame-times` the output reads `ft=24` a second and the `[SWDiag]` lines 
 **`--attachments-at-open`** sets `LoadOptions.readsContainerAttachmentsAtOpen` (AE#1129), the read of the Matroska attachments at open that the default moved behind the first frame. `play` prints `FONTS count=<n> bytes=<b> t+<s>` when `fontAttachments` fills, on the same load clock as `FIRSTFRAME`, so one run each way shows both sides of the trade: the first frame moves earlier by the fonts' transfer time, and the fonts land later by about the same amount.
 
 **`--attachments-at-first-frame`** sets `LoadOptions.readsContainerAttachmentsAtFirstFrame` (AE#1202): the side read starts right after the first frame instead of waiting for 15 s of buffer. Compare the `FONTS ... t+` line against `FIRSTFRAME` with and without it.
+
+`play` also prints `ATTACHMENTS <state> t+<s>` on every change of `$attachmentReadState` (AE#1226), on the same clock, so a file without fonts shows `finished(fonts: 0, bytes: 0)` where no `FONTS` line comes.
 
 **`--held-connection`** declares `LoadOptions.heldSourceConnection` (#377). The reader asks the origin once and pulls the whole file over that connection, instead of ending at the window high water and asking again every drain cycle.
 
@@ -1166,6 +1203,8 @@ The file has to be much larger than the reader's 32 MB range window, or the wind
 **`--max-concurrent-requests N`** sets `LoadOptions.maxConcurrentSourceRequests` (#377): the most requests the reader may have open against the origin at once, across every path it fetches on. `1` also switches off the speculative parallel paths, which is the shape of a connection-metered CDN. Count the requests in the origin's own log, or read the `[AVIOReader]` connection lines, with and without the flag.
 
 **`--prewarm` / `--prewarm-bytes N`** (AE#551) warm the source before the load, the way a host warms the next episode. They print what was retained and how long it took. Bare `--prewarm` takes the engine's default budget (8 MB).
+
+**`--prewarm-start`** also warms the bytes at `--start-position`, the way a host warms a film the viewer will resume. Compare it with `--prewarm` on the same position to see what the resumed start saves.
 
 The load that follows adopts those bytes: its reads inside the warm head cost no request, and its data connection starts at the warm frontier instead of byte zero.
 
@@ -1210,12 +1249,12 @@ Build the twin with `Scripts/timecode-fixture.sh <dir> 600`, which writes an off
 
 | Line | Meaning |
 |---|---|
-| `#418 segN placement confirmed` | The measured base matches the axis (residual under a millisecond). `(audio from Xs after the picture)` after the held start means the run's audio starts that much late, and the reading took it off (AE#1211). |
+| `#418 segN placement confirmed` | The measured base matches the axis (residual under a millisecond). `(Xs after its keyframe)` after the held start means the run's audio starts that much late (AE#1211), `(Xs before its keyframe)` that it opens on an open GOP's leading pictures (AE#1319). The reading took either off. |
 | `#418 segN placed on base Xs, not Ys (... residual Zs)` | AVPlayer placed the segment elsewhere; the session now maps with the measured base. |
-| `#418 segN opened no run of its own to measure` | No reading was possible for this segment. |
+| `#418 segN opened no run of its own to measure` | No reading was possible for this segment. `but AVPlayer holds those bytes` means the only run it found opens at the seek target, which says nothing about the placement (AE#1247), so the composed axis stays. |
 | `#418 segN superseded before it was measured` | A later placement replaced it first. |
 | `#418 segN sat Xs below the axis it composed on, not Ys; the next composition starts there` | The measured distance below the axis moved. |
-| `#481 the run holding the landing at item Xs opens at Ys, ...` | A seek landing reads the axis its run carries. |
+| `#481 the run holding the landing at item Xs (AVPlayer holds it from Ys) opens with segN ...` | A seek landing reads the axis its run carries. |
 
 Every `#418` verdict line ends in one of three clauses: `taught the distance Xs` (the reading moved it), `taught the standing distance Xs again` (it agreed), or `taught nothing, read off a rebuilt timeline; the distance stays Xs` (an axis correction that leaves the distance alone).
 
@@ -1265,6 +1304,23 @@ ffprobe -v error -show_streams -select_streams a /tmp/rec.ts | grep codec_name  
 ```
 
 Only `.loopback` and `.software` can record. On the remote-HLS bypass AVFoundation holds the source connection and the engine never sees a byte. The run then prints `RECORD refused: unsupportedRoute(remoteBypass)` and exits 3 instead of producing an empty file.
+
+**Recording from behind the playhead (`--record-behind N`, AE#1257).** The run plays `N + 5` seconds, then calls `startRecording(to:from: currentTime - N)` and prints `RECORD started from=<s> (currentTime <s>)`. Against a `testsrc` fixture the counter in the first frame says where the file starts, and the video dts must rise in one step per frame across the seam between the replayed and the live part:
+
+```bash
+ffmpeg -f lavfi -i testsrc=size=1280x720:rate=25 -f lavfi -i sine=frequency=440 -t 600 \
+  -c:v libx264 -preset ultrafast -g 50 -sc_threshold 0 -pix_fmt yuv420p -c:a aac -f mpegts in.ts
+ffmpeg -i in.ts -c copy -f hls -hls_time 4 -hls_list_size 0 -hls_flags independent_segments \
+  -hls_segment_filename segs/seg%d.ts out.m3u8
+aetherctl hlsfixture --segments-dir segs --port 8131 &
+sleep 30
+aetherctl play --live --seconds 30 --record /tmp/rec.ts --record-behind 20 http://127.0.0.1:8131/media.m3u8
+ffmpeg -i /tmp/rec.ts -frames:v 1 first.png        # the counter shows the keyframe at or before `from`
+ffprobe -v error -select_streams v -show_entries packet=dts -of csv=p=0 /tmp/rec.ts \
+  | awk 'NR>1 && $1-p!=3600 {bad++} {p=$1} END {print bad+0, "steps off"}'
+```
+
+Measured on both routes (add `--sw` for the software one). The first frame showed the keyframe right before `from`, and 0 steps were off.
 
 A requested recording that produces no bytes, or that ends `.failed`, is also exit 3. So a capability the flag asked for and did not get fails the run, instead of hiding in a green run's log.
 
@@ -1709,15 +1765,18 @@ The header probe those arms apply by default is inert on a custom source on purp
 
 `backend native -> native` after `#460: reload applying preferredDecodePath` would be a correction accepted, named in the log and ignored.
 
-On a source the software path cannot represent, the arm measures the OTHER half: that a refusal costs nothing. It reports the state the refusal left behind instead of exiting on the throw. The Dolby browser test kit is the fixture, because it carries its own control:
+On a source the software path cannot represent, the arm measures the OTHER half: that a refusal costs nothing. It reports the state the refusal left behind instead of exiting on the throw. A Profile 5 whose full-range flag is cleared is such a source. An untouched Profile 5 or 8.1 is the control. All three on a Mac:
 
 ```
-# Profile 5 (IPT-only): refused, and the session is untouched
+# Profile 5 without the full-range flag: refused, and the session is untouched
   REFUSED state=playing backend=native playhead=0.00s (was 0.00s) decoder=VideoToolbox HEVC (HW)
 VERDICT: correction refused, session untouched and still playing
-# Profile 8.1, same material and grading: honoured
-  RELOAD done: playhead 0.00s -> 0.26s, backend native -> software, decoder=libavcodec HEVC (SW)
+# Profile 5 and Profile 8.1: honoured, with their Dolby Vision
+[HardwareVideoDecoder] opened HEVC 3840x2160 Dolby Vision 8.1 10-bit transfer=16
+  RELOAD done: playhead 0.00s -> 0.17s, backend native -> software, decoder=VideoToolbox HEVC (HW)
 ```
+
+The flag comes off with `ffmpeg -i p5.mp4 -map 0:v:0 -c copy -bsf:v hevc_mp4toannexb,hevc_metadata=video_full_range_flag=0 -strict unofficial -tag:v dvh1 out.mp4`.
 
 #### `--host-carry` (a host-side cause)
 
@@ -1864,7 +1923,7 @@ The CONTENT decides (since AE#523 round 2). A freeze is absorbed for as long as 
 - Drop the rewind to 0 and the same 12 s freeze is absorbed too, since AE#520 round 2, because the edge viewer's own buffer is counted: 8.0 s listed plus 3.9 s in hand against a 6.0 s reserve. The listed half alone would close the window 1.84 s before the source delivered again.
 - A 30 s freeze at the same depth still closes, at 16.07 s of silence with 6.0 s of depth left and nothing still to fetch. (The gate before AE#523 round 2 could not close that case at all.)
 
-**`--live-only`** loads with no DVR window: the shape of a client that keeps its rewind outside the engine (where AE#446 round 4 came from). The freeze leg then measures the only timeshift such a session can have, the backlog an outage puts between the closed window's end and the source's return. The sliding 60 s live-only retention makes the fresh item's own axis observable.
+**`--live-only`** models a client that keeps its rewind outside the engine (AE#446 round 4). The freeze leg loads without a DVR window and sets `rejoinsLiveEdgeAfterStall = false` so the verdict can check that the replacement item preserves the viewer's place across an outage. The sliding 60 s live-only retention makes the fresh item's own axis observable.
 
 **The verdict counts SEGMENTS, not seconds.** A forward step in seconds cannot tell a lost position from a source discontinuity the session correctly folded.
 
@@ -2399,9 +2458,21 @@ swift run -c release aetherctl bench --baseline /tmp/base.json
 | `upscale: 480p to 2160p, automatic, wall time` | The `upscalesLowResolutionVideo` stage on a 16:9 DVD frame (720x480) for a 3840x2160 display: VT super resolution at the largest factor the device offers, then MetalFX. |
 | `upscale: 720p to 2160p, automatic, wall time` | The same stage on a 1280x720 frame. |
 | `upscale: 720p to 2160p, MetalFX only, wall time` | MetalFX alone on the 720p frame, the rung the stage drops to without an ML pass. |
+| `upscale: 480p to 2160p, Lanczos, wall time` | The separable Lanczos-3 (`upscaleScaler = .lanczos`) on the DVD frame. |
+| `upscale: 480p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos`, forced onto the any-ratio kernel. Playback never runs EWA at this ratio (16/3 across); the case shows why. |
+| `upscale: 720p to 2160p, Lanczos, wall time` | The separable Lanczos-3 on the 720p frame. |
+| `upscale: 720p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos`, on the kernel generated for 3x. |
 | `upscale: 1080p to 2160p, line art, wall time` | `upscaleScaler = .lineArt` on a 1920x1080 frame, upscale network only (its lower rung). |
-| `upscale: 1080p to 2160p, line art with restore, wall time` | The same with the restore pass and the highlight clamp, the stage's top rung. |
+| `upscale: 1080p to 2160p, line art with restore, wall time` | The same with the restore pass and the highlight clamp, the default rung (mode A, small). |
+| `upscale: 1080p to 2160p, line art M, wall time` | The bare upscale network in the medium size (`LoadOptions.lineArt`, AE#1317). |
+| `upscale: 1080p to 2160p, line art M with restore, wall time` | Mode A in the medium size. |
+| `upscale: 1080p to 2160p, line art L, wall time` | The bare upscale network in the large size. |
+| `upscale: 1080p to 2160p, line art L with restore, wall time` | Mode A in the large size, the heaviest rung. |
+| `upscale: 720p to 2160p, line art L with restore, wall time` | Mode A large on a 1280x720 frame: 2x to 2560x1440, then bilinear. |
 | `upscale: 1080p to 2160p, Lanczos, wall time` | `upscalesFullHDVideo` (`.lanczos`) on a 1920x1080 frame. |
+| `upscale: 1080p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos` (libplacebo's `ewa_lanczos`), on the kernel generated for 2x. |
+| `upscale: 1916x1036 to 2160p, EWA Lanczos, wall time` | A cropped rip a few samples off 2x, on the 2x kernel, centered in 3840x2076 with a border. |
+| `upscale: 1904x800 to 2160p, EWA Lanczos, wall time` | A crop 32 samples off 2x, on the any-ratio kernel. |
 
 The upscale cases build the stage playback builds for that plan, with its VT session and MetalFX scaler, and wait for each frame's ML pass. Their note names the plan's steps (for example `1280x720 -> ML 2x 2560x1440 -> MetalFX 3840x2160`) and the median ML and GPU time. A case is skipped with the reason when the device cannot build it: MetalFX needs tvOS 27.2, and every upscale case needs OS 26 and real hardware. The display size is fixed, so `--iterations` is the only flag that changes them.
 

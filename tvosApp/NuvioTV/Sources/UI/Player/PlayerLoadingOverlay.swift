@@ -287,7 +287,6 @@ struct PlayerLoadingOverlay: View {
 
     @AppStorage(SettingsKey.showLoadingStatus) private var showLoadingStatus = true
     @FocusState private var isFocusActive: Bool
-    @Environment(\.liveTVGlassReminderPromptUp) private var reminderPromptUp
     @State private var isPulsing = false
     @State private var logoLoadFailed = false
     @State private var mountedDate = Date()
@@ -603,14 +602,6 @@ struct PlayerLoadingOverlay: View {
                 DispatchQueue.main.async { isFocusActive = focusEnabled }
             } else {
                 isFocusActive = false
-            }
-        }
-        // 2.2.1 T23: a player opened by a reminder's Watch appears still disabled under the prompt's lock, which
-        // drops the claim above; claimed again when the lock lifts, so Back leaves while the stream starts.
-        // Always false with "Nuvio Home Live TV" off, so this never runs there.
-        .onChange(of: reminderPromptUp) { _, up in
-            if !up, focusEnabled {
-                DispatchQueue.main.async { isFocusActive = focusEnabled }
             }
         }
         #endif

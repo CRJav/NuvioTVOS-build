@@ -2,17 +2,10 @@ import Foundation
 import Testing
 @testable import AetherEngine
 
-/// Every wait here is on the event itself (`waitFor`), with no clock of its own. A 2 s deadline used to stand
-/// on the first close; it is gone, not lengthened. It measured whether a busy cooperative pool scheduled
-/// three hops (the close task, its queue task and the detached waiter) within 2 s, not the engine, and
-/// `TestWaiting.swift` forbids a deadline on a step that has to happen. The time limit only catches a hang.
-@Suite(.timeLimit(.minutes(3)))
 struct FrameExtractorLifecycleTests {
     @Test("bounded local stills do not reopen a context after auxiliary close starts")
     func boundedLocalStillIsRejectedDuringAuxiliaryClose() async throws {
         let barrier = ContextCloseBarrier()
-        // A failed wait must not leave the decode queue held; a second signal is harmless.
-        defer { barrier.releaseFirstClose() }
         let extractor = FrameExtractor(
             testingReader: DataIOReader(data: try ProbeTestFixtures.hdr10Plus()),
             formatHint: "mp4",
@@ -20,14 +13,28 @@ struct FrameExtractorLifecycleTests {
         )
 
         let close = Task { await extractor.closeAuxiliaryContext() }
-        try await waitFor { barrier.closeCount == 1 }
+        let closeEntered = await Task.detached {
+            barrier.waitForFirstClose(timeout: 2)
+        }.value
+        guard closeEntered else {
+            barrier.releaseFirstClose()
+            await close.value
+            #expect(Bool(false), "the serial decode queue did not enter teardown")
+            return
+        }
 
         let stillTask = Task {
             await extractor.boundedLocalStill(at: 0, refined: false, maxWidth: 64, isCancelled: { false })
         }
-        try await waitFor { await extractor.boundedLocalStillCallCountForTesting == 1 }
-        #expect(await extractor.boundedLocalStillCallCountForTesting == 1,
-                "the still request should reach the extractor while close is held")
+        var requestEntered = false
+        for _ in 0..<10_000 {
+            if await extractor.boundedLocalStillCallCountForTesting == 1 {
+                requestEntered = true
+                break
+            }
+            await Task.yield()
+        }
+        #expect(requestEntered, "the still request should reach the extractor while close is held")
 
         barrier.releaseFirstClose()
         let still = await stillTask.value
@@ -38,10 +45,8 @@ struct FrameExtractorLifecycleTests {
     }
 
     @Test("overlapping auxiliary closes share teardown and keep admission closed")
-    func overlappingAuxiliaryClosesCoalesce() async throws {
+    func overlappingAuxiliaryClosesCoalesce() async {
         let barrier = ContextCloseBarrier()
-        // A failed wait must not leave the decode queue held; a second signal is harmless.
-        defer { barrier.releaseFirstClose() }
         let extractor = FrameExtractor(
             testingReader: DataIOReader(data: Data()),
             formatHint: "mp4",
@@ -49,12 +54,26 @@ struct FrameExtractorLifecycleTests {
         )
 
         let firstClose = Task { await extractor.closeAuxiliaryContext() }
-        try await waitFor { barrier.closeCount == 1 }
+        let closeEntered = await Task.detached {
+            barrier.waitForFirstClose(timeout: 2)
+        }.value
+        guard closeEntered else {
+            barrier.releaseFirstClose()
+            await firstClose.value
+            #expect(Bool(false), "the serial decode queue did not enter teardown")
+            return
+        }
 
         let secondClose = Task { await extractor.closeAuxiliaryContext() }
-        try await waitFor { await extractor.coalescedContextCloseCountForTesting == 1 }
-        #expect(await extractor.coalescedContextCloseCountForTesting == 1,
-                "the second caller should join the in-flight teardown")
+        var joined = false
+        for _ in 0..<10_000 {
+            if await extractor.coalescedContextCloseCountForTesting == 1 {
+                joined = true
+                break
+            }
+            await Task.yield()
+        }
+        #expect(joined, "the second caller should join the in-flight teardown")
         #expect(await extractor.isClosingContextForTesting)
         #expect(await extractor.thumbnail(at: 0) == nil)
 
@@ -74,6 +93,7 @@ struct FrameExtractorLifecycleTests {
 
 private final class ContextCloseBarrier: @unchecked Sendable {
     private let lock = NSLock()
+    private let entered = DispatchSemaphore(value: 0)
     private let release = DispatchSemaphore(value: 0)
     private var count = 0
 
@@ -89,7 +109,12 @@ private final class ContextCloseBarrier: @unchecked Sendable {
         let shouldHold = count == 1
         lock.unlock()
         guard shouldHold else { return }
+        entered.signal()
         release.wait()
+    }
+
+    func waitForFirstClose(timeout: TimeInterval) -> Bool {
+        entered.wait(timeout: .now() + timeout) == .success
     }
 
     func releaseFirstClose() {

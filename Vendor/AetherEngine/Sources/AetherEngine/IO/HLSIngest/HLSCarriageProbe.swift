@@ -176,7 +176,6 @@ enum HLSCarriageProbe {
             if let task { trace.completed(task: task, error: terminalError) }
             else { trace.record(.completed, originalURL: url, url: url, error: terminalError) }
         }
-        trace.started(url: url)  // `bytes(for:)` resumes its own task: the call is the send
         do {
             let (bytes, response) = try await session.bytes(for: request)
             task = bytes.task

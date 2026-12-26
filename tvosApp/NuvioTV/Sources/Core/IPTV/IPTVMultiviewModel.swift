@@ -444,8 +444,6 @@ final class IPTVMultiviewPanePlayer {
         url: URL,
         headers: [String: String],
         muted: Bool,
-        reportsDecoderUnavailable: Bool = false, // 2.4 T30 (F6): only glass Multiview opts in
-        pumpSlotWaitSeconds: TimeInterval? = nil, // 2.4 T58: nil = engine default (10 s); glass Multiview passes 0
         onStateChange: @escaping @MainActor (IPTVMultiviewPlaybackState) -> Void,
         onLoadError: @escaping @MainActor () -> Void
     ) {
@@ -457,13 +455,12 @@ final class IPTVMultiviewPanePlayer {
         setMuted(muted)
         attachStateObservers(onStateChange: onStateChange)
 
-        let options = LoadOptions(
+        var options = LoadOptions(
             displayCriteriaOwner: .host,
             httpHeaders: headers,
             matchContentEnabled: false,
             isLive: true,
             liveJoinProfile: .fastZap,
-            sourceOpenPolicy: pumpSlotWaitSeconds.map { SourceOpenPolicy(pumpSlotWait: $0) } ?? SourceOpenPolicy(), // 2.4 T58
             liveStartupGraceSeconds: 0.5,
             liveStartupSingleSegmentMinimumSeconds: 1.5,
             liveEdgeCushionSeconds: 3.0,
@@ -479,9 +476,9 @@ final class IPTVMultiviewPanePlayer {
             retainsSessionCacheAfterStop: false,
             progressiveSegmentDelivery: false,
             autoplay: true,
-            nativeVideoFrameRecovery: true,
-            reportsDecoderUnavailable: reportsDecoderUnavailable
+            nativeVideoFrameRecovery: true
         )
+        options.deinterlaceDecomb = AetherPlaybackController.isProgressiveDeinterlacingEnabled()
 
         loadTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.generation == gen else { return }

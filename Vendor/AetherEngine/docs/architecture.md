@@ -126,12 +126,14 @@ These cases take the libavcodec route even when the codec is on the whitelist:
 | Any FLAC in the raw `flac` container | CoreMedia ignores the `SEEKTABLE`, places a seek by an estimated byte rate, and stamps the requested time on the frame it reached, seconds early on real music (AE#946). FLAC in MP4 seeks exactly. |
 | `LoadOptions.preferredDecodePath = .software` | The host app asked for it. |
 
+**Atmos without a picture (AE#781).** The libavcodec host takes its producer from the same `SoftwareAudioProducerFactory` as the software video host. With `objectAudioRendering` on, a TrueHD Atmos or DTS:X track is rendered into the speaker bed (`SpatialAudioBridge` behind `SoftwareAPACProducer`) instead of being decoded to its 7.1 presentation, and an E-AC-3 JOC track in a container AVPlayer cannot open reaches the system's Atmos decoder. A Blu-ray audio rip in an `.mka` keeps its heights this way. With the option off nothing changes.
+
 `audioOnlyUsesAVPlayer` holds the whole decision. Transport calls (`play` / `pause` / `seek`) go to the active host. `stopInternal` tears it down, so the next load can hand over cleanly to the video path.
 
 ```
 audioOnly == true
    ├─ whitelisted codec and container, URL source, not .software ──► AVPlayer (AudioAVPlayerHost) ──► AVR / speakers
-   └─ otherwise ──► Demuxer ──► AudioDecoder ──► AVSampleBufferAudioRenderer ──► AVR / speakers
+   └─ otherwise ──► Demuxer ──► AudioDecoder, or the object bed (AE#781) ──► AVSampleBufferAudioRenderer ──► AVR / speakers
 ```
 
 (AVR: the AV receiver.) The AVPlayer audio host survives across tracks and does not pause when the app goes to the background. Now Playing for both audio hosts is under [Now Playing routes](architecture-native.md#now-playing-routes).
@@ -197,7 +199,7 @@ Routes the host app did not ask for:
 | `.remoteBypass` -> `.loopback` | #199: the same master's verdict is remembered once the ingest opened, so the next load skips the doomed mount entirely. At load time. |
 | (stays `.remoteBypass`) | AE#1221: the watchdog's last reroute opened a stream the ingest could not play (a demuxed audio rendition without audio). For 30 minutes, loads of that master stay native with the watchdog off. At load time. |
 | `.remoteBypass` -> `.loopback` | AE#268: the playlist plus the first segment's PMT identify a finite HEVC-in-MPEG-TS VOD. At load time. |
-| `.remoteBypass` -> `.software` | AE#990: a finite MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
+| `.remoteBypass` -> `.software` | AE#990 and AE#1249: a finite or growing `EVENT` MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
 | `.loopback` -> `.remoteBypass` | AE#154 / AE#246: an HLS playlist reached the loopback path, which cannot demux it. At load time. |
 
 Branch on `videoRoute` where host app behaviour differs per pipeline:
@@ -257,6 +259,7 @@ What stays the same: per-origin caps, FIFO ordering, pacing, cancellation drains
 
 - The task prefers `BlockingExecutor`, which runs its jobs on GCD's global queues. GCD adds a thread when one blocks.
 - Otherwise the task behaves like any detached task: it awaits, hops to the main actor, and can be cancelled.
+- **Below iOS / tvOS 18 and macOS 15 there is no task executor.** The task runs on the pool like a plain `Task.detached`, as every engine task did before this rule.
 - **Its priority is fixed when it is enqueued.** The job lands on the global queue of that QoS, and a caller that awaits it later does not raise it, unlike a plain `Task.detached`. So work a caller waits for gets the caller's priority. The software host's load waited 11.7 s on a `.utility` packet cache setup in a busy test run, and 4.4 s at `.userInitiated`.
 - `BlockingWorkTests` pins both halves, and a test fails the build if a `Task.detached` comes back into `Sources/AetherEngine`.
 
@@ -277,78 +280,15 @@ Bitmap subtitles (subtitles stored as images) are turned into text by OCR. Each 
 
 | Package | License | Purpose |
 | --- | --- | --- |
-| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
+| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), bwdecomb_videotoolbox (the `deinterlaceDecomb` opt-in, since FFmpegBuild 4.1.0), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
 | [LibDovi](https://github.com/superuser404notfound/LibDovi) | MIT / Apache-2.0 | libdovi (the `dolby_vision` crate's C API) for live Dolby Vision Profile 7 to single-layer 8.1 RPU conversion (`dovi_convert_rpu_with_mode`, mode 2), so the Apple TV engages real DV on dual-layer UHD-BD remuxes instead of plain HDR10. The software FEL path uses the same library to read the reshaping and NLQ parameters for the Metal composer and to produce the per-frame 8.1 RPU it attaches as display metadata. The native FEL curve fold writes its polynomial mapping back with `dovi_rpu_set_polynomial_mapping`. Prebuilt xcframework, no Rust at the consumer's build time. |
 | [SMBClient](https://github.com/kishikawakatsumi/SMBClient) | MIT | Pure-Swift SMB2 client over `NWConnection`, used only by the opt-in `AetherEngineSMB` product (never linked by the core engine). NTLMv2 / guest, SMB 2.0.2 / 2.1. Replaced AMSMB2/libsmb2, which `EPERM`s on tvOS / iOS. |
 | [dav1d](https://code.videolan.org/videolan/dav1d) film grain synthesis, ported | BSD-2-Clause | `AV1FilmGrain.swift` (`AV1FilmGrainTables`) and `AV1FilmGrainShaderSource.swift` port dav1d's grain synthesis (`filmgrain_tmpl.c`, `fg_apply_tmpl.c`) to the CPU tables and the Metal pass of `GPUFrameConverter`, so the GPU route's picture matches dav1d's sample for sample. dav1d's notice is kept in both files. |
 | [LibTrueHD](https://github.com/superuser404notfound/LibTrueHD) | MIT, plus Apache-2.0 parts | TrueHD decode for the object-audio bed (`objectAudioRendering`). Static library, linked only with the `TrueHDObjectAudio` trait. See [licensing.md](licensing.md#libtruehd). |
-| [Anime4K](https://github.com/bloc97/Anime4K) Upscale CNN x2 (S), ported | MIT | The line-art scaler's kernels, compiled in as Metal source (`LineArtShaderSource`), whether or not a host app uses `upscaleScaler = .lineArt`. bloc97's notice is kept in the file. See [licensing.md](licensing.md#anime4k). |
+| [Anime4K](https://github.com/bloc97/Anime4K) Upscale, Upscale Denoise, Restore and Restore Soft CNNs (S, M, L), ported | MIT | The line-art scaler's kernels, compiled in as Metal source (`LineArtNetwork+*.swift`), whether or not a host app uses `upscaleScaler = .lineArt`. bloc97's notice is kept in the file. See [licensing.md](licensing.md#anime4k). |
 | VideoToolbox | System | Native path video decode (hardware where available, Apple's bundled software dav1d on iOS / macOS). |
 | AVFoundation | System | AVPlayer + AVDisplayManager (native path); AVSampleBufferDisplayLayer + AVSampleBufferRenderSynchronizer (software path). |
 | CoreMedia | System | Sample descriptions, format-description tagging, CMTimebase. |
-
-## Internal limits
-
-Fixed bounds inside the engine that a log line or a bug report can run into. None of them is an option. `DocumentedConstantsTests` compares most of these numbers with their constants in the source, so change both together.
-
-### Segment production
-
-**Parking in front of kept segments** (`HLSSegmentProducer.residentRunMinimumDepth`). After a restart, the segments ahead may still be in the cache, written on the same time axis. The pump parks only when the run reaches at least 8 segments past its head, or runs to the end of the plan. A shorter run is cut again.
-
-### Live reconnects
-
-**Overlap check** (`LivePacketReplayGuard`). After a reconnect a live origin can send packets a second time. Possible repeats are held until later packets settle it. Quarantine is bounded to 96 MiB and 10,000 packets, on both the native and the software path. Past either bound the check gives up on that overlap.
-
-**Prefetch** (`HLSLiveIngestReader.maxConcurrentSegmentFetches`). Live HLS ingest keeps up to 4 segments in flight and passes them on in playlist order. A limit on requests to the origin lowers that number, never below one.
-
-### Display switch
-
-**A stuck switch flag** (`DisplayCriteriaController.endedSwitchFlagGraceMs`). tvOS can go on reporting a display mode switch as in progress after it posted the end. The start then watches for a second switch until one second after the recorded end. It goes on at once when the flag clears, waits for a second switch if one starts, and otherwise treats the flag as stuck.
-
-### Item diagnostic reads
-
-The AVPlayer item's logs and counters are read off the main thread, because a stuck media server can block such a read (`ItemDiagnosticReadPool`, `AVPlayerItemDiagnostics`).
-
-- The process runs at most **two concurrent diagnostic reads**. If both are stuck, diagnostics wait and playback does not.
-- An item being let go gets one last read of its counters. The queue keeps **one pending retirement
-read**, the newest; older ones finish with the counters they had.
-- The running access log prints at most five entries per item. The dump after a failure prints them all.
-
-### H.264 timestamp repair in MP4
-
-Some writers leave out the composition offsets, so every picture claims to be shown in the order it was decoded. The engine rebuilds the order from the bitstream.
-
-**Whole file** (`H264CompositionOffsetRepair`):
-
-- The decision is made on the first 12 pictures. If those never reorder and all have equal decode and presentation times, the sample can grow to up to
-**48 pictures**.
-- When the decode times are rebuilt from the nominal frame rate, the shift taken from the stream's start time is clamped to **16 pictures**, so a bad header cannot pull the picture off its audio.
-- After a seek in a file whose decode times were rebuilt that way, the landing is placed from the first **8 pictures**, not from the keyframe alone.
-
-**Later parts of a file** (`H264PartialCompositionRepair`), where only some sequences lack the offsets:
-
-- A picture may sit up to **16 pictures** from its own slot.
-- At most **1024 interleaved packets and
-32 MiB** are held while a picture waits.
-- A sequence has to show its reordering within **64 pictures**.
-
-Outside these bounds the packets are passed on as they arrived, and the next sequence is tried again.
-
-### HDR10 static metadata
-
-`HDR10StaticMetadataSEI.keyFramesToScan`. For HDR10 on the software path's VideoToolbox decoder, the mastering display and content light values come from the container, then from the codec configuration (`hvcC` or `av1C`), then from the first 3 key frames. The scan stops as soon as both values are known.
-
-### Tone map
-
-The tone map (`BT2390ToneCurve`) leaves everything below its knee unchanged. A 1000 nit source to a 600 nit target starts rolling off at 464 nit.
-
-The HDR10 probe (`AETHER_HDR10_PROBE`, a development aid that is off unless set) has a `chain+tonemap` mode. It maps to `AETHER_HDR10_PROBE_TARGET` nit (600 by default).
-
-### Frames on the GPU
-
-**Frame pipeline** (`PipelinedFrameStage`). The per-frame GPU stages of the software path run in this pipeline. It keeps up to two frames on the GPU at once and delivers them in order. After a decoder flush or drain the host waits for the frames still in flight; `settle()` gives up after 0.5 s and logs how many were left.
-
-**10-bit AV1 conversion** (`GPUFrameConverter`). It runs in such a pipeline during playback. Every 240 frames the converter logs `[GPUFrameConverter] last 240 frames`, followed by the average encode time, GPU time and time the decoder thread was held.
 
 ## Where to read next
 

@@ -243,8 +243,10 @@ class PlayerViewModel: ObservableObject {
             if status == .playing {
                 tryPresentContentWarningsIfReady()
             }
-            if status != oldValue { reportTrackingAddonState() }
-            if status != oldValue, !didShutdown, TestModeSwitch.isOn { TestModeCenter.shared.attach(self) } // 2.4 T99
+            if status != oldValue {
+                reportTrackingAddonState()
+                watchSessionRecorder.setPlaying(status == .playing)
+            }
             if case .error = status, oldValue != status {
                 PlaybackTimelineRecorder.record(.playbackError, engine: activeEngineKind)
             }
@@ -268,6 +270,7 @@ class PlayerViewModel: ObservableObject {
     }
     private var scenePauseIntentPending = false
     private let trackingAddonReporter = TrackingAddonPlaybackReporter()
+    let watchSessionRecorder = ActiveWatchSessionRecorder()
 
     /// The item Stremio tracking add-ons receive events for: the episode's video
     /// id for series (e.g. `tt0898266:9:17`), the meta id for movies.
@@ -285,6 +288,9 @@ class PlayerViewModel: ObservableObject {
         case .playing: action = .start
         case .paused: action = .pause
         case .ended: action = .stop
+        case .error:
+            trackingAddonReporter.cancelHeartbeat()
+            return
         default: return
         }
         let duration = time.duration > 0 ? time.duration : clock.duration
@@ -292,6 +298,10 @@ class PlayerViewModel: ObservableObject {
         PlexPlaybackSync.shared.report(plexState, url: activeStreamURL, currentTime: time.current, duration: duration)
         guard let item = trackingAddonItem else { return }
         trackingAddonReporter.report(action, item: item, currentTime: time.current, duration: duration)
+    }
+
+    func setTrackingAddonForegroundActive(_ isActive: Bool) {
+        trackingAddonReporter.setForegroundActive(isActive)
     }
     private var scenePauseAlreadyNotified = false
     private var lastPlaybackIssueReportUptime = -Double.infinity
@@ -391,90 +401,6 @@ class PlayerViewModel: ObservableObject {
     @Published private(set) var liveZapBannerChannel: IPTVBaseChannel? = nil
     @Published private(set) var liveZapBannerSubtitle: String? = nil
     private var liveZapTask: Task<Void, Never>?
-    /// The glass live player's context (2.3 T1; Android P/LiveOverlayState.kt:67-75): set in `load` only for origin
-    /// `.liveTV` with "Nuvio Home Live TV" on; nil otherwise, and never written with the switch off.
-    @Published private(set) var liveTVGlass: LiveTVGlassPlayerContext?
-    var isLiveTVGlassPlayer: Bool { liveTVGlass != nil }
-    /// 2.4 T29: the stream the player has loaded, for the glass live trace's stop lines.
-    private var liveTVGlassActiveURL: URL? { activeStreamURL.flatMap { URL(string: $0) } }
-    /// 2.3 T5: the glass live player's Sources panel (Android `isLoadingSources`, `sourcesError`, `sources`).
-    @Published private(set) var liveTVGlassSources = LiveTVGlassSourcesState()
-    /// 2.3 T5: the panel's matching, then its free-connection reads; a new open cancels it.
-    private var liveTVGlassSourcesTask: Task<Void, Never>?
-    /// 2.3 T6: Android's name banner after a channel change (`channelBannerName`), cleared after 2.5 s.
-    @Published private(set) var liveTVGlassBannerName: String? = nil
-    private var liveTVGlassBannerTask: Task<Void, Never>?
-    /// 2.3 T6: the zap's list position, moved at the press before the channel resolves (Android updates
-    /// `channelIndex` synchronously); tied to the context it was moved from, so a new context drops it.
-    private var liveTVGlassZapIndex: (token: UUID, index: Int)?
-    /// 2.3 T6: set while a held Select that opened or closed the mini guide is down (C0009); the overlay's buttons,
-    /// the guide's rows and the hidden player's Select tap ignore the press then.
-    var liveTVGlassSelectHoldDown = false
-    /// 2.3 T7: the glass live error screen (Android `uiState.error` for the give-up and stream-ended messages);
-    /// `currentErrorDiagnostic` reads it first. Nil with the switch off.
-    @Published private(set) var liveTVGlassErrorScreen: LiveTVGlassErrorScreenState?
-    /// 2.4 T12 (D192): Android `closeBecauseLocked` (`P/PlayerScreen.kt:924-933`): a reopen of the playing channel found
-    /// it locked out; the player view leaves the player as Back does. Set only by the glass player (switch on).
-    @Published private(set) var liveTVGlassCloseBecauseLocked = false
-    /// 2.3 T7: Android `liveZapJob?.isActive`: set while a glass zap, LIVE, Sources or reconnect task resolves; cleared
-    /// when that task ends (after it reached `replaceStream`, or not).
-    private var liveTVGlassChangeToken: UUID?
-    var liveTVGlassChangeInFlight: Bool { liveTVGlassChangeToken != nil }
-    /// 2.3 T20: a glass reopen's open, held for the stream settle (`LiveTVGlassStreamSettle`); a new reopen cancels it.
-    private var liveTVGlassReopenTask: Task<Void, Never>?
-    /// 2.3 T7: the 1 Hz stall watch loop (Android `startLiveStallWatch`); runs while the glass context is set.
-    private var liveTVGlassWatchTask: Task<Void, Never>?
-    /// 2.4 T109: reads the distance to the live edge every `CATCH_UP_LOOK_MS`; runs only while 1.05x does.
-    private var liveTVGlassCatchUpLookTask: Task<Void, Never>?
-    /// 2.3 T7: Android `liveStallResetRequested` (Retry), `liveZapOpenKey` (a channel change's open wait) and the open
-    /// sequence noted at the request (`noteLiveOpenRequested`; here the load generation).
-    private var liveTVGlassStallResetRequested = false
-    private var liveTVGlassZapOpenKey: String?
-    private var liveTVGlassOpenRequestGeneration: UInt64?
-    /// 2.3 T7: when the current load's first frame came (Android `liveLastFirstFrameAtMs`), and for which load.
-    private var liveTVGlassFirstFrameAtMs: Int64 = 0
-    private var liveTVGlassFirstFrameGeneration: UInt64?
-    /// 2.3 T7: the stream-end handler (Android `onLiveStreamEnded`): policy, channel key, pending wait, the load
-    /// generation it last ran for.
-    private let liveTVGlassEndPolicy = LiveTVGlassStreamEndPolicy()
-    private var liveTVGlassEndKey: String?
-    private var liveTVGlassEndPending = false
-    private var liveTVGlassEndWaitToken: UUID?
-    private var liveTVGlassEndHandledGeneration: UInt64?
-    /// 2.3 T8: the backup stream (Android `liveBackup`, `P/PlayerLiveBackup.kt`): the coordinator, the stream showing
-    /// (base channel and backup index; nil from Home), the running switch (its task, token and generation), the
-    /// give-ups waiting on it and the 5 s / 10 s timer. Untouched with the switch off.
-    private let liveTVGlassBackup = LiveTVGlassBackupCoordinator()
-    private var liveTVGlassBackupShowing: (channel: IPTVBaseChannel, backupIndex: Int)?
-    private var liveTVGlassBackupTask: Task<Void, Never>?
-    private var liveTVGlassBackupRun: (token: UUID, generation: Int)?
-    private var liveTVGlassBackupNoBackup: (@MainActor () -> Void)?
-    private var liveTVGlassBackupTimerTask: Task<Void, Never>?
-    /// 2.3 T10: Recently Watched for a backup once its first frame shows (Android `liveBackupWatchJob`,
-    /// `P/PlayerLiveBackup.kt:224-232`); a new tune, the background release and shutdown cancel it.
-    private var liveTVGlassBackupRecentTask: Task<Void, Never>?
-    /// 2.3 T8: the change token of the reconnect the stream-end wait started (the timer's owner rule).
-    private var liveTVGlassEndReconnectToken: UUID?
-    /// 2.3 T8: Android `errorRetryCount` / `errorRetryJob` for a glass live open error, and the load generation whose
-    /// error was handled (the tick sees the same error four times a second).
-    private var liveTVGlassErrorRetryCount = 0
-    private var liveTVGlassErrorRetryTask: Task<Void, Never>?
-    private var liveTVGlassErrorHandledGeneration: UInt64?
-    /// 2.4 T29 (F4): the refusal retry chain (`LiveTVGlassRefusalRetry`): tries so far, and the uptime of the chain's
-    /// first (non-retry) open with the glass stop seen then (the retries' own stops do not move it).
-    private var liveTVGlassRefusalTries = 0
-    private var liveTVGlassRefusalChain: (openUptime: TimeInterval, lastStop: TimeInterval?)?
-    /// 2.3 T9: "Catch up after tune-in" (Android `liveTuneIn`, `P/PlayerLiveTuneIn.kt:75-170`, catch-up fields only);
-    /// stepped by the T7 watch. Never touched with the switch off (the watch does not run).
-    private let liveTVGlassTuneIn = LiveTVGlassTuneInRuntime()
-    /// 2.4 T11: "Rejoin after a cold start": the client check and its reopen (Android `liveRejoinJob`, also assigned to
-    /// `liveZapTask` as Android's `channelSwitchJob`, so a zap, LIVE, Sources or Home cancels it), and its run token.
-    private var liveTVGlassRejoinTask: Task<Void, Never>?
-    private var liveTVGlassRejoinToken: UUID?
-    private var liveTVGlassRejoinRunning: Bool { liveTVGlassRejoinToken != nil }
-    /// 2.4 T11: the adopted preview session's start, noted as an own open (its client connected when the preview
-    /// opened) at the load and again after each tune-in reset; nil after any load that opened its own stream.
-    private var liveTVGlassAdoptedOpenAt: Date?
     private var liveZapBannerHideTask: Task<Void, Never>?
     @Published private(set) var contentWarnings: [PlayerContentWarning] = []
     @Published private(set) var showContentWarnings = false
@@ -487,17 +413,21 @@ class PlayerViewModel: ObservableObject {
     @Published private(set) var subtitleAutoSyncReports: [String: SubtitleAutoSyncReport] = [:]
     /// Add-on subtitles the viewer switched back to their own timing.
     @Published private(set) var subtitleAutoSyncOriginals: Set<String> = []
+    /// Subtitles where the viewer explicitly requested embedded AutoSubSync over audio fallback.
+    var audioSyncPreferredEmbeddedURLs: Set<String> = []
     /// Synced copy URL → the add-on subtitle URL it was made from.
     private var subtitleAutoSyncCopies: [String: String] = [:]
     /// The playing file as Auto Sync reads it, resolved per load.
     private var subtitleAutoSyncSourceTask: Task<SubtitleAutoSyncSource?, Never>?
-    private var subtitleAutoSyncPlayback: (url: URL, headers: [String: String], fileKey: String, isLive: Bool)?
+    var subtitleAutoSyncPlayback: (url: URL, headers: [String: String], fileKey: String, isLive: Bool)?
     private var subtitleAutoSyncTasks: [String: Task<Void, Never>] = [:]
     /// Sync by Audio: what it is doing, the run, and the audio heard in this
     /// playback (kept for a restart).
     @Published var audioSyncStatus: AudioSyncStatus?
     var audioSyncRun: AudioSyncRun?
     var audioSyncHeard: (generation: UInt64, listener: AudioSyncListener)?
+    var audioSyncHeardWords: (generation: UInt64, words: SpokenWordStore)?
+    var didRestoreAudioSyncDelay = false
     /// True while installed subtitle add-ons are still returning results.
     @Published var isLoadingExternalSubtitles: Bool = false
     /// Current mpv `sub-delay`, in milliseconds. Per-session, not persisted.
@@ -505,10 +435,10 @@ class PlayerViewModel: ObservableObject {
     @Published private(set) var subtitleStyle = SubtitleStyle.current
     /// Session-only override used when AI Subtitle auto-select is disabled.
     @Published private(set) var isAISubtitleTranslationManuallyEnabled = false
-    /// Current audio delay in milliseconds. Persisted across sessions when `isAudioDelayPersistEnabled` is true.
-    @Published var audioDelayMs: Int = ProfileSettings.current.bool(forKey: SettingsKey.audioDelayPersistEnabled)
-        ? ProfileSettings.current.integer(forKey: SettingsKey.persistentAudioDelayMs)
-        : 0
+    /// Current audio delay in milliseconds. Persisted per output device when `isAudioDelayPerDeviceEnabled`
+    /// is true, or globally across sessions when `isAudioDelayPersistEnabled` is true.
+    @Published var audioDelayMs: Int = PlayerViewModel.initialAudioDelayMs()
+    private var audioDelayRouteChangeTask: Task<Void, Never>?
     /// PCM amplification in whole dB (0…10), applied as mpv software volume.
     /// Per-session, not persisted.
     @Published var audioAmplificationDb: Int = 0
@@ -518,6 +448,8 @@ class PlayerViewModel: ObservableObject {
     @Published var isReduceLoudSoundsActive: Bool = false
     /// Whether the active playback route can apply dialogue/loudness processing.
     @Published private(set) var supportsAudioProcessing = false
+    /// The tab of the panel that was said.
+    @Published var spokenPanel: VoicePlayerAction.Panel?
     /// Full-screen settings panel (subtitles / audio / speed) visibility.
     @Published var showSettingsPanel: Bool = false {
         didSet {
@@ -627,6 +559,7 @@ class PlayerViewModel: ObservableObject {
     private var isAdvanceInFlight: Bool = false
     private var advanceGeneration: UInt64 = 0
     private var lastAdvancedEpisodeId: String? = nil
+    private var failedAutoAdvanceEpisodeId: String? = nil
     private var autoHiddenNextEpisodeCard = false
     private var nextEpisodeAutoHideDeadline: Date?
     private var nextEpisodeAutoPlayDeadline: Date?
@@ -634,12 +567,23 @@ class PlayerViewModel: ObservableObject {
     private var preResolvedNextEpisodeTask: Task<PreparedNextStream?, Never>?
     private var preResolvedNextEpisodeId: String?
     private var preResolvedNextStream: PreparedNextStream?
+    @Published private(set) var animeFillerEpisodeIDs: Set<String> = []
+    @Published private(set) var animeRecapEpisodeIDs: Set<String> = []
+    private var animeFillerLoadedMetaID: String?
+    private var animeFillerFetchTask: Task<Void, Never>?
+    private var animeFillerFetchKey: String?
+    private var preResolvedStreamWarmTask: Task<Void, Never>?
+    private var preResolvedStreamWarmURL: URL?
     private var preResolvedStreamWarmToken: UUID?
     /// While a next-episode resolver is outstanding, engine polls still describe
     /// the previous episode and must not mark that old frame as the new load.
     private var pendingAdvanceResolutionGeneration: UInt64?
     private var autoPlayNextEnabled = false
     private var autoPlayNextCountdownSeconds = 10
+    @Published private(set) var stillWatchingCountdown: Int?
+    @Published private(set) var didRequestStillWatchingExit = false
+    private var consecutiveAutoPlayCount = 0
+    private var stillWatchingTimerTask: Task<Void, Never>?
     /// Fallback when IntroDB has no ending marker: show the Next Episode card
     /// this many seconds before the end. When an ending skip exists, the card
     /// arms at the same moment as Skip Ending instead.
@@ -705,13 +649,15 @@ class PlayerViewModel: ObservableObject {
 
     private var pollTimer: Timer?
     private var controlsHideTimer: Timer?
+    private let isPlayerParentalGuideEnabled: @MainActor () -> Bool
+    private let contentWarningsLoader: (String) async -> [PlayerContentWarning]
     private var contentWarningsTask: Task<Void, Never>?
     private var contentWarningsIdentity: String?
     private var contentWarningsCandidateSignature: String?
     private var contentWarningsGeneration: UInt64 = 0
     private var didPresentContentWarningsForIdentity = false
     private var hasLoaded = false
-    private var didShutdown = false
+    var didShutdown = false
     private var didHandOffToMultiview = false
     private var didHandBackLivePreviewEarly = false
     private(set) var watchPartyPlayerBridge: WatchPartyPlayerBridge?
@@ -724,13 +670,8 @@ class PlayerViewModel: ObservableObject {
     private let adoptsPictureInPictureSession: Bool
     var isTrailerPlaybackSession = false
     private var isActionPlaybackSession = false
-    /// 2.4 T10: a session that saves no progress, marks nothing watched and reports nothing to Trakt (a Dispatcharr
-    /// recording from Library > Recordings). Default false: every other caller is tracked as before.
-    private var isUntrackedPlaybackSession = false
-    /// 2.4 T19 (R2-2): renews a glass DVR recording's Authorization header; nil for every other session.
-    private var liveTVGlassRecordingAuthRenewal: LiveTVGlassRecordingAuthRenewal?
 
-    private var isStandalonePlaybackSession: Bool {
+    var isStandalonePlaybackSession: Bool {
         isTrailerPlaybackSession || isActionPlaybackSession
     }
     private var trailerEndConfirmation = TrailerEndConfirmation()
@@ -748,7 +689,7 @@ class PlayerViewModel: ObservableObject {
     private var activeProviderName: String?
     private var activeFilename: String?
     private var activeCacheFileIdentity: PlaybackCacheFileIdentity?
-    private var activeVideoSize: Int64?
+    private(set) var activeVideoSize: Int64?
     private var activeVideoHash: String?
     private var livePlaybackHasStarted = false
     private var liveBufferingBeganAt: Date?
@@ -758,22 +699,30 @@ class PlayerViewModel: ObservableObject {
     /// Episode being played, parsed from the subtitle line ("S1 · E3 · Title")
     /// DetailsScreen builds; nil for movies/trailers. Persisted with Continue
     /// Watching so the Home hero can say which episode is in progress.
-    private var activeEpisodeNumbers: (season: Int, episode: Int)?
+    private(set) var activeEpisodeNumbers: (season: Int, episode: Int)?
     private var pendingResumeSeconds: Double?
     private var didApplyResume = false
     var pendingExternalSubtitles: [NuvioSubtitle] = []
     private var didAddExternalSubtitles = false
     var addedExternalSubtitleURLs: Set<String> = []
     var failedExternalSubtitleURLs: Set<String> = []
-    private var pendingSelectedExternalSubtitleURL: String?
+    @Published var isPrimaryGeneratedSubtitleSelected = false
+    @Published var isSecondaryGeneratedSubtitleSelected = false
+    @Published var secondarySubtitlePosition: DualSubtitlePosition = DualSubtitlePosition.current
+    @Published var speechModelState: SpeechModelStore.State = SpeechModelStore.shared.state
+    var pendingSelectedSecondaryExternalSubtitleURL: String?
+    var generatedSubtitleRun: GeneratedSubtitleRun?
+    private var speechModelStateCancellable: AnyCancellable?
+    var pendingSelectedExternalSubtitleURL: String?
     private var subtitleFetchTask: Task<Void, Never>?
+    private var metadataEnrichmentTask: Task<Void, Never>?
     private var activeTrackSelectionKey: String?
     private var pendingTrackSelection: PlayerTrackSelection?
     /// The latest explicit audio/subtitle choice for this player session. Unlike
     /// the persistent per-episode entry, this follows seamless episode advances.
     private var sessionTrackSelection: PlayerTrackSelection?
     private var didApplySavedAudioSelection = false
-    private var didApplySavedSubtitleSelection = false
+    var didApplySavedSubtitleSelection = false
     private var didApplyAudioPreference = false
     var didApplySubtitlePreference = false
     /// Progressive subtitle fetches may improve an automatic match, but must
@@ -801,6 +750,8 @@ class PlayerViewModel: ObservableObject {
     private var skipIntervals: [SkipInterval] = [] {
         didSet { publishSkipSegments() }
     }
+    /// Another episode was opened and its chapters haven't been looked at yet.
+    private var needsChapterSkipIntervals = false
     /// Skip Intro / Skip Ending from chapter names ("Opening", "ED"…): exact for
     /// the file, so they take the place of IntroDB's opening or ending.
     private var chapterSkipIntervals: [SkipInterval] = [] {
@@ -810,10 +761,17 @@ class PlayerViewModel: ObservableObject {
     /// aligned to the chapter they line up with). The IntroDB season template
     /// keeps learning from `skipIntervals` alone.
     private var effectiveSkipIntervals: [SkipInterval] {
-        PlexSkipMarkers.merged(
-            plex: plexSkipIntervals,
-            others: PlaybackChapters.merged(introDB: skipIntervals, chapters: chapterSkipIntervals, chapterList: chapters)
-        )
+        OpeningSound.segments(without: wrongSkipIntervals) { isRefused in
+            func good(_ segments: [SkipInterval]) -> [SkipInterval] { segments.filter { !isRefused($0) } }
+            return OpeningSound.merged(sound: good(soundSkipIntervals), others: PlexSkipMarkers.merged(
+                plex: good(plexSkipIntervals),
+                others: PlaybackChapters.merged(introDB: good(skipIntervals), chapters: good(chapterSkipIntervals), chapterList: chapters)
+            ))
+        }
+    }
+    /// What the viewer said doesn't fit this file (the player's Options).
+    var wrongSkipIntervals: [SkipInterval] = [] {
+        didSet { publishSkipSegments() }
     }
     /// Plex's intro and credits markers for a Plex file: measured on the file,
     /// so they take the place of the other sources' segment of the same kind.
@@ -821,19 +779,42 @@ class PlayerViewModel: ObservableObject {
         didSet { publishSkipSegments() }
     }
     private var plexSkipIntervalLoadTask: Task<Void, Never>?
+    /// The opening and the ending recognized by their sound, or measured on this file before.
+    private var soundSkipIntervals: [SkipInterval] = [] {
+        didSet { publishSkipSegments() }
+    }
+    var openingSoundRuns: [OpeningSoundRun.Part: OpeningSoundRun] = [:]
+    /// What listened to this file before, with all it heard.
+    var openingSoundListeners: [OpeningSoundRun.Part: OpeningListener] = [:]
+    /// The size of the file the clock runs for: a new stream's is known before the old one is put away.
+    var openingSoundFileSize: Int64?
+    var openingSoundFileName: String?
+    /// The anime film being played, once it is known to have songs to listen for.
+    var openingFilm: OpeningFilm?
+    var openingFilmTask: Task<Void, Never>?
+    /// Looks up whether somebody shared the times of this very file.
+    var sharedOpeningTask: Task<Void, Never>?
+    /// Looks for the opening and the ending ahead, once for each file.
+    var openingSampleTask: Task<Void, Never>?
     /// The same segments for the views: the opening and the ending colored on
     /// the timeline, their badges in the chapter list.
     @Published private(set) var skipSegments: [SkipInterval] = []
+    /// The Opening / Ending badges in the chapter list, by chapter id.
+    @Published private(set) var chapterKinds: [Int: PlaybackChapters.Kind] = [:]
 
     private func publishSkipSegments() {
         let latest = effectiveSkipIntervals
         if latest != skipSegments { skipSegments = latest }
+        let kinds = PlaybackChapters.kinds(of: chapters, segments: latest)
+        if kinds != chapterKinds { chapterKinds = kinds }
     }
     private var autoHiddenSkipIntervalId: String?
     /// Segments the user skipped during this playback item. Keep these hidden
     /// even while the asynchronous seek is still reporting the old position.
     private var dismissedSkipIntervalIds: Set<String> = []
     private var autoSkippedIntervalIds: Set<String> = []
+    /// The viewer went to watch these: they aren't skipped by themselves.
+    private var watchedIntervalIds: Set<String> = []
 
     var autoSkipIntroEnabled: Bool {
         get { ProfileSettings.current.bool(forKey: SettingsKey.autoSkipIntro) }
@@ -920,14 +901,22 @@ class PlayerViewModel: ObservableObject {
     var isTimelineDownSuppressed: Bool { Date() < suppressTimelineDownUntil }
     private var suppressTransportUpUntil = Date.distantPast
     var isTransportUpSuppressed: Bool { Date() < suppressTransportUpUntil }
-    private enum TouchIntent { case undecided, scrub, consumed }
+    private enum TouchIntent { case undecided, scrub, upwardFocus, pressSuppressed, consumed }
     private var touchIntent: TouchIntent = .undecided
     private var touchBeganWhileStatus: PlayerStatus?
+    private var touchStartedInScrubMode = false
+    private var touchStartedOnVerticalEdge = false
+    private var scrubEnteredViaTouchAt: Date?
+    private var activeRemotePressTypes: Set<UIPress.PressType> = []
+    private var lastRemotePressAt: Date = .distantPast
+    private static let remotePressClickGuardSeconds: TimeInterval = 0.15
+    private static let accidentalScrubCancelWindowSeconds: TimeInterval = 0.30
     private var wheelLastAngle: Double?
     private let wheelSecondsPerRevolution: Double = 24
     private var gcTouchDown = false
     private var gcTouchStartTime = Date()
     private var gcTouchStartX: Double = 0
+    private var gcTouchStartY: Double = 0
     private var gcLastTouchX: Double?
     private var gcLastTouchTime: Date?
     private var gcPanFiredThisTouch = false
@@ -1034,12 +1023,18 @@ class PlayerViewModel: ObservableObject {
         scrubThumbnailProvider: (any ScrubThumbnailProviding)? = nil,
         pauseOverlayDelaySeconds: TimeInterval = 15,
         sceneCoordinator suppliedSceneCoordinator: SceneCoordinator? = nil,
-        postPlayController suppliedPostPlayController: PostPlayRecommendationController? = nil
+        postPlayController suppliedPostPlayController: PostPlayRecommendationController? = nil,
+        isPlayerParentalGuideEnabled: @escaping @MainActor () -> Bool = { PlayerParentalGuideSettings.isEnabled() },
+        contentWarningsLoader: @escaping (String) async -> [PlayerContentWarning] = { imdbID in
+            await ContentWarningsRepository.shared.warnings(for: imdbID)
+        }
     ) {
         self.adoptsPictureInPictureSession = adoptsPictureInPictureSession
         suppliedScrubThumbnailProvider = scrubThumbnailProvider
         self.suppliedSceneCoordinator = suppliedSceneCoordinator
         self.postPlayController = suppliedPostPlayController ?? PostPlayRecommendationController()
+        self.isPlayerParentalGuideEnabled = isPlayerParentalGuideEnabled
+        self.contentWarningsLoader = contentWarningsLoader
         self.pauseOverlayDelaySeconds = max(0, pauseOverlayDelaySeconds)
         // A PiP restore creates this view model after the app has already
         // dismissed the original PlayerView. Adopt the retained coordinator
@@ -1071,6 +1066,16 @@ class PlayerViewModel: ObservableObject {
                 self.handleUsenetDamage(url)
             }
             .store(in: &cancellables)
+        speechModelStateCancellable = Publishers.CombineLatest(
+            SpeechModelStore.shared.$state,
+            SpeechModelStore.shared.$quality
+        )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state, _ in
+                guard let self else { return }
+                self.speechModelState = state
+                self.syncGeneratedSubtitleRecognition()
+            }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioRouteChange),
@@ -1112,22 +1117,6 @@ class PlayerViewModel: ObservableObject {
                 guard let self, let coordinator, let aether, !self.didShutdown,
                       self.sessionCoordinator === coordinator, self.engine === aether else { return }
                 self.watchPartyEngineDidRestore()
-            }
-            // 2.3 T10 (Android P/PlayerRuntimeControllerMpv.kt:288-301): Home on a glass live channel releases the
-            // stream; false (no release) with the switch off, as `liveTVGlass` is then nil.
-            aether.releasesLiveOnBackground = { [weak self, weak coordinator, weak aether] in
-                guard let self, let coordinator, let aether, !self.didShutdown,
-                      self.sessionCoordinator === coordinator, self.engine === aether else { return false }
-                guard LiveTVGlassBackgroundPolicy.releasesOnBackground(
-                    isLiveChannel: self.isLiveTVGlassPlayer && self.isLiveStream
-                ) else { return false }
-                self.cancelLiveTVGlassOpensForBackground()
-                return true
-            }
-            aether.onLiveReturnFromBackground = { [weak self, weak coordinator, weak aether] in
-                guard let self, let coordinator, let aether, !self.didShutdown,
-                      self.sessionCoordinator === coordinator, self.engine === aether else { return }
-                self.resumeLiveTVGlassAfterBackground()
             }
         }
         let suspend: (Int64, Int64) -> Void = { [weak self, weak coordinator] positionMs, durationMs in
@@ -1188,20 +1177,20 @@ class PlayerViewModel: ObservableObject {
         aetherController?.onAwaitingDisplaySwitchChanged = { [weak self] _ in
             self?.updateLoadingStepMessage()
         }
+        aetherController?.onDynamicRangeStateChanged = { [weak self] in
+            guard let self else { return }
+            if self.isPlaybackDebugEnabled {
+                self.updatePlaybackDebugHUD(from: self.engine, force: true)
+            }
+        }
         aetherController?.subtitleTranslationState.onFirstOutcome = { [weak self] outcome in
             self?.handleAISubtitleTranslationOutcome(outcome)
         }
-        sessionCoordinator.onAetherControllerChanged = { [weak self] controller in
+        sessionCoordinator.onAetherControllerChanged = { [weak self] _ in
             guard let self else { return }
-            self.rebindLiveTVGlassRecordingAuthRenewal(to: controller?.engine) // 2.4 T20 (R3-3)
             self.bindSessionCoordinatorCallbacks()
             self.updateLoadingStepMessage()
             PictureInPictureManager.shared.refreshController(for: self.sessionCoordinator)
-        }
-        // 2.4 T22 (R4-3): a runtime Aether-to-MPV handoff reports no controller change; a recording's renewal stops
-        // listening (kept for a later Aether engine) and logs "recording on MPV: no auth renewal". No-op without one.
-        sessionCoordinator.onBackendHandoff = { [weak self] _ in
-            self?.rebindLiveTVGlassRecordingAuthRenewal(to: nil)
         }
         playerController.subtitleTranslationState.onFirstOutcome = { [weak self] outcome in
             self?.handleAISubtitleTranslationOutcome(outcome)
@@ -1308,8 +1297,6 @@ class PlayerViewModel: ObservableObject {
     }
 
     var currentErrorDiagnostic: PlaybackErrorDiagnostic? {
-        // 2.3 T7: the glass live error screen first (nil with the switch off).
-        if let liveTVGlassErrorScreen { return liveTVGlassErrorScreen.diagnostic }
         if isFailingOver || isReloadingStream || isSwitchingSource || (!hasRenderedFirstFrame && reloadCurrentStream != nil && reloadAttempts < Self.maxReloadAttempts) {
             return nil
         }
@@ -1358,6 +1345,70 @@ class PlayerViewModel: ObservableObject {
         hdrModeToast = sessionCoordinator.statusToast
     }
 
+    func engineSwitchUnavailabilityReason(for target: PlayerEngineKind) -> String? {
+        let backend: PlayerBackendKind = target == .aether ? .aether : .mpv
+        return sessionCoordinator.engineUnavailabilityReason(for: backend)
+    }
+
+    @discardableResult
+    func switchPlaybackEngine(to target: PlayerEngineKind) -> Bool {
+        guard !didShutdown else { return false }
+        let backend: PlayerBackendKind = target == .aether ? .aether : .mpv
+        if activeEngineKind == target {
+            return true
+        }
+        if let reason = sessionCoordinator.engineUnavailabilityReason(for: backend) {
+            showPlayerToast(reason)
+            return false
+        }
+        let resumePosition: Double? = isLiveStream ? nil : {
+            let current = time.current
+            if current > 1 { return current }
+            return lastStablePlaybackTime?.current
+        }()
+        if backend == .aether, audioAmplificationDb > 0 {
+            audioAmplificationDb = 0
+        }
+        if backend != .aether {
+            resetGeneratedSubtitles()
+        }
+        cancelLoadWatchdog()
+        cancelPauseOverlaySchedule()
+        showPauseOverlay = false
+        showControls = false
+        let previousRenderedFirstFrame = hasRenderedFirstFrame
+        let previousCurrentLoadStarted = currentLoadStarted
+        let previousAwaitingStreamStart = isAwaitingStreamStart
+        let previousLiveStarted = livePlaybackHasStarted
+        let previousStatus = status
+
+        hasRenderedFirstFrame = false
+        currentLoadStarted = false
+        isAwaitingStreamStart = true
+        hasProducedMidFilePosition = false
+        livePlaybackHasStarted = false
+        didApplyResume = false
+        explicitSeekProgressCheckpoint = nil
+        status = .buffering
+
+        switch sessionCoordinator.switchEngine(to: backend, resumeSeconds: resumePosition) {
+        case .switched, .alreadyActive:
+            activeEngineKind = sessionCoordinator.activeBackend
+            pendingResumeSeconds = isLiveStream ? nil : sessionCoordinator.lastRequest?.resumePositionSeconds
+            didApplyResume = (pendingResumeSeconds ?? 0) > 5
+            if pollTimer == nil { startPolling() }
+            return true
+        case .unavailable(let reason):
+            hasRenderedFirstFrame = previousRenderedFirstFrame
+            currentLoadStarted = previousCurrentLoadStarted
+            isAwaitingStreamStart = previousAwaitingStreamStart
+            livePlaybackHasStarted = previousLiveStarted
+            status = previousStatus
+            showPlayerToast(reason)
+            return false
+        }
+    }
+
     func adoptStartupBenchmarkToken(_ token: UUID?) {
         startupBenchmarkToken = PlaybackStartupTiming.isActive(token: token) ? token : nil
     }
@@ -1385,11 +1436,6 @@ class PlayerViewModel: ObservableObject {
     }
 
     func retryCurrentPlayback() {
-        // 2.3 T7: Retry on a glass live error screen reopens the channel (nil with the switch off).
-        if liveTVGlassErrorScreen != nil {
-            retryLiveTVGlassAfterGiveUp()
-            return
-        }
         if playbackStartupError != nil {
             retryPlaybackStartup()
         } else if case .error(let message) = status {
@@ -1407,9 +1453,16 @@ class PlayerViewModel: ObservableObject {
         trailerResolveTask?.cancel()
         trickplayResolveTask?.cancel()
         subtitleFetchTask?.cancel()
+        metadataEnrichmentTask?.cancel()
+        openingFilmTask?.cancel()
+        sharedOpeningTask?.cancel()
+        openingSampleTask?.cancel()
         scrubThumbnailTask?.cancel()
         preResolvedNextEpisodeTask?.cancel()
-        if let url = preResolvedNextStream?.url {
+        preResolvedStreamWarmTask?.cancel()
+        let warmURL = preResolvedStreamWarmURL
+        let nextStreamURL = preResolvedNextStream?.url
+        if let url = warmURL ?? nextStreamURL {
             AetherEngine.discardPrewarmedSource(url: url)
         }
         if let token = preResolvedStreamWarmToken {
@@ -1443,8 +1496,7 @@ class PlayerViewModel: ObservableObject {
         sourceID: String? = nil,
         currentEpisode: NuvioVideo? = nil,
         isActionPlaybackSession: Bool = false,
-        liveProgrammes: [IPTVProgramme] = [],
-        isUntrackedPlayback: Bool = false
+        liveProgrammes: [IPTVProgramme] = []
     ) {
         // A Plex link is pointed at the server's current address, with its
         // token as a header; any other stream is unchanged.
@@ -1455,32 +1507,12 @@ class PlayerViewModel: ObservableObject {
         PlaybackTimelineRecorder.record(.playbackLoadRequested)
         let isTrailerPlayback = subtitle == PlaybackMarkers.trailerSubtitle
         self.isActionPlaybackSession = isActionPlaybackSession
-        self.isUntrackedPlaybackSession = isUntrackedPlayback
-        liveTVGlassRecordingAuthRenewal?.cancel() // 2.4 T19 (R2-2): a new load ends the earlier session's renewal
-        liveTVGlassRecordingAuthRenewal = nil
         self.liveProgrammes = liveProgrammes
         // Keep this session-level flag authoritative for tracking decisions.
         // The trailer uses the movie's metadata so checking only the current
         // subtitle can accidentally send the movie identity to Trakt.
         isTrailerPlaybackSession = isTrailerPlayback
         activePlaybackOrigin = playbackOrigin
-        // 2.3 T1: the glass context for this channel; a stale one from an earlier load is dropped.
-        if playbackOrigin == .liveTV, LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID) {
-            liveTVGlass = LiveTVGlassPlayerSession.shared.context(forMetaID: meta.id)
-        } else if liveTVGlass != nil {
-            liveTVGlass = nil
-        }
-        // 2.3 T7: the stall watch runs while the glass context is set; a context end stops it.
-        if liveTVGlass != nil {
-            startLiveTVGlassWatch()
-        } else {
-            stopLiveTVGlassRecovery()
-        }
-        // 2.3 T8: the backup coordinator's first tune, and the timer counted from this open request (not from Home).
-        if let channel = liveTVGlass?.channel {
-            noteLiveTVGlassStreamShown(channel: channel, backupIndex: 0)
-            armLiveTVGlassBackupTimer()
-        }
         activeBingeGroup = bingeGroup
         activeAddonName = addonName
         activeProviderName = provider
@@ -1525,23 +1557,6 @@ class PlayerViewModel: ObservableObject {
                 currentEpisode: currentEpisode,
                 preservesCompletionResumeTarget: true
             )
-            // 2.4 T20 (R3-1): a recording keeps its header renewal through PiP; the parked one is adopted when it
-            // listens to this engine, else a new one starts (nil for every other session).
-            let adoptedEngine = activeCoord.aetherController?.engine
-            let renewal = LiveTVGlassRecordingAuthRenewal.takeParked(for: adoptedEngine)
-                ?? LiveTVGlassRecordingAuthRenewal.make(
-                    url: url,
-                    headers: activeHTTPHeaders,
-                    isUntrackedPlayback: isUntrackedPlaybackSession,
-                    profileID: ProfileSettings.activeProfileID,
-                    engine: adoptedEngine,
-                    onHeadersRenewed: { _ in }
-                )
-            if let renewal {
-                renewal.onHeadersRenewed = { [weak self] renewed in self?.activeHTTPHeaders = renewed }
-                liveTVGlassRecordingAuthRenewal = renewal
-                activeHTTPHeaders = renewal.currentHeaders
-            }
             tick()
             startPolling()
             return
@@ -1649,22 +1664,6 @@ class PlayerViewModel: ObservableObject {
         startPolling()
         configureWheelTrackingIfNeeded()
         startLoadWatchdog()
-        // 2.4 T19 (R2-2): a recording's header is renewed on a refusal (nil for every other session).
-        liveTVGlassRecordingAuthRenewal = LiveTVGlassRecordingAuthRenewal.make(
-            url: url,
-            headers: httpHeaders,
-            isUntrackedPlayback: isUntrackedPlaybackSession,
-            profileID: ProfileSettings.activeProfileID,
-            engine: aetherController?.engine,
-            onHeadersRenewed: { [weak self] renewed in self?.activeHTTPHeaders = renewed }
-        )
-        // 2.4 T20 (R3-3): a recording that starts on MPV has no renewal; say so once so a stop at expiry is explainable.
-        if isUntrackedPlaybackSession, liveTVGlassRecordingAuthRenewal == nil, sessionCoordinator.activeBackend == .mpv,
-           LiveTVGlassRecordingAuthRenewal.isEligible(
-               url: url, headers: httpHeaders, isUntrackedPlayback: true, profileID: ProfileSettings.activeProfileID
-           ) {
-            PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlassDvr", message: "recording on MPV: no auth renewal")
-        }
 
         if !isStandalonePlaybackSession {
             let context = ActivePlaybackContext(
@@ -1683,8 +1682,7 @@ class PlayerViewModel: ObservableObject {
                 playbackOrigin: activePlaybackOrigin,
                 filename: activeFilename,
                 videoSize: activeVideoSize,
-                videoHash: activeVideoHash,
-                isUntrackedPlayback: isUntrackedPlaybackSession
+                videoHash: activeVideoHash
             )
             PictureInPictureManager.shared.registerSession(
                 coordinator: sessionCoordinator,
@@ -1717,23 +1715,13 @@ class PlayerViewModel: ObservableObject {
             fileIdentity: (cacheFileIdentity ?? activeCacheFileIdentity)?.cacheKey ?? filename,
             fallbackURL: url.absoluteString
         )
-        let isAnime = activeMeta?.isAnime == true
-            || NuvioMeta.isAnimeStream(filename: filename, streamName: streamName, streamDescription: streamDescription)
         let resolvedArtwork = artworkURL ?? resolveArtworkURL(for: activeMeta, episode: currentEpisodeVideo, isTrailer: isTrailerPlaybackSession)
         let nowPlaying = resolveNowPlayingLabels(for: activeMeta, episode: currentEpisodeVideo, isTrailer: isTrailerPlaybackSession)
-        // 2.3 T9 (Android PlayerMediaSourceFactory.beginNewLiveOpen): every glass live open (first open, zap, LIVE,
-        // Sources, a backup, a reconnect, Retry) sends a new X-NH-Sid; the coordinator's own retries reuse this request,
-        // so they keep it. A load that adopts the preview's running session opens nothing and keeps the headers.
-        var requestHeaders = httpHeaders
-        if isLiveTVGlassPlayer, isLiveStream, !IPTVLivePreviewHandoffStore.shared.hasPending(matching: url) {
-            requestHeaders = LiveTVGlassOpenSids.merged(httpHeaders, with: LiveTVGlassOpenSids.shared.nextOpenHeaders())
-            liveTVGlassTuneIn.noteOwnOpen() // 2.4 T11: this open's connections are this device's own (memory only)
-        }
         let request = PlaybackLoadRequest(
             videoURL: url,
             audioURL: nil,
             resumePositionSeconds: pendingResumeSeconds,
-            httpHeaders: requestHeaders,
+            httpHeaders: httpHeaders,
             externalSubtitles: pendingExternalSubtitles,
             preferredAudioLanguages: preferredAudioLanguageCodes(),
             preferredSubtitleLanguages: preferredSubtitleLanguageCodes(),
@@ -1746,9 +1734,9 @@ class PlayerViewModel: ObservableObject {
             assMode: PlaybackASSMode.fromSettings(
                 ProfileSettings.current.string(forKey: SettingsKey.assOverrideMode)
             ),
-            isAnime: isAnime,
+            isAnime: activeMeta?.isAnime == true,
             isLiveStream: isLiveStream,
-            isSports: activeMeta?.isSports ?? false,
+            isSports: isLiveStream && (activeMeta?.isSports ?? false),
             autoplay: watchPartyPlayerBridge == nil,
             playbackRate: playbackSpeed.rawValue,
             aspectMode: aspectMode,
@@ -1764,22 +1752,12 @@ class PlayerViewModel: ObservableObject {
             artworkURL: resolvedArtwork,
             nowPlayingTitle: nowPlaying.title,
             nowPlayingSubtitle: nowPlaying.subtitle,
-            startupBenchmarkToken: startupBenchmarkToken,
-            liveTVGlassAetherOnly: isLiveTVGlassPlayer, // 2.3 T1: glass live plays on AetherEngine only.
-            // 2.4 T59: a glass DVR recording may still be growing; its duration follows the media.
-            opensGrowingRecording: activeMeta?.id.lowercased().hasPrefix("dvr:recording:") ?? false
+            startupBenchmarkToken: startupBenchmarkToken
         )
         sessionCoordinator.load(
             request,
             requiresMPVAudioControls: audioAmplificationDb > 0
         )
-        // 2.4 T11: an adopted preview session opened nothing now; its client connected when the preview opened.
-        if isLiveTVGlassPlayer {
-            liveTVGlassAdoptedOpenAt = sessionCoordinator.didAdoptRunningLiveSession
-                ? sessionCoordinator.adoptedLiveSessionStartedAt
-                : nil
-            if let adoptedOpenAt = liveTVGlassAdoptedOpenAt { liveTVGlassTuneIn.noteOwnOpen(startedAt: adoptedOpenAt) }
-        }
         if sessionCoordinator.didAdoptRunningLiveSession {
             if let adoptedStartedAt = sessionCoordinator.adoptedLiveSessionStartedAt {
                 liveStreamStartedAt = adoptedStartedAt
@@ -1874,13 +1852,27 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    private static func isLiveStream(meta: NuvioMeta, url: URL?) -> Bool {
+    private static func isExplicitLiveChannel(meta: NuvioMeta) -> Bool {
+        if IPTVLivePlaybackBridge.shared.isActive { return true }
+        switch meta.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "channel", "channels", "iptv", "livetv", "live-tv", "live_tv", "radio":
+            return true
+        default:
+            break
+        }
         let lowerId = meta.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lowerId.hasPrefix("catchup:") { return false }
+        return lowerId.hasPrefix("iptv:") || lowerId.hasPrefix("channel:")
+    }
+
+    static func isLiveStream(meta: NuvioMeta, url: URL?) -> Bool {
+        let lowerId = meta.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerId.hasPrefix("catchup:") || lowerId.hasPrefix("recap:") { return false }
         if isLiveContentType(meta.type) { return true }
+        let typeLower = meta.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let id = lowerId
-        if id.hasPrefix("iptv:") || id.hasPrefix("live:") || id.hasPrefix("channel:") || id.hasPrefix("stream:")
-            || id.hasPrefix("pp-live:") || id.contains("cdnlive") || id.contains("daddylive") || id.contains("streamed.pk") || id.contains("nuvio_sport") {
+        if (typeLower == "tv" && id.contains("sport"))
+            || id.hasPrefix("iptv:") || id.hasPrefix("live:") || id.hasPrefix("channel:") || id.hasPrefix("stream:")
+            || id.hasPrefix("streamed:") || id.hasPrefix("pp-live:") || id.contains("cdnlive") || id.contains("daddylive") || id.contains("streamed.pk") || id.contains("nuvio_sport") {
             return true
         }
         var name = meta.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1893,7 +1885,7 @@ class PlayerViewModel: ObservableObject {
         }
         // Only the resource path is a live hint. Hostnames, tokens and fragments are not.
         if let path = url?.path.lowercased() {
-            if path.contains("/live/") || path.contains("/iptv/") || path.contains("live.m3u8") || path.contains("cdnlive") {
+            if path.contains("/live/") || path.contains("/iptv/") || path.contains("live.m3u8") || path.contains("cdnlive") || path.contains("nuvio_sport") {
                 return true
             }
         }
@@ -1959,6 +1951,8 @@ class PlayerViewModel: ObservableObject {
         beginsNewPlaybackCompletionSession: Bool = false,
         preservesCompletionResumeTarget: Bool = false
     ) {
+        // First: what was found in the last file is sent with that file's own length and tracks.
+        resetOpeningSound()
         let isTrailerPlayback = subtitle == PlaybackMarkers.trailerSubtitle
         let isStandalonePlaybackSession = isTrailerPlayback || isActionPlaybackSession
         isTrailerPlaybackSession = isTrailerPlayback
@@ -1992,6 +1986,8 @@ class PlayerViewModel: ObservableObject {
         }
         subtitleFetchTask?.cancel()
         subtitleFetchTask = nil
+        metadataEnrichmentTask?.cancel()
+        metadataEnrichmentTask = nil
         isLoadingExternalSubtitles = false
         self.title = meta.name
         self.subtitle = subtitle
@@ -2039,8 +2035,7 @@ class PlayerViewModel: ObservableObject {
         if UsenetEngineManager.shared.damagedStreamURL == url {
             Task { @MainActor [weak self] in self?.handleUsenetDamage(url) }
         }
-        // 2.4 T19 (R2-3): no post-play for an untracked recording.
-        if !isStandalonePlaybackSession && !isUntrackedPlaybackSession && watchPartyPlayerBridge == nil {
+        if !isStandalonePlaybackSession && watchPartyPlayerBridge == nil {
             postPlayController.start(
                 contentId: meta.id,
                 contentType: meta.isSeries ? "series" : meta.type,
@@ -2064,6 +2059,7 @@ class PlayerViewModel: ObservableObject {
             self.currentEpisodeVideo = nil
         }
         reconcileContentWarningsForCurrentItem()
+        beginWatchSessionRecordingIfTrackable(meta: meta, isStandalone: isStandalonePlaybackSession)
         if !isStandalonePlaybackSession {
             let completionIdentity = playbackCompletionIdentity(for: meta)
             if beginsNewPlaybackCompletionSession {
@@ -2128,16 +2124,20 @@ class PlayerViewModel: ObservableObject {
         self.addedExternalSubtitleURLs = []
         self.failedExternalSubtitleURLs = []
         self.pendingSelectedExternalSubtitleURL = nil
+        self.pendingSelectedSecondaryExternalSubtitleURL = nil
         self.isAISubtitleTranslationManuallyEnabled = false
         self.hasClearedDismissalsForCurrentPlaybackSession = false
         if !preserveSessionPreferences {
             self.subtitleDelayMs = 0
-            self.audioDelayMs = isAudioDelayPersistEnabled ? persistentAudioDelayMs : 0
+            self.audioDelayMs = Self.initialAudioDelayMs()
             self.audioAmplificationDb = 0
         }
         self.skipIntervals = []
         self.chapterSkipIntervals = []
+        self.needsChapterSkipIntervals = true
         self.plexSkipIntervals = []
+        self.soundSkipIntervals = []
+        self.wrongSkipIntervals = []
         self.didSeedIntroDBSeasonTemplate = false
         self.didRefreshIntroDBForKnownDuration = false
         self.activeSkipInterval = nil
@@ -2145,9 +2145,11 @@ class PlayerViewModel: ObservableObject {
         self.autoHiddenSkipIntervalId = nil
         self.dismissedSkipIntervalIds = []
         self.autoSkippedIntervalIds = []
+        self.watchedIntervalIds = []
         self.skipSegmentAutoHideDeadline = nil
         self.showNextEpisodeCard = false
         cancelPreResolvedNextEpisode()
+        self.failedAutoAdvanceEpisodeId = nil
         self.nextEpisodeCountdown = nil
         self.autoHiddenNextEpisodeCard = false
         self.nextEpisodeAutoHideDeadline = nil
@@ -2161,9 +2163,59 @@ class PlayerViewModel: ObservableObject {
         self.sceneSessionID = UUID()
         loadSkipIntervalsIfNeeded(meta: meta, isStandalonePlaybackSession: isStandalonePlaybackSession)
         loadPlexSkipIntervals(meta: meta)
+        enrichPlaybackMetadataIfNeeded(meta: meta, isStandalonePlaybackSession: isStandalonePlaybackSession)
     }
 
-    private var effectiveFilename: String? {
+    private func enrichPlaybackMetadataIfNeeded(
+        meta: NuvioMeta,
+        isStandalonePlaybackSession: Bool
+    ) {
+        guard !isStandalonePlaybackSession, !isLiveStream else { return }
+        let needsPoster = meta.posterUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        let needsExternalIdentity = (meta.imdbId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && SubtitleLookupResolver.isSyntheticPlaybackID(meta.id)
+        guard needsPoster || needsExternalIdentity else { return }
+
+        let expectedMetaID = meta.id
+        let fallbackFilename = effectiveFilename
+        let episodeNumbers = resolvedEpisodeNumbers
+        metadataEnrichmentTask = Task { [weak self] in
+            guard let resolved = await MetadataFallbackResolver.resolve(
+                id: expectedMetaID,
+                type: meta.isSeries ? "series" : meta.type,
+                baseMeta: meta,
+                filename: fallbackFilename
+            ) else { return }
+
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.activeMeta?.id == expectedMetaID,
+                      let currentMeta = self.activeMeta else { return }
+                let updated = currentMeta.enrichingMissingMetadata(from: resolved, preservingID: true)
+                self.activeMeta = updated
+                if (currentMeta.posterUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   (currentMeta.imdbId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   updated.name != currentMeta.name {
+                    self.title = updated.name
+                }
+                if self.seriesEpisodes.isEmpty, updated.isSeries, let videos = updated.videos, !videos.isEmpty {
+                    self.seriesEpisodes = videos
+                    if self.currentEpisodeVideo == nil, let ep = episodeNumbers {
+                        self.currentEpisodeVideo = videos.first { $0.season == ep.season && $0.episode == ep.episode }
+                    }
+                    if self.nextEpisode == nil, let current = self.currentEpisodeVideo {
+                        self.nextEpisode = self.resolvedNextEpisode(after: current, in: videos)
+                    }
+                    self.refreshAnimeFillerEpisodesIfNeeded()
+                }
+                self.expectedDurationSeconds = self.expectedDurationSeconds
+                    ?? Self.expectedDuration(for: updated, episode: episodeNumbers)
+                ContinueWatchingStore.enrichArtwork(with: updated)
+                TraktProgressService.enrichLocalPlaybackCheckpoint(with: updated)
+            }
+        }
+    }
+
+    var effectiveFilename: String? {
         if let activeFilename = activeFilename?.trimmingCharacters(in: .whitespacesAndNewlines), !activeFilename.isEmpty {
             return activeFilename
         }
@@ -2191,8 +2243,7 @@ class PlayerViewModel: ObservableObject {
         filename: String? = nil
     ) {
         subtitleFetchTask?.cancel()
-        // 2.4 T19 (R2-3): an untracked recording's id and title never go to subtitle add-ons.
-        guard !isStandalonePlaybackSession, !isUntrackedPlaybackSession else {
+        guard !isStandalonePlaybackSession else {
             isLoadingExternalSubtitles = false
             return
         }
@@ -2378,16 +2429,20 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    private func reconcileContentWarningsForCurrentItem() {
-        guard !didShutdown, let meta = activeMeta else {
-            contentWarningsGeneration &+= 1
-            contentWarningsTask?.cancel()
-            contentWarningsTask = nil
-            contentWarningsIdentity = nil
-            contentWarningsCandidateSignature = nil
-            contentWarnings = []
-            showContentWarnings = false
-            didPresentContentWarningsForIdentity = false
+    private func resetContentWarningsState() {
+        contentWarningsGeneration &+= 1
+        contentWarningsTask?.cancel()
+        contentWarningsTask = nil
+        contentWarningsIdentity = nil
+        contentWarningsCandidateSignature = nil
+        contentWarnings = []
+        showContentWarnings = false
+        didPresentContentWarningsForIdentity = false
+    }
+
+    func reconcileContentWarningsForCurrentItem() {
+        guard !didShutdown, isPlayerParentalGuideEnabled(), let meta = activeMeta else {
+            resetContentWarningsState()
             return
         }
 
@@ -2433,6 +2488,7 @@ class PlayerViewModel: ObservableObject {
             didPresentContentWarningsForIdentity = false
         }
 
+        let loader = contentWarningsLoader
         contentWarningsTask = Task { [weak self] in
             guard let self else { return }
             var triedIMDbIDs = Set<String>()
@@ -2440,7 +2496,7 @@ class PlayerViewModel: ObservableObject {
             for imdbID in directIMDbIDs {
                 guard self.isCurrentContentWarningsRequest(identity: identity, generation: generation) else { return }
                 guard triedIMDbIDs.insert(imdbID).inserted else { continue }
-                let warnings = await ContentWarningsRepository.shared.warnings(for: imdbID)
+                let warnings = await loader(imdbID)
                 guard self.isCurrentContentWarningsRequest(identity: identity, generation: generation) else { return }
                 guard !warnings.isEmpty else { continue }
                 self.contentWarnings = warnings
@@ -2464,7 +2520,7 @@ class PlayerViewModel: ObservableObject {
                             continue
                         }
 
-                        let warnings = await ContentWarningsRepository.shared.warnings(for: imdbID)
+                        let warnings = await loader(imdbID)
                         guard self.isCurrentContentWarningsRequest(identity: identity, generation: generation) else { return }
                         guard !warnings.isEmpty else { continue }
                         self.contentWarnings = warnings
@@ -2512,6 +2568,7 @@ class PlayerViewModel: ObservableObject {
 
     private func tryPresentContentWarningsIfReady() {
         guard !didShutdown,
+              isPlayerParentalGuideEnabled(),
               !didPresentContentWarningsForIdentity,
               !contentWarnings.isEmpty,
               status == .playing,
@@ -2600,6 +2657,7 @@ class PlayerViewModel: ObservableObject {
         }
         if currentEpisodeVideo?.id != resolvedCurrentEpisode?.id {
             lastAdvancedEpisodeId = nil
+            failedAutoAdvanceEpisodeId = nil
         }
         currentEpisodeVideo = resolvedCurrentEpisode
         reconcileContentWarningsForCurrentItem()
@@ -2617,6 +2675,7 @@ class PlayerViewModel: ObservableObject {
         nextEpisodeAutoPlayDeadline = nil
         isAutoPlayCancelled = false
         nextEpisode = resolvedNextEpisode(after: resolvedCurrentEpisode, in: episodes)
+        refreshAnimeFillerEpisodesIfNeeded()
 
         if let meta = activeMeta, let urlString = activeStreamURL, let url = URL(string: urlString) {
             let context = ActivePlaybackContext(
@@ -2635,8 +2694,7 @@ class PlayerViewModel: ObservableObject {
                 playbackOrigin: activePlaybackOrigin,
                 filename: activeFilename,
                 videoSize: activeVideoSize,
-                videoHash: activeVideoHash,
-                isUntrackedPlayback: isUntrackedPlaybackSession
+                videoHash: activeVideoHash
             )
             PictureInPictureManager.shared.registerSession(
                 coordinator: sessionCoordinator,
@@ -2734,12 +2792,110 @@ class PlayerViewModel: ObservableObject {
 
     /// The following episode, or a random one while the series plays in shuffle.
     private func resolvedNextEpisode(after current: NuvioVideo?, in episodes: [NuvioVideo]) -> NuvioVideo? {
+        let skipIDs = activeSkipAnimeEpisodeIDs(for: activeMeta)
         if let meta = activeMeta, meta.isSeries, EpisodeShuffle.shared.isActive(seriesID: meta.id) {
             return EpisodeShuffle.shared.next(seriesID: meta.id, after: current, episodes: episodes) { episode in
                 WatchedStore.containsEpisode(meta: meta, season: episode.season, episode: episode.episode)
+                    || skipIDs.contains(meta.canonicalEpisodeStreamId(for: episode))
             }
         }
-        return Self.nextEpisode(after: current, in: episodes)
+        return Self.nextEpisode(
+            after: current,
+            in: episodes,
+            meta: activeMeta,
+            skippingEpisodeIDs: skipIDs
+        )
+    }
+
+    private func activeSkipAnimeEpisodeIDs(for meta: NuvioMeta?) -> Set<String> {
+        guard meta?.isAnime == true else { return [] }
+        var skip: Set<String> = []
+        if MALSettings.skipsFillerEpisodes {
+            skip.formUnion(animeFillerEpisodeIDs)
+        }
+        if MALSettings.skipsRecapEpisodes {
+            skip.formUnion(animeRecapEpisodeIDs)
+        }
+        return skip
+    }
+
+    func isEpisodeFiller(_ episode: NuvioVideo) -> Bool {
+        guard let meta = activeMeta, meta.isAnime, MALSettings.showsFillerTags else { return false }
+        return animeFillerEpisodeIDs.contains(meta.canonicalEpisodeStreamId(for: episode))
+    }
+
+    func isEpisodeRecap(_ episode: NuvioVideo) -> Bool {
+        guard let meta = activeMeta, meta.isAnime, MALSettings.showsRecapTags else { return false }
+        return animeRecapEpisodeIDs.contains(meta.canonicalEpisodeStreamId(for: episode))
+    }
+
+    func refreshAnimeFillerEpisodesIfNeeded(force: Bool = false) {
+        guard let meta = activeMeta, meta.isAnime, !seriesEpisodes.isEmpty else {
+            animeFillerFetchTask?.cancel()
+            animeFillerFetchTask = nil
+            animeFillerFetchKey = nil
+            if animeFillerLoadedMetaID != nil || !animeFillerEpisodeIDs.isEmpty || !animeRecapEpisodeIDs.isEmpty {
+                animeFillerLoadedMetaID = nil
+                animeFillerEpisodeIDs = []
+                animeRecapEpisodeIDs = []
+            }
+            return
+        }
+        if animeFillerLoadedMetaID != meta.id {
+            animeFillerFetchTask?.cancel()
+            animeFillerFetchTask = nil
+            animeFillerFetchKey = nil
+            animeFillerLoadedMetaID = meta.id
+            animeFillerEpisodeIDs = []
+            animeRecapEpisodeIDs = []
+        }
+        guard MALSettings.showsFillerTags || MALSettings.skipsFillerEpisodes
+                || MALSettings.showsRecapTags || MALSettings.skipsRecapEpisodes else { return }
+
+        let startIndex: Int
+        if let current = currentEpisodeVideo,
+           let idx = seriesEpisodes.firstIndex(where: { $0.id == current.id }) {
+            startIndex = idx
+        } else {
+            startIndex = 0
+        }
+        let endIndex = min(seriesEpisodes.count, startIndex + 100)
+        let windowEpisodes = Array(seriesEpisodes[startIndex..<endIndex])
+        let ids = windowEpisodes.map { meta.canonicalEpisodeStreamId(for: $0) }
+        guard !ids.isEmpty else { return }
+
+        let key = "\(meta.id)|\(startIndex)|\(ids.count)"
+        if !force, animeFillerFetchKey == key { return }
+        animeFillerFetchKey = key
+        animeFillerFetchTask?.cancel()
+
+        let expectedMetaID = meta.id
+        animeFillerFetchTask = Task { [weak self] in
+            let flags = await MALEpisodeRatings.episodeFlags(forEpisodeIDs: ids, ignoreSettings: true)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.activeMeta?.id == expectedMetaID else { return }
+                if !flags.filler.isEmpty && !flags.filler.isSubset(of: self.animeFillerEpisodeIDs) {
+                    self.animeFillerEpisodeIDs.formUnion(flags.filler)
+                }
+                if !flags.recap.isEmpty && !flags.recap.isSubset(of: self.animeRecapEpisodeIDs) {
+                    self.animeRecapEpisodeIDs.formUnion(flags.recap)
+                }
+                guard (MALSettings.skipsFillerEpisodes || MALSettings.skipsRecapEpisodes),
+                      !self.isAdvancingEpisode,
+                      !self.isAdvanceInFlight else { return }
+                let updatedNext = self.resolvedNextEpisode(after: self.currentEpisodeVideo, in: self.seriesEpisodes)
+                if updatedNext?.id != self.nextEpisode?.id {
+                    self.cancelPreResolvedNextEpisode()
+                    self.showNextEpisodeCard = false
+                    self.nextEpisodeCountdown = nil
+                    self.nextEpisodeAutoHideDeadline = nil
+                    self.nextEpisodeAutoPlayDeadline = nil
+                    self.autoHiddenNextEpisodeCard = false
+                    self.nextEpisode = updatedNext
+                }
+            }
+        }
     }
 
     var isShufflingEpisodes: Bool {
@@ -2757,19 +2913,40 @@ class PlayerViewModel: ObservableObject {
     func turnOffShuffle() {
         guard let meta = activeMeta, meta.isSeries else { return }
         EpisodeShuffle.shared.stop(seriesID: meta.id)
-        nextEpisode = Self.nextEpisode(after: currentEpisodeVideo, in: seriesEpisodes)
+        nextEpisode = Self.nextEpisode(
+            after: currentEpisodeVideo,
+            in: seriesEpisodes,
+            meta: meta,
+            skippingEpisodeIDs: activeSkipAnimeEpisodeIDs(for: meta)
+        )
         shuffleRevision &+= 1
     }
 
-    private static func nextEpisode(after current: NuvioVideo?, in episodes: [NuvioVideo]) -> NuvioVideo? {
+    var previousEpisode: NuvioVideo? {
+        guard let current = currentEpisodeVideo, let index = seriesEpisodes.firstIndex(where: { $0.id == current.id }) else { return nil }
+        return seriesEpisodes.prefix(index).last { $0.season > 0 }
+    }
+
+    static func nextEpisode(
+        after current: NuvioVideo?,
+        in episodes: [NuvioVideo],
+        meta: NuvioMeta? = nil,
+        skippingEpisodeIDs: Set<String> = []
+    ) -> NuvioVideo? {
         guard let current, let index = episodes.firstIndex(where: { $0.id == current.id }) else { return nil }
         let following = episodes.index(after: index)
         guard following < episodes.endIndex else { return nil }
         return episodes
             .suffix(from: following)
             .first { episode in
-                episode.season > 0 &&
-                EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                guard episode.season > 0 else { return false }
+                if !skippingEpisodeIDs.isEmpty {
+                    let candidateID = meta?.canonicalEpisodeStreamId(for: episode) ?? episode.id
+                    if skippingEpisodeIDs.contains(candidateID) || skippingEpisodeIDs.contains(episode.id) {
+                        return false
+                    }
+                }
+                return EpisodeReleasePolicy.shouldSurfaceNextEpisode(
                     watchedSeason: current.season,
                     candidateSeason: episode.season,
                     released: episode.released,
@@ -2857,7 +3034,7 @@ class PlayerViewModel: ObservableObject {
               time.current / time.duration >= 0.5 else {
             return false
         }
-        if let ending = skipIntervals.first(where: \.isEnding) {
+        if let ending = effectiveSkipIntervals.first(where: \.isEnding) {
             return time.current >= max(ending.startTime - Self.skipSegmentStartLead - Self.nextEpisodePreResolveLeadSeconds, 0)
         }
         return time.remaining <= (Self.nextCardLeadSeconds + Self.nextEpisodePreResolveLeadSeconds)
@@ -2921,9 +3098,15 @@ class PlayerViewModel: ObservableObject {
         let episodeId = next.id
         preResolvedNextEpisodeId = episodeId
         preResolvedNextStream = nil
+        print("[NextEpisode] pre-resolve started for S\(next.season)E\(next.episode) (usenetAhead=\(preparesUsenetAhead))")
 
         preResolvedNextEpisodeTask = Task { @MainActor [weak self] in
             guard let self else { return nil }
+            defer {
+                if self.preResolvedNextEpisodeId == episodeId {
+                    self.preResolvedNextEpisodeTask = nil
+                }
+            }
             let prepared = preparesUsenetAhead
                 ? await UsenetPreparation.$isAhead.withValue(true) { await resolver(next, nil) }
                 : await resolver(next, nil)
@@ -2933,37 +3116,67 @@ class PlayerViewModel: ObservableObject {
                 return nil
             }
             self.preResolvedNextStream = prepared
+            guard let prepared else {
+                print("[NextEpisode] pre-resolve returned nil for S\(next.season)E\(next.episode)")
+                return nil
+            }
+            print("[NextEpisode] pre-resolve ready for S\(next.season)E\(next.episode) (provider=\(prepared.provider ?? "unknown"))")
             // A Usenet stream got ready ahead has no local URL to warm until it starts.
-            if let prepared, UsenetStreamSpec(url: prepared.url) == nil {
+            // Run warming in its own task so `advance()` uses `prepared` immediately
+            // without waiting on the 5s range probe or 8 MB prewarm fetch.
+            if UsenetStreamSpec(url: prepared.url) == nil {
                 let token = UUID()
-                self.preResolvedStreamWarmToken = token
+                let warmURL = prepared.url
+                let warmHeaders = prepared.httpHeaders
                 let profileID = ProfileSettings.activeProfileID ?? ""
-                _ = await PlaybackStreamCacheManager.shared.warmRangeProbeMemo(
-                    url: prepared.url,
-                    headers: prepared.httpHeaders,
-                    profileID: profileID,
-                    token: token
-                )
-                _ = await AetherEngine.prewarm(
-                    url: prepared.url,
-                    httpHeaders: prepared.httpHeaders
-                )
+                self.preResolvedStreamWarmTask?.cancel()
+                if let previousURL = self.preResolvedStreamWarmURL, previousURL != warmURL {
+                    AetherEngine.discardPrewarmedSource(url: previousURL)
+                }
+                if let previousToken = self.preResolvedStreamWarmToken {
+                    PlaybackStreamCacheManager.discardRangeProbeMemo(token: previousToken)
+                }
+                self.preResolvedStreamWarmURL = warmURL
+                self.preResolvedStreamWarmToken = token
+                self.preResolvedStreamWarmTask = Task { [weak self] in
+                    _ = await PlaybackStreamCacheManager.shared.warmRangeProbeMemo(
+                        url: warmURL,
+                        headers: warmHeaders,
+                        profileID: profileID,
+                        token: token
+                    )
+                    guard !Task.isCancelled else { return }
+                    _ = await AetherEngine.prewarm(
+                        url: warmURL,
+                        httpHeaders: warmHeaders
+                    )
+                    await MainActor.run {
+                        guard let self, self.preResolvedStreamWarmToken == token else { return }
+                        self.preResolvedStreamWarmTask = nil
+                    }
+                }
             }
             return prepared
         }
     }
 
-    private func cancelPreResolvedNextEpisode() {
-        if let url = preResolvedNextStream?.url {
-            AetherEngine.discardPrewarmedSource(url: url)
-        }
+    private func cancelPreResolvedNextEpisode(preservingPrewarmFor preservedURL: URL? = nil) {
+        let preservePrewarm = preservedURL != nil && preResolvedStreamWarmURL == preservedURL
         preResolvedNextEpisodeTask?.cancel()
         preResolvedNextEpisodeTask = nil
         preResolvedNextStream = nil
         preResolvedNextEpisodeId = nil
-        if let token = preResolvedStreamWarmToken {
-            preResolvedStreamWarmToken = nil
-            PlaybackStreamCacheManager.discardRangeProbeMemo(token: token)
+        if !preservePrewarm {
+            preResolvedStreamWarmTask?.cancel()
+            preResolvedStreamWarmTask = nil
+            if let url = preResolvedStreamWarmURL {
+                AetherEngine.discardPrewarmedSource(url: url)
+                preResolvedStreamWarmURL = nil
+            }
+            if let token = preResolvedStreamWarmToken {
+                preResolvedStreamWarmToken = nil
+                PlaybackStreamCacheManager.discardRangeProbeMemo(token: token)
+            }
         }
     }
 
@@ -3041,31 +3254,79 @@ class PlayerViewModel: ObservableObject {
         plexSkipIntervalLoadTask = Task { [weak self] in
             let intervals = await PlexSkipMarkers.intervals(forStreamURL: streamURL, isMovie: isMovie)
             guard let self, !Task.isCancelled, self.activeStreamURL == streamURL, !intervals.isEmpty else { return }
-            // Markers that land after another source's segment of the same kind
-            // was skipped or dismissed keep that choice.
-            let replaced = self.effectiveSkipIntervals
-            for interval in intervals {
-                let sameKind = replaced.filter { PlexSkipMarkers.replaces(interval, $0) }
-                if sameKind.contains(where: { self.autoSkippedIntervalIds.contains($0.id) }) {
-                    self.autoSkippedIntervalIds.insert(interval.id)
-                }
-                if sameKind.contains(where: { self.dismissedSkipIntervalIds.contains($0.id) }) {
-                    self.dismissedSkipIntervalIds.insert(interval.id)
-                }
-            }
+            self.keepSkipChoices(for: intervals)
             self.plexSkipIntervals = intervals
             self.updateSkipIntervalState()
         }
     }
 
+    /// Segments that land after another source's segment of the same kind was skipped or
+    /// dismissed keep that choice.
+    private func keepSkipChoices(for intervals: [SkipInterval]) {
+        let replaced = effectiveSkipIntervals
+        for interval in intervals {
+            // What was skipped somewhere else in the episode says nothing about this place.
+            let sameKind = replaced.filter {
+                PlexSkipMarkers.replaces(interval, $0) && $0.startTime < interval.endTime && interval.startTime < $0.endTime
+            }
+            if sameKind.contains(where: { autoSkippedIntervalIds.contains($0.id) }) {
+                autoSkippedIntervalIds.insert(interval.id)
+            }
+            if sameKind.contains(where: { dismissedSkipIntervalIds.contains($0.id) }) {
+                dismissedSkipIntervalIds.insert(interval.id)
+            }
+        }
+    }
+
+    /// An opening or an ending was recognized by its sound (see `openingSoundTick`).
+    func showFoundBySound(_ interval: SkipInterval) {
+        keepSkipChoices(for: [interval])
+        // Two episodes only tell their opening once it is over: no button for its last moments.
+        if time.current > interval.endTime - OpeningSound.shortestSkip {
+            dismissedSkipIntervalIds.insert(interval.id)
+        }
+        soundSkipIntervals = OpeningSound.adding(interval, to: soundSkipIntervals)
+        updateSkipIntervalState()
+    }
+
+    /// The row in the player's Options that says a time doesn't fit: nil without one, true when it was said.
+    func isRefused(_ kind: PlaybackChapters.Kind) -> Bool? {
+        guard hasEpisodeWithOpening else { return nil }
+        if segment(kind) != nil { return false }
+        return wrongSkipIntervals.contains { kind == .opening ? $0.isIntro : $0.isEnding } ? true : nil
+    }
+
+    /// The viewer says that the opening or the ending isn't where Nuvio has it: another source's time
+    /// takes its place, and the sound is listened to again. Said once more, it is taken back.
+    func refuse(_ kind: PlaybackChapters.Kind) {
+        let name = kind == .opening ? "opening" : "ending"
+        if let wrong = segment(kind) {
+            wrongSkipIntervals.append(wrong)
+            refusedBySound(wrong)
+            if segment(kind) != nil { showPlayerToast("Another time for the \(name) is used") }
+            else { showPlayerToast(canHear(kind) ? "The \(name) is gone, Nuvio listens for the right one" : "The \(name) is gone") }
+        } else {
+            wrongSkipIntervals.removeAll { kind == .opening ? $0.isIntro : $0.isEnding }
+            keepRefused(kind)
+            showPlayerToast("The \(name) is back")
+        }
+        updateSkipIntervalState()
+    }
+
+    func segment(_ kind: PlaybackChapters.Kind) -> SkipInterval? {
+        skipSegments.first { kind == .opening ? $0.isIntro : $0.isEnding }
+    }
+
     func shouldAutoSkip(interval: SkipInterval) -> Bool {
         guard watchPartyPlayerBridge == nil,
               !isScrubbing,
-              !isHoldingSeek else {
+              !isHoldingSeek,
+              !watchedIntervalIds.contains(interval.id) else {
             return false
         }
         if interval.isIntro && autoSkipIntroEnabled {
-            return true
+            // Two episodes can share a scene too. Until a third one has it, only the button is offered.
+            return interval.provider != OpeningSound.provider || openingSoundRuns[.opening]?.isOpen != true
         }
         if interval.isRecap && autoSkipRecapEnabled {
             return true
@@ -3168,7 +3429,7 @@ class PlayerViewModel: ObservableObject {
         }
 
         let postCredits = interval.followingPostCreditsScene(intervals: effectiveSkipIntervals, duration: time.duration)
-        let targetsPostCredits = (postCredits != nil)
+        let targetsPostCredits = postCredits.map { !$0.isPreview } ?? false
         if activeSkipTargetsPostCredits != targetsPostCredits {
             activeSkipTargetsPostCredits = targetsPostCredits
         }
@@ -3243,7 +3504,68 @@ class PlayerViewModel: ObservableObject {
     /// Play the next episode now (the card's Play button).
     func playNextEpisode() {
         guard !isAdvanceInFlight, !isAwaitingStreamStart else { return }
+        consecutiveAutoPlayCount = 0
+        failedAutoAdvanceEpisodeId = nil
+        dismissStillWatchingPrompt(exit: false)
         advance()
+    }
+
+    func continueFromStillWatchingPrompt() {
+        consecutiveAutoPlayCount = 0
+        dismissStillWatchingPrompt(exit: false)
+        advance()
+    }
+
+    func stopFromStillWatchingPrompt() {
+        consecutiveAutoPlayCount = 0
+        dismissStillWatchingPrompt(exit: true)
+    }
+
+    private func shouldInterceptAutoAdvanceForStillWatching() -> Bool {
+        guard let next = nextEpisode,
+              autoPlayNextEnabled,
+              !isAutoPlayCancelled,
+              !isStandalonePlaybackSession,
+              watchPartyPlayerBridge == nil else {
+            return false
+        }
+        let hasAired = EpisodeReleasePolicy.hasAired(next.released, in: seriesEpisodes)
+            || EpisodeReleasePolicy.isAiringToday(next.released)
+        let enabled = ProfileSettings.current.bool(forKey: SettingsKey.stillWatchingPromptEnabled)
+        return StillWatchingPolicy.shouldPrompt(
+            enabled: enabled,
+            autoPlayNextEnabled: autoPlayNextEnabled,
+            nextEpisodeHasAired: hasAired,
+            consecutiveAutoPlayCount: consecutiveAutoPlayCount
+        )
+    }
+
+    private func presentStillWatchingPrompt() {
+        guard stillWatchingCountdown == nil else { return }
+        clearNextEpisodeCard()
+        showControls = false
+        didRequestStillWatchingExit = false
+        pause()
+        stillWatchingCountdown = StillWatchingPolicy.countdownSeconds
+        stillWatchingTimerTask?.cancel()
+        stillWatchingTimerTask = Task { @MainActor [weak self] in
+            for remaining in stride(from: StillWatchingPolicy.countdownSeconds - 1, through: 0, by: -1) {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, !self.didShutdown, self.stillWatchingCountdown != nil else { return }
+                self.stillWatchingCountdown = remaining
+            }
+            guard !Task.isCancelled, let self, !self.didShutdown, self.stillWatchingCountdown != nil else { return }
+            self.stopFromStillWatchingPrompt()
+        }
+    }
+
+    private func dismissStillWatchingPrompt(exit: Bool) {
+        stillWatchingTimerTask?.cancel()
+        stillWatchingTimerTask = nil
+        stillWatchingCountdown = nil
+        if exit {
+            didRequestStillWatchingExit = true
+        }
     }
 
     func cancelAutoPlay() {
@@ -3350,11 +3672,7 @@ class PlayerViewModel: ObservableObject {
             if let preResolved {
                 prepared = preResolved
             } else if let inFlightResolution {
-                if let resolved = await inFlightResolution.value {
-                    prepared = resolved
-                } else {
-                    prepared = await resolver(next, startupToken)
-                }
+                prepared = await inFlightResolution.value
             } else {
                 prepared = await resolver(next, startupToken)
             }
@@ -3372,15 +3690,18 @@ class PlayerViewModel: ObservableObject {
             }
             guard let prepared else {
                 // Couldn't resolve a stream for the next episode: disarm so the
-                // ended handler doesn't retry, and fall back to the normal
-                // end-of-playback flow (which returns to the details screen).
+                // ended handler doesn't loop, inform the user, and fall back to
+                // the normal end-of-playback state (manual Play can still retry).
+                print("[NextEpisode] advance failed for S\(next.season)E\(next.episode): no playable stream")
                 self.clearPendingAdvanceResolution(generation: gen)
                 self.isAdvanceInFlight = false
                 self.isAdvancingEpisode = false
                 self.isAwaitingStreamStart = false
                 self.lastAdvancedEpisodeId = nil
+                self.failedAutoAdvanceEpisodeId = next.id
                 self.cancelStartupBenchmark(token: startupToken)
                 self.status = .ended
+                self.showPlayerToast(L10n.string("player_next_episode_failed", fallback: "Couldn't start the next episode"))
                 return
             }
             // Got ready ahead while Usenet played: start it now (its NZB, file and check are
@@ -3402,7 +3723,9 @@ class PlayerViewModel: ObservableObject {
                         self.isAdvancingEpisode = false
                         self.isAwaitingStreamStart = false
                         self.lastAdvancedEpisodeId = nil
+                        self.failedAutoAdvanceEpisodeId = next.id
                         self.status = .ended
+                        self.showPlayerToast(L10n.string("player_next_episode_failed", fallback: "Couldn't start the next episode"))
                     }
                     self.cancelStartupBenchmark(token: startupToken)
                     return
@@ -3485,6 +3808,7 @@ class PlayerViewModel: ObservableObject {
         if let episode {
             currentEpisodeVideo = episode
             nextEpisode = resolvedNextEpisode(after: episode, in: seriesEpisodes)
+            refreshAnimeFillerEpisodesIfNeeded()
             isAutoPlayCancelled = false
             fetchExternalSubtitles(
                 contentId: meta.canonicalEpisodeStreamId(for: episode),
@@ -3508,7 +3832,7 @@ class PlayerViewModel: ObservableObject {
             )
         }
         clearNextEpisodeCard()
-        cancelPreResolvedNextEpisode()
+        cancelPreResolvedNextEpisode(preservingPrewarmFor: prepared.url)
         isReloadingStream = false
         isSwitchingSource = false
         showControls = false
@@ -3527,6 +3851,9 @@ class PlayerViewModel: ObservableObject {
         startLoadWatchdog()
     }
 
+    private static let expiredStreamErrorMessage = "This stream link has expired. Go back and start it again to load a fresh stream."
+    private static let prematureStartupEndErrorMessage = "The stream ended before playback started."
+
     /// Silently recovers from an expired link / dead source: fetches another
     /// stream for the current title (excluding URLs already tried) and reloads
     /// at the last known position.
@@ -3541,12 +3868,13 @@ class PlayerViewModel: ObservableObject {
             LastPlaybackStreamStore.remove(metaId: meta.id, season: numbers?.season, episode: numbers?.episode)
         }
         attemptFailover(
-            reason: "This stream link has expired. Go back and start it again to load a fresh stream.",
+            reason: Self.expiredStreamErrorMessage,
             toast: nil
         )
     }
 
     private func surfaceExpiredStreamError() {
+        cancelLoadWatchdog()
         isReloadingStream = false
         isFailingOver = false
         isSwitchingSource = false
@@ -3559,7 +3887,12 @@ class PlayerViewModel: ObservableObject {
         autoHiddenNextEpisodeCard = false
         nextEpisodeAutoHideDeadline = nil
         nextEpisodeAutoPlayDeadline = nil
-        status = .error("This stream link has expired. Go back and start it again to load a fresh stream.")
+        status = .error(Self.expiredStreamErrorMessage)
+    }
+
+    private func cancelLoadWatchdog() {
+        loadWatchdogTask?.cancel()
+        loadWatchdogTask = nil
     }
 
     // MARK: Load timeout watchdog
@@ -3577,10 +3910,8 @@ class PlayerViewModel: ObservableObject {
     private func startLoadWatchdog() {
         loadWatchdogTask?.cancel()
         loadWatchdogTask = nil
-        // 2.3 T7: the glass live player's 15 s open wait (`startLiveTVGlassWatch`) replaces this watchdog.
-        guard !isLiveTVGlassPlayer else { return }
         guard !isStandalonePlaybackSession,
-              reloadCurrentStream != nil || isLiveStream || activeMeta?.isSports == true,
+              reloadCurrentStream != nil || isLiveStream,
               sessionCoordinator.lastLoadError == nil else { return }
         currentLoadStarted = false
         let targetURL = activeStreamURL
@@ -3599,7 +3930,8 @@ class PlayerViewModel: ObservableObject {
         }
         loadWatchdogTask = Task { [weak self] in
             @MainActor func isStillPending(_ vm: PlayerViewModel) -> Bool {
-                !Task.isCancelled
+                if case .error = vm.status { return false }
+                return !Task.isCancelled
                     && vm.sessionCoordinator.loadGeneration == targetGeneration
                     && vm.sessionCoordinator.lastLoadError == nil
                     && !vm.currentLoadStarted
@@ -3648,7 +3980,7 @@ class PlayerViewModel: ObservableObject {
                 self.status = .error("The stream did not start within \(elapsedTimeout) seconds.")
                 return
             }
-            if (self.isLiveStream || self.activeMeta?.isSports == true),
+            if self.isLiveStream,
                self.sessionCoordinator.requestLiveStartupFallback(generation: targetGeneration) {
                 self.activeEngineKind = self.sessionCoordinator.activeBackend
                 self.currentLoadStarted = false
@@ -3772,12 +4104,8 @@ class PlayerViewModel: ObservableObject {
         ) {
             return
         }
-        // 2.3 T8: glass live never rotates silently; its open-error handler owns the error (nil context = switch off).
-        if isLiveTVGlassPlayer {
-            handleLiveTVGlassOpenError(reason)
-            return
-        }
         guard !isStandalonePlaybackSession else {
+            cancelLoadWatchdog()
             isReloadingStream = false
             isFailingOver = false
             isSwitchingSource = false
@@ -3786,10 +4114,12 @@ class PlayerViewModel: ObservableObject {
         }
         cancelPendingAdvanceResolution()
         guard let reloadCurrentStream else {
+            cancelLoadWatchdog()
             status = .error(reason)
             return
         }
         guard reloadAttempts < Self.maxReloadAttempts else {
+            cancelLoadWatchdog()
             isReloadingStream = false
             isFailingOver = false
             isSwitchingSource = false
@@ -3836,7 +4166,8 @@ class PlayerViewModel: ObservableObject {
         // Prefer the last stable position from genuine playback; if the stream failed/expired
         // before stable playback, keep the initial resume target or fall back to store.
         let stableCurrent = (lastStablePlaybackTime?.current).flatMap { $0 > 0 ? $0 : nil }
-        let liveCurrent = (time.current > 5 && !loadedStreamLooksLikeReplacement()) ? time.current : nil
+        let liveDuration = time.duration > 0 ? time.duration : Double(engine.durationMs) / 1000.0
+        let liveCurrent = (time.current > 5 && !loadedStreamLooksLikeReplacement(loadedDuration: liveDuration)) ? time.current : nil
         let resume = stableCurrent
             ?? liveCurrent
             ?? pendingResumeSeconds
@@ -3867,6 +4198,7 @@ class PlayerViewModel: ObservableObject {
                 return
             }
             guard let prepared = result else {
+                self.cancelLoadWatchdog()
                 self.cancelStartupBenchmark(token: startupToken)
                 self.isFailingOver = false
                 self.isReloadingStream = false
@@ -3972,7 +4304,10 @@ class PlayerViewModel: ObservableObject {
 
     private func updatePlaybackDebugHUD(from controller: PlaybackEngineControlling, force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        let backendChanged = playbackDebugHUDBackend != activeEngineKind
+        let enabled = ProfileSettings.current.bool(forKey: SettingsKey.playbackDebug)
+        // The backend is recorded only once the HUD has shown for it, so with the HUD off it
+        // always reads as changed: that skipped the cadence and ran this on every 4 Hz tick.
+        let backendChanged = enabled && playbackDebugHUDBackend != activeEngineKind
         // One 1s cadence drives both the always-on speed sampler and the visible HUD, so the graph
         // holds the last 5 minutes of real samples whether or not the overlay is open.
         if !force && !backendChanged {
@@ -3982,9 +4317,11 @@ class PlayerViewModel: ObservableObject {
         }
         lastPlaybackDebugHUDRefreshUptime = now
 
-        let enabled = ProfileSettings.current.bool(forKey: SettingsKey.playbackDebug)
         let wasEnabled = isPlaybackDebugEnabled
-        isPlaybackDebugEnabled = enabled
+        // A published value announces a change on every set; this one invalidated the whole
+        // player view, 20 to 30 ms of SwiftUI work on an Apple TV's efficiency cores, longer
+        // than a refresh, so the subtitle signs skipped refreshes.
+        if isPlaybackDebugEnabled != enabled { isPlaybackDebugEnabled = enabled }
 
         var info = controller.playbackDebugInfo
         enrichDebugInfoWithSource(&info)
@@ -4269,6 +4606,12 @@ class PlayerViewModel: ObservableObject {
         isAwaitingStreamStart = awaiting
     }
 
+    /// A seek while playing leaves the engine loading and not playing until it lands. That is
+    /// not a pause: it would show the paused controls and save a pause to Trakt.
+    nonisolated static func keepsPlayingThroughSeek(isLoading: Bool, previous: PlayerStatus) -> Bool {
+        isLoading && previous == .playing
+    }
+
     static func scenePlaybackPollTransition(
         from previous: PlayerStatus,
         to latest: PlayerStatus,
@@ -4374,11 +4717,6 @@ class PlayerViewModel: ObservableObject {
                 && !c.isPlayerEnded
                 && hasPresentedCurrentLoad
             guard recoveredPlayback, c.currentErrorMessage.isEmpty else {
-                // 2.3 T8: glass live: the open-error handler (once per load) instead of the failover's side effects.
-                if isLiveTVGlassPlayer {
-                    handleLiveTVGlassOpenError(sessionCoordinator.lastLoadError ?? startupError)
-                    return
-                }
                 let isEngineUnavailable = startupError.contains("unavailable on this device") || startupError.contains("AetherEngine is unavailable")
                 if !isEngineUnavailable,
                    !isStandalonePlaybackSession,
@@ -4417,12 +4755,18 @@ class PlayerViewModel: ObservableObject {
         UsenetEngineManager.shared.reportDuration(rawDuration, playbackURL: activeStreamURL)
 
         // An unavailable duration is unknown, not evidence of a live stream.
-        // Keep recognized channel/source hints, including a URL resolved after load.
+        // Keep recognized channel/source hints, including a URL resolved after load,
+        // unless AetherEngine proved on initial join that the playlist is finished VOD.
         if let activeMeta {
             let sourceIsLive = Self.isLiveStream(
                 meta: activeMeta, url: activeStreamURL.flatMap(URL.init(string:))
             )
-            if sourceIsLive {
+            if c.isConfirmedVODPlaylist,
+               !Self.isExplicitLiveChannel(meta: activeMeta),
+               c.durationMs > 0,
+               c.hasCoherentTimeSample {
+                if isLiveStream { isLiveStream = false }
+            } else if sourceIsLive {
                 if !isLiveStream { isLiveStream = true }
             } else if isLiveStream, c.durationMs > 0, c.hasCoherentTimeSample {
                 isLiveStream = false
@@ -4436,7 +4780,25 @@ class PlayerViewModel: ObservableObject {
                 >= Self.explicitSeekSettleWindow
             return !seekConfirmed && !protectionExpired
         }()
-        let isReplacementSlate = !isStandalonePlaybackSession && !isLiveStream && loadedStreamLooksLikeReplacement()
+        let hasDispatchedCurrentLoad = sessionCoordinator.hasDispatchedCurrentLoad(
+            generation: sampledLoadGeneration
+        )
+        let canInspectLoadedDuration = hasDispatchedCurrentLoad
+            && !isAdvanceInFlight
+            && pendingAdvanceResolutionGeneration == nil
+            && !isFailingOver
+            && !isReloadingStream
+            && !isSwitchingSource
+            && !c.isPlayerLoading
+            && c.hasCoherentTimeSample
+        let replacementCandidateDuration: Double = {
+            if time.duration > 0 { return time.duration }
+            if canInspectLoadedDuration, rawDuration > 0 { return rawDuration }
+            return 0
+        }()
+        let isReplacementSlate = !isStandalonePlaybackSession
+            && !isLiveStream
+            && loadedStreamLooksLikeReplacement(loadedDuration: replacementCandidateDuration)
         if !isLiveStream,
            hasPresentedCurrentLoad,
            c.hasCoherentTimeSample,
@@ -4606,11 +4968,6 @@ class PlayerViewModel: ObservableObject {
                 status = .error(c.currentErrorMessage)
                 return
             }
-            // 2.3 T8: glass live: the open-error handler (once per load) instead of the failover's side effects.
-            if isLiveTVGlassPlayer {
-                handleLiveTVGlassOpenError(c.currentErrorMessage)
-                return
-            }
             if let url = activeStreamURL { failedStreamURLs.insert(url) }
             if let meta = activeMeta {
                 let numbers = resolvedEpisodeNumbers
@@ -4664,7 +5021,8 @@ class PlayerViewModel: ObservableObject {
 
         let positionAdvanced = c.hasCoherentTimeSample
             && noteLoadPosition(latestTime.current, generation: sampledLoadGeneration)
-        let isPresentingFrames = sessionCoordinator.hasDispatchedCurrentLoad(generation: sampledLoadGeneration)
+        let isPresentingFrames = !isReplacementSlate
+            && hasDispatchedCurrentLoad
             && (hasPresentedCurrentLoad || c.isPlayerPlaying || hasRenderedFirstFrame || time.current > 0.5)
             && (c.hasFirstFrameReadyForDisplay || (c.isPlayerPlaying && !c.isPlayerLoading && positionAdvanced
                 && (c.videoFrameSize != .zero || c.durationMs > 0)))
@@ -4686,14 +5044,26 @@ class PlayerViewModel: ObservableObject {
         }
         tryPresentContentWarningsIfReady()
 
+        let isPrematureStartupEnd = hasDispatchedCurrentLoad
+            && !isLiveStream
+            && !hasRenderedFirstFrame
+            && !hasProducedMidFilePosition
+            && !hasPresentedCurrentLoad
+            && !c.hasFirstFrameReadyForDisplay
+            && !isAdvanceInFlight
+            && pendingAdvanceResolutionGeneration == nil
+            && !isFailingOver
+            && !isReloadingStream
+            && !isSwitchingSource
+            && !c.isPlayerLoading
+            && c.isPlayerEnded
+            && !confirmedTrailerEnd
+        let canFailoverDuringStartup = !isStandalonePlaybackSession
+            && reloadCurrentStream != nil
+            && reloadAttempts < Self.maxReloadAttempts
+
         let engineStatus: PlayerStatus
-        if liveTVGlassErrorScreen != nil
-            || (isLiveTVGlassPlayer && aetherController?.liveReleasedForBackground == true) {
-            // 2.3 T7: under a glass error screen (the give-up stopped the engine) nothing maps to paused or ended,
-            // so no pause overlay or close; nil with the switch off.
-            // 2.3 T10: the same for the stream stopped for the background (idle engine) until the return reopens it.
-            engineStatus = .buffering
-        } else if isFailingOver || isReloadingStream || isSwitchingSource {
+        if isFailingOver || isReloadingStream || isSwitchingSource {
             engineStatus = .buffering
         } else if !c.currentErrorMessage.isEmpty, !isRecoverableAetherLoading, !skipRenderedStartupResyncError {
             let isEngineUnavailable = c.currentErrorMessage.contains("unavailable on this device") || c.currentErrorMessage.contains("AetherEngine is unavailable")
@@ -4702,14 +5072,10 @@ class PlayerViewModel: ObservableObject {
             } else {
                 engineStatus = .error(c.currentErrorMessage)
             }
-        } else if isLiveTVGlassPlayer && c.isPlayerEnded {
-            // 2.3 T7: a glass live end is a provider close, never the end of the player (Android
-            // `onLiveStreamEnded`): it reads as buffering and the end handler runs once per load.
-            engineStatus = .buffering
-            if liveTVGlassEndHandledGeneration != sampledLoadGeneration {
-                liveTVGlassEndHandledGeneration = sampledLoadGeneration
-                handleLiveTVGlassStreamEnded()
-            }
+        } else if isReplacementSlate && canInspectLoadedDuration {
+            engineStatus = canFailoverDuringStartup ? .buffering : .error(Self.expiredStreamErrorMessage)
+        } else if isPrematureStartupEnd {
+            engineStatus = canFailoverDuringStartup ? .buffering : .error(Self.prematureStartupEndErrorMessage)
         } else if c.isPlayerEnded || confirmedTrailerEnd {
             engineStatus = .ended
         } else if c.isPlayerLoading && !c.isPlayerPlaying && !c.hasFirstFrameReadyForDisplay {
@@ -4724,10 +5090,7 @@ class PlayerViewModel: ObservableObject {
             }
         } else if c.isPlayerPlaying {
             engineStatus = .playing
-        } else if isLiveTVGlassPlayer, aetherController?.liveTVGlassStandsStillByItself() == true {
-            // 2.4 T92: the player stopped by itself in a quiet source, or is changing its item: a stall like any other,
-            // not a pause, so no bar; the stall watch reopens the channel when it lasts.
-            // 2.4 T100: its seek back to the place it held, after the item change, too.
+        } else if Self.keepsPlayingThroughSeek(isLoading: c.isPlayerLoading, previous: previousStatus) {
             engineStatus = .playing
         } else {
             engineStatus = .paused
@@ -4736,12 +5099,12 @@ class PlayerViewModel: ObservableObject {
         // engine status so the mapping below can't hide the start.
         // A frame or a moving position only: "playing" and a resume's start position both
         // come before the first frame (`loadStartPositionSample`).
-        let engineHasStarted = Self.loadHasStarted(
+        let engineHasStarted = !isReplacementSlate && Self.loadHasStarted(
             firstFrameReady: c.hasFirstFrameReadyForDisplay,
             renderedFirstFrame: hasRenderedFirstFrame,
             positionAdvanced: positionAdvanced,
             pausedWithDuration: engineStatus == .paused && time.duration > 0 && !c.isPlayerLoading)
-        if sessionCoordinator.hasDispatchedCurrentLoad(generation: sampledLoadGeneration)
+        if hasDispatchedCurrentLoad
             && (hasPresentedCurrentLoad || hasRenderedFirstFrame || engineStatus == .playing || time.current > 0.5)
             && engineHasStarted {
             if isAwaitingStreamStart { isAwaitingStreamStart = false }
@@ -4754,9 +5117,7 @@ class PlayerViewModel: ObservableObject {
         // really starts, so a source/episode switch shows the spinner over the
         // black frame instead of parked transport controls.
         let isStartingPlayback = engineStatus == .paused || engineStatus == .playing
-        let isAwaitingCurrentLoadDispatch = !sessionCoordinator.hasDispatchedCurrentLoad(
-            generation: sampledLoadGeneration
-        )
+        let isAwaitingCurrentLoadDispatch = !hasDispatchedCurrentLoad
         let isAwaitingAetherPresentation = sampledEngineKind == .aether && !hasPresentedCurrentLoad && !hasRenderedFirstFrame
         let latestStatus = (isAwaitingStreamStart
             && !hasRenderedFirstFrame
@@ -4809,6 +5170,7 @@ class PlayerViewModel: ObservableObject {
         }
 
         updatePlaybackDebugHUD(from: c)
+        updateWatchSessionProgress()
         if showScenePanel {
             let scenePlaybackInfo = buildScenePlaybackInfo()
             if sceneViewModel.playbackInfo != scenePlaybackInfo {
@@ -4827,18 +5189,35 @@ class PlayerViewModel: ObservableObject {
 
         // An expired stream link is often answered with a short "slate" clip
         // (e.g. ElfHosted's "Link expired" video) that decodes cleanly, so it
-        // never trips the mpv-error guard. Bail before any Continue Watching
-        // write/clear so it can't overwrite or delete the real resume point.
-        // While a next-episode advance is resolving/loading, ignore the old
-        // stream's transient ended/loading state so nothing flickers or re-fires.
-        if isAdvanceInFlight || isAwaitingStreamStart { return }
+        // never trips the mpv-error guard. Detect replacement slates and
+        // premature startup EOF before `isAwaitingStreamStart` returns early,
+        // because seeking past a short slate's duration reaches `.ended` with
+        // no rendered frame and would otherwise never clear `isAwaitingStreamStart`.
+        if isAdvanceInFlight { return }
 
         if !isStandalonePlaybackSession,
-           detectReplacementStream(c) { return }
+           hasDispatchedCurrentLoad,
+           detectReplacementStream(c, loadedDuration: replacementCandidateDuration) { return }
+
+        if isPrematureStartupEnd {
+            if let url = activeStreamURL { failedStreamURLs.insert(url) }
+            if !isStandalonePlaybackSession, let meta = activeMeta {
+                let numbers = resolvedEpisodeNumbers
+                LastPlaybackStreamStore.remove(metaId: meta.id, season: numbers?.season, episode: numbers?.episode, meta: meta)
+            }
+            attemptFailover(
+                reason: Self.prematureStartupEndErrorMessage,
+                toast: nil
+            )
+            return
+        }
+
+        if isAwaitingStreamStart { return }
 
         addPendingExternalSubtitlesIfNeeded()
         if !isLiveStream {
             applyPendingResumeIfNeeded()
+            openingSoundTick()
             updateSkipIntervalState()
             let isCoherentCompletionSample = isTrackablePlayback
                 && c.hasCoherentTimeSample
@@ -4905,8 +5284,15 @@ class PlayerViewModel: ObservableObject {
                         )
                     }
                 }
-                if autoPlayNextEnabled && !isAutoPlayCancelled {
-                    advance()
+                if autoPlayNextEnabled && !isAutoPlayCancelled,
+                   failedAutoAdvanceEpisodeId != nextEpisode?.id {
+                    if shouldInterceptAutoAdvanceForStillWatching() {
+                        presentStillWatchingPrompt()
+                        return
+                    }
+                    if advance() {
+                        consecutiveAutoPlayCount += 1
+                    }
                     return
                 }
             }
@@ -4975,9 +5361,11 @@ class PlayerViewModel: ObservableObject {
         }
 
         let latestChapters = c.chapters
-        if !PlaybackChapters.isSameList(chapters, latestChapters) {
+        // The next episode can have the very same chapters.
+        if !PlaybackChapters.isSameList(chapters, latestChapters) || (needsChapterSkipIntervals && !c.isPlayerLoading) {
+            needsChapterSkipIntervals = false
             chapters = latestChapters
-            chapterSkipIntervals = PlaybackChapters.skipIntervals(from: latestChapters)
+            chapterSkipIntervals = PlaybackChapters.skipIntervals(from: latestChapters, isEpisode: activeEpisodeNumbers != nil)
         }
         autoStartChapterThumbnailsIfReady()
 
@@ -4991,7 +5379,8 @@ class PlayerViewModel: ObservableObject {
                 id: "\(track.id)",
                 name: title,
                 language: track.lang,
-                isSelected: track.selected,
+                isSelected: !isPrimaryGeneratedSubtitleSelected && track.selected,
+                isSecondarySelected: !isSecondaryGeneratedSubtitleSelected && track.secondarySelected,
                 externalFilename: track.externalFilename,
                 isForced: track.isForced || Self.isForcedSubtitleLabel(title),
                 isNativelyRenderedSubtitle: track.isNativelyRenderedSubtitle,
@@ -5002,15 +5391,29 @@ class PlayerViewModel: ObservableObject {
             subs, copies: subtitleAutoSyncCopies, originals: subtitleAutoSyncOriginals)
         if let selectedURL = pendingSelectedExternalSubtitleURL,
            let selectedTrack = subs.first(where: { $0.externalFilename == selectedURL }) {
-            subs = subs.map { var t = $0; t.isSelected = (t.id == selectedTrack.id); return t }
+            subs = subs.map { var t = $0; t.isSelected = !isPrimaryGeneratedSubtitleSelected && (t.id == selectedTrack.id); return t }
             pendingSelectedExternalSubtitleURL = nil
-            if let id = Int(selectedTrack.id) {
+            if !isPrimaryGeneratedSubtitleSelected, let id = Int(selectedTrack.id) {
                 c.selectSubtitle(id)
             }
         }
-        let anySelected = subs.contains { $0.isSelected } || pendingSelectedExternalSubtitleURL != nil
+        if let secondaryURL = pendingSelectedSecondaryExternalSubtitleURL,
+           let secondaryTrack = subs.first(where: { $0.externalFilename == secondaryURL }) {
+            subs = subs.map { var t = $0; t.isSecondarySelected = !isSecondaryGeneratedSubtitleSelected && (t.id == secondaryTrack.id); return t }
+            pendingSelectedSecondaryExternalSubtitleURL = nil
+            if !isSecondaryGeneratedSubtitleSelected, let id = Int(secondaryTrack.id) {
+                c.selectSecondarySubtitle(id)
+            }
+        }
+        let anySelected = isPrimaryGeneratedSubtitleSelected
+            || subs.contains { $0.isSelected }
+            || pendingSelectedExternalSubtitleURL != nil
+        let anySecondarySelected = isSecondaryGeneratedSubtitleSelected
+            || subs.contains { $0.isSecondarySelected }
+            || pendingSelectedSecondaryExternalSubtitleURL != nil
         subs.insert(SubtitleTrack(id: "off", name: "Off", language: "",
-                                  isSelected: !anySelected), at: 0)
+                                  isSelected: !anySelected,
+                                  isSecondarySelected: !anySecondarySelected), at: 0)
         if subtitles != subs { subtitles = subs }
 
         let latestDiscTitles = c.discTitles
@@ -5156,8 +5559,7 @@ class PlayerViewModel: ObservableObject {
     /// Inert snapshot for hosting the current in-player title. It never refreshes, seeks, resumes,
     /// or resolves a source, and its stamp prevents an asynchronous create from adopting a new load.
     func watchPartyRoomCreationSnapshot() throws -> WatchPartyRoomCreationSnapshot {
-        // 2.4 T14 (R1-1): an untracked recording (Dispatcharr Admin header) never makes a Watch Party room.
-        guard !didShutdown, hasLoaded, !isStandalonePlaybackSession, !isUntrackedPlaybackSession, !isLiveStream,
+        guard !didShutdown, hasLoaded, !isStandalonePlaybackSession, !isLiveStream,
               let meta = activeMeta, let sourceURL = activeStreamURL else {
             throw WatchPartyRoomCreationError.unsupportedMedia
         }
@@ -5227,11 +5629,6 @@ class PlayerViewModel: ObservableObject {
     /// This never sends anything, and never reads a discovery URL in place of the resolved URL.
     /// Local torrent/loopback and sources with unavailable response headers remain unsupported.
     func watchPartyShareableStream(for roomMedia: WatchPartyMedia) throws -> WatchPartyStream {
-        // 2.4 T14 (R1-1): a recording carries the Dispatcharr Admin header; never shareable, whatever else it shows.
-        guard !isUntrackedPlaybackSession,
-              !(activeMeta?.id.lowercased().hasPrefix("dvr:recording:") ?? false) else {
-            throw WatchPartyStreamError.unsupportedSource
-        }
         let snapshot = try watchPartyRoomCreationSnapshot()
         guard snapshot.media.key == roomMedia.key,
               let sourceURL = URL(string: snapshot.sourceURL),
@@ -5258,7 +5655,7 @@ class PlayerViewModel: ObservableObject {
     /// Compare load/media/source identity separately so a new local transport intent can refresh
     /// the snapshot without accidentally adopting another source or episode.
     func isSameWatchPartyRoomCreationPlayback(_ snapshot: WatchPartyRoomCreationSnapshot) -> Bool {
-        guard !didShutdown, hasLoaded, !isStandalonePlaybackSession, !isUntrackedPlaybackSession, !isLiveStream,
+        guard !didShutdown, hasLoaded, !isStandalonePlaybackSession, !isLiveStream,
               let meta = activeMeta,
               activeStreamURL == snapshot.sourceURL,
               activeSourceID == snapshot.sourceID,
@@ -5556,38 +5953,6 @@ class PlayerViewModel: ObservableObject {
         shutdown(preservingPictureInPicture: true)
     }
 
-    /// 2.4 T20 (R3-3): the coordinator replaced or dropped its Aether controller (`retryLastLoad`, MPV fallback). A
-    /// recording's renewal follows the new engine with its current headers; with no engine it stops listening but is
-    /// kept, so the engine a retry brings next gets one again. Does nothing when no renewal exists.
-    private func rebindLiveTVGlassRecordingAuthRenewal(to engine: AetherEngine?) {
-        guard let renewal = liveTVGlassRecordingAuthRenewal,
-              renewal.engineIdentity != engine.map(ObjectIdentifier.init) || engine == nil
-        else { return }
-        guard engine != nil else {
-            renewal.cancel()
-            if sessionCoordinator.activeBackend == .mpv {
-                PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlassDvr", message: "recording on MPV: no auth renewal")
-            }
-            return
-        }
-        liveTVGlassRecordingAuthRenewal = renewal.rebound(to: engine)
-    }
-
-    /// 2.4 T22 (R4-1): the player leaves the screen while PiP plays (`PlayerView` `onDisappear`, the only place that
-    /// sees PiP entry; `shutdown` is skipped then). This view model is the `PlayerView`'s `@StateObject` and is
-    /// released after it, so a recording's renewal moves to the parked slot, which keeps it alive while PiP plays; the
-    /// restore's load adopts it (`takeParked`). When PiP holds another session, this view model's renewal is cancelled.
-    /// Does nothing when no renewal exists (every session but a glass DVR recording).
-    func parkRecordingAuthRenewalForPictureInPicture() {
-        guard let renewal = liveTVGlassRecordingAuthRenewal else { return }
-        liveTVGlassRecordingAuthRenewal = nil
-        if PictureInPictureManager.shared.activeCoordinator === sessionCoordinator {
-            LiveTVGlassRecordingAuthRenewal.park(renewal)
-        } else {
-            renewal.cancel()
-        }
-    }
-
     private func shutdown(preservingPictureInPicture: Bool) {
         guard !didShutdown else { return }
         if preservingPictureInPicture && PictureInPictureManager.shared.isPictureInPictureActive {
@@ -5597,26 +5962,19 @@ class PlayerViewModel: ObservableObject {
             controlsHideTimer?.invalidate()
             controlsHideTimer = nil
             cancelPauseOverlaySchedule()
-            parkRecordingAuthRenewalForPictureInPicture() // 2.4 T20 (R3-1); the PlayerView's onDisappear parks first
             return
         }
         trackingAddonReporter.stop(timingFor: trackingAddonItem, currentTime: time.current, duration: time.duration)
+        watchSessionRecorder.flush()
         PlexPlaybackSync.shared.report(.stopped, url: activeStreamURL, currentTime: time.current, duration: time.duration)
         rememberManualSourceIfReady(refreshTimestamp: true)
         detachWatchPartyPlayerBridge()
         cancelPendingAdvanceResolution()
         didShutdown = true
-        liveTVGlassRecordingAuthRenewal?.cancel() // 2.4 T19 (R2-2)
-        liveTVGlassRecordingAuthRenewal = nil
+        resetOpeningSound()
         resetAudioSync()
-        contentWarningsGeneration &+= 1
-        contentWarningsTask?.cancel()
-        contentWarningsTask = nil
-        contentWarningsIdentity = nil
-        contentWarningsCandidateSignature = nil
-        contentWarnings = []
-        showContentWarnings = false
-        didPresentContentWarningsForIdentity = false
+        resetGeneratedSubtitles()
+        resetContentWarningsState()
         PlaybackTimelineRecorder.record(.playbackStopRequested, engine: activeEngineKind)
         pollTimer?.invalidate()
         pollTimer = nil
@@ -5661,12 +6019,13 @@ class PlayerViewModel: ObservableObject {
         trickplayResolveTask = nil
         subtitleFetchTask?.cancel()
         subtitleFetchTask = nil
+        metadataEnrichmentTask?.cancel()
+        metadataEnrichmentTask = nil
         isLoadingExternalSubtitles = false
         skipIntervalLoadTask?.cancel()
         skipIntervalLoadTask = nil
         liveZapTask?.cancel()
         liveZapTask = nil
-        stopLiveTVGlassRecovery() // 2.3 T7: the stall watch and a stream-end wait
         liveZapBannerHideTask?.cancel()
         liveZapBannerHideTask = nil
         liveZapBannerChannel = nil
@@ -5689,12 +6048,6 @@ class PlayerViewModel: ObservableObject {
         }
         saveProgress(force: true, eventAction: .pause)
         isAwaitingStreamStart = false
-        // 2.3 T24 (R4-3): the glass player's engine stopped here (not handed back): the preview's next open waits.
-        // 2.4 T35 (R7-1): noted before the teardown below (was after it), so the cancel's completion cannot clear the
-        // marks first; the flags and `liveTVGlassActiveURL` are the same here.
-        if isLiveTVGlassPlayer, !didHandBackLivePreview, !didHandOffToMultiview {
-            LiveTVGlassStreamSettle.noteStop(reason: "player-close", url: liveTVGlassActiveURL)
-        }
         if didHandBackLivePreview {
             // The running AetherEngine has been handed back to IPTVLiveView's inline preview.
             // Release all non-Aether coordinator/PiP resources without stopping that engine.
@@ -5728,7 +6081,6 @@ class PlayerViewModel: ObservableObject {
         if isLiveStream, IPTVLivePlaybackBridge.shared.isActive, !didHandOffToMultiview {
             IPTVLivePlaybackBridge.shared.clear()
         }
-        if let liveTVGlass { LiveTVGlassPlayerSession.shared.end(token: liveTVGlass.token) } // 2.3 T1
         pausedForPostPlayTrailer = false
         postPlayController.stop()
         sceneCoordinator.resetSession()
@@ -5850,17 +6202,18 @@ class PlayerViewModel: ObservableObject {
     func togglePlayPause() {
         recordWatchPartyTransportIntent()
         if isScrubbing {
+            transportTrace("source=PlayerViewModel.toggle outcome=scrub-commit-and-play")
             commitScrub(andPlay: true)
             return
         }
         if watchPartyPlayerBridge != nil {
             // The transport may have changed since the last 250 ms sample (rapid remote taps).
+            transportTrace("source=PlayerViewModel.toggle outcome=watch-party-route")
             _ = routeWatchPartyControl(engine.isTransportPlaying ? .pause : .play)
             return
         }
-        // 2.4 T92: while the player stands still by itself the viewer still sees a playing channel: the key pauses it.
-        let stoppedByItself = isLiveTVGlassPlayer && aetherController?.liveTVGlassStandsStillByItself() == true
-        let dir = PlaybackToggleDirection(isTransportPlaying: engine.isTransportPlaying || stoppedByItself)
+        let dir = PlaybackToggleDirection(isTransportPlaying: engine.isTransportPlaying)
+        transportTrace("source=PlayerViewModel.toggle outcome=normal direction=\(dir)")
         screensaverDebugLog("[ScreensaverDebug][PlayerVM] togglePlayPause() called: isTransportPlaying=\(engine.isTransportPlaying), direction=\(dir), status=\(status), time=\(time.current)")
         switch dir {
         case .pause: pause()
@@ -6095,6 +6448,7 @@ class PlayerViewModel: ObservableObject {
         if showScenePanel {
             sceneCoordinator.handleSeek()
         }
+        handleSeekForGeneratedSubtitles(to: target, previous: previous)
         // A committed seek is explicit user intent and is a safer forced-save
         // checkpoint than the pre-seek sample. Without this, leaving while the
         // backend was settling wrote the old Trakt position back (for example,
@@ -6139,6 +6493,14 @@ class PlayerViewModel: ObservableObject {
         skipInterval(interval)
     }
 
+    /// Back to its start, with the button to skip it.
+    func watchInterval(_ interval: SkipInterval) {
+        watchedIntervalIds.insert(interval.id)
+        dismissedSkipIntervalIds.remove(interval.id)
+        if autoHiddenSkipIntervalId == interval.id { autoHiddenSkipIntervalId = nil }
+        seek(to: max(interval.startTime, 0))
+    }
+
     func skipInterval(_ interval: SkipInterval) {
         if interval.isPostCredits { return }
         autoSkippedIntervalIds.insert(interval.id)
@@ -6151,12 +6513,20 @@ class PlayerViewModel: ObservableObject {
         }
         activeSkipTargetsPostCredits = false
         let postCredits = interval.followingPostCreditsScene(intervals: effectiveSkipIntervals, duration: time.duration)
-        let skipsToEnd = interval.isEnding && postCredits == nil
-        // With auto-play on, skipping the ending is playing the next episode:
+        let skipsToEnd = (interval.isEnding && postCredits == nil) || (interval.isPreview && interval.reachesEnd(of: time.duration))
+        // With auto-play on, skipping the ending (or the preview after it) is playing the next episode:
         // start it directly instead of seeking to the end of the file.
-        if skipsToEnd, autoPlayNextEnabled, !isAutoPlayCancelled, advance() {
-            showControls = false
-            return
+        if skipsToEnd, autoPlayNextEnabled, !isAutoPlayCancelled,
+           failedAutoAdvanceEpisodeId != nextEpisode?.id {
+            if shouldInterceptAutoAdvanceForStillWatching() {
+                presentStillWatchingPrompt()
+                return
+            }
+            if advance() {
+                consecutiveAutoPlayCount += 1
+                showControls = false
+                return
+            }
         }
         if skipsToEnd {
             postPlayController.showImmediately()
@@ -6167,7 +6537,7 @@ class PlayerViewModel: ObservableObject {
         // credits and IntroDB outros do) or a hair past it, and a seek at or
         // beyond the end restarts some engines from the beginning. Half a
         // second was not enough for an ending, so it stops 3 s short.
-        let endMargin = interval.isEnding ? 3.0 : 0.5
+        let endMargin = skipsToEnd || interval.isEnding ? 3.0 : 0.5
         let lastSafePosition = time.duration > endMargin ? time.duration - endMargin : Double.infinity
         seek(to: min(targetTime + 0.25, max(lastSafePosition, interval.startTime)), exact: true)
         if wasPlaying {
@@ -6845,6 +7215,9 @@ class PlayerViewModel: ObservableObject {
         clock.scrubTarget = nil
         touchIntent = .undecided
         touchBeganWhileStatus = nil
+        touchStartedInScrubMode = false
+        touchStartedOnVerticalEdge = false
+        scrubEnteredViaTouchAt = nil
         scrubLastDx = 0
         scrubEngagedThisStroke = false
     }
@@ -6955,16 +7328,70 @@ class PlayerViewModel: ObservableObject {
 
     // MARK: Trackpad input
 
+    func remotePressBegan(_ pressType: UIPress.PressType) {
+        activeRemotePressTypes.insert(pressType)
+        lastRemotePressAt = Date()
+
+        if pressType == .upArrow {
+            if isScrubbing,
+               !touchStartedInScrubMode,
+               let enteredAt = scrubEnteredViaTouchAt,
+               Date().timeIntervalSince(enteredAt) < Self.accidentalScrubCancelWindowSeconds {
+                // Cancel an accidental same-click scrub before Up navigation reads `isScrubbing`.
+                let hadPauseOverlay = showPauseOverlay
+                resetScrubSession()
+                if !hadPauseOverlay {
+                    showControls = true
+                    isTimelineFocused = true
+                }
+            }
+            suppressMoveUntil = .distantPast
+            if !isScrubbing {
+                touchIntent = .pressSuppressed
+            }
+        } else if !isScrubbing, touchIntent == .undecided || touchIntent == .upwardFocus {
+            touchIntent = .pressSuppressed
+        }
+    }
+
+    func remotePressEnded(_ pressType: UIPress.PressType) {
+        activeRemotePressTypes.remove(pressType)
+        lastRemotePressAt = Date()
+    }
+
+    func resetRemotePressTracking() {
+        activeRemotePressTypes.removeAll()
+    }
+
+    func shouldPromoteUpFromTimelineOnTouchEnd(dx: CGFloat, dy: CGFloat) -> Bool {
+        guard showControls, isTimelineFocused, !isScrubbing, touchIntent != .pressSuppressed else {
+            return false
+        }
+        return touchIntent == .upwardFocus || (dy < -15 && abs(dy) > abs(dx))
+    }
+
     func remoteTouchBegan() {
         guard !isHoldingSeek, pendingSeekDelta == 0, !showScenePanel, !isSceneDetailVisible else { return }
         scrubLastDx = 0
         scrubEngagedThisStroke = false
         touchBeganWhileStatus = status
+        touchStartedInScrubMode = isScrubbing
+        touchStartedOnVerticalEdge = gcTouchDown && abs(gcTouchStartY) > 0.45 && abs(gcTouchStartY) > abs(gcTouchStartX)
         if isScrubbing {
+            scrubEnteredViaTouchAt = nil
             suppressMoveBriefly()
+            noteSwipeStarted()
+            touchIntent = .scrub
+            return
+        }
+        let hasActiveOrRecentPress = !activeRemotePressTypes.isEmpty
+            || Date().timeIntervalSince(lastRemotePressAt) < Self.remotePressClickGuardSeconds
+        if hasActiveOrRecentPress {
+            touchIntent = .pressSuppressed
+            return
         }
         noteSwipeStarted()
-        touchIntent = isScrubbing ? .scrub : .undecided
+        touchIntent = .undecided
     }
 
     func remoteTouchMoved(dx: CGFloat, dy: CGFloat) {
@@ -6978,9 +7405,16 @@ class PlayerViewModel: ObservableObject {
                 scrubEngagedThisStroke = true
             }
             scrubPanPoints(dx: dx)
+        case .upwardFocus, .pressSuppressed:
+            break
         case .consumed:
             suppressMoveBriefly()
         case .undecided:
+            if !activeRemotePressTypes.isEmpty
+                || Date().timeIntervalSince(lastRemotePressAt) < Self.remotePressClickGuardSeconds {
+                touchIntent = .pressSuppressed
+                return
+            }
             let adx = abs(dx), ady = abs(dy)
             guard max(adx, ady) >= 15 else { return }
             if ady > adx {
@@ -7004,21 +7438,30 @@ class PlayerViewModel: ObservableObject {
                     suppressMoveBriefly()
                     touchIntent = .consumed
                     revealControls()
+                } else {
+                    touchIntent = .upwardFocus
                 }
             } else {
-                suppressMoveBriefly()
                 // While playing: horizontal swipes are suppressed (no swipe seeking, only tap seek).
-                // While paused: enter scrub only when playback was already paused when the touch began.
+                // While paused: enter scrub only when playback was already paused when the touch began,
+                // and ignore small click/tap wobble or touches anchored on the top/bottom D-pad edge.
+                if status == .playing || touchBeganWhileStatus != .paused {
+                    suppressMoveBriefly()
+                    touchIntent = .consumed
+                    return
+                }
+                let minHorizontalDistance: CGFloat = touchStartedOnVerticalEdge ? 90 : 45
                 guard status == .paused,
-                      touchBeganWhileStatus == .paused,
-                      adx >= 35,
-                      adx > ady * 1.5 else {
-                    if status != .paused || touchBeganWhileStatus != .paused {
-                        touchIntent = .consumed
+                      adx >= minHorizontalDistance,
+                      adx > ady * 2.0 else {
+                    if !(showControls && isTimelineFocused) {
+                        suppressMoveBriefly()
                     }
                     return
                 }
+                suppressMoveBriefly()
                 beginScrub()
+                scrubEnteredViaTouchAt = Date()
                 touchIntent = .scrub
                 scrubEngagedThisStroke = true
                 scrubLastDx = dx
@@ -7028,9 +7471,18 @@ class PlayerViewModel: ObservableObject {
     }
 
     func remoteTouchEnded(dx: CGFloat, dy: CGFloat) {
+        defer {
+            touchStartedInScrubMode = false
+            touchStartedOnVerticalEdge = false
+            scrubEngagedThisStroke = false
+            touchBeganWhileStatus = nil
+            touchIntent = .undecided
+        }
         guard !isHoldingSeek, pendingSeekDelta == 0, !showScenePanel, !isSceneDetailVisible else { return }
         if touchIntent == .scrub {
             endScrubGesture()
+        } else if touchIntent == .upwardFocus || touchIntent == .pressSuppressed {
+            return
         } else if touchIntent == .consumed {
             suppressMoveBriefly(0.3)
         } else if max(abs(dx), abs(dy)) >= 15 {
@@ -7039,9 +7491,6 @@ class PlayerViewModel: ObservableObject {
                 suppressMoveBriefly(0.3)
             }
         }
-        scrubEngagedThisStroke = false
-        touchBeganWhileStatus = nil
-        touchIntent = .undecided
     }
 
     private func scrubPanPoints(dx: CGFloat) {
@@ -7163,9 +7612,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     var canSurfLiveChannelsFromRemote: Bool {
-        // 2.3 T1: the glass player's overlay owns channel changes (Android P/LiveOverlayState.kt:67-75).
-        guard !isLiveTVGlassPlayer else { return false }
-        return Self.canSurfLiveChannelsWithDirection(
+        Self.canSurfLiveChannelsWithDirection(
             canShowLiveChannelsPanel: canShowLiveChannelsPanel,
             liveChannelCount: IPTVLivePlaybackBridge.shared.channels.count,
             status: status,
@@ -7233,11 +7680,13 @@ class PlayerViewModel: ObservableObject {
                 gcTouchDown = true
                 gcTouchStartTime = Date()
                 gcTouchStartX = x
+                gcTouchStartY = y
                 gcPanFiredThisTouch = false
                 gcDidHandlePressAsSeek = false
             }
         } else if gcTouchDown {
             gcTouchDown = false
+            gcTouchStartY = 0
             let dur = Date().timeIntervalSince(gcTouchStartTime)
             let lastX = gcLastTouchX ?? gcTouchStartX
             if dur < 0.5, !gcPanFiredThisTouch, !gcDidHandlePressAsSeek, !gcButtonAPressed, !isGestureCaptureActive {
@@ -7325,11 +7774,6 @@ class PlayerViewModel: ObservableObject {
     /// Handles a select / click gesture from the remote (e.g. from SwiftUI `.onTapGesture`).
     /// Dispatches edge clicks to discrete seeking on 1st Gen Siri Remotes, and center clicks to play/pause.
     func handleSelectTap(isOverlayFocused: Bool = false) {
-        // 2.3 T3 (Android P/PlayerScreen.kt:1550-1559): Select while hidden shows the glass live info bar.
-        if isLiveTVGlassPlayer, !showControls, !isOverlayFocused {
-            revealControls()
-            return
-        }
         if isOverlayFocused {
             if isScrubbing {
                 commitScrub()
@@ -7534,8 +7978,6 @@ class PlayerViewModel: ObservableObject {
     /// Handles a directional move command (left / right):
     /// Performs discrete linear skips (e.g. +10s, +20s, +30s) per tap/move event.
     func handleMoveSeek(direction: MoveCommandDirection) {
-        // 2.3 T3: Left/Right never reveal the glass live info bar (Android P/PlayerScreen.kt:1565-1606).
-        guard !isLiveTVGlassPlayer else { return }
         if surfLiveChannelIfEligible(direction: direction) {
             return
         }
@@ -7559,8 +8001,6 @@ class PlayerViewModel: ObservableObject {
         playbackSpeed = speed
         sessionCoordinator.updatePlaybackRate(speed.rawValue)
         engine.setSpeed(speed.rawValue)
-        // 2.3 T9: Android liveManualSpeedPicked: a speed the viewer picks ends a glass catch-up (false with the switch off).
-        if liveTVGlassTuneIn.fast { liveTVGlassTuneIn.fast = false }
     }
 
     func cycleSpeed() {
@@ -7601,26 +8041,50 @@ class PlayerViewModel: ObservableObject {
     }
 
     /// Shifts subtitle timing; positive shows captions later.
-    func setSubtitleDelayMs(_ ms: Int) {
+    func setSubtitleDelayMs(_ ms: Int, fromAudioSync: Bool = false) {
         let clamped = min(max(ms, -30_000), 30_000)
         subtitleDelayMs = clamped
         sessionCoordinator.updateSubtitleDelay(Double(clamped) / 1_000)
         engine.setSubtitleDelay(Double(clamped) / 1000.0)
+        if !fromAudioSync {
+            clearSavedAudioSyncDelayIfMatchingCurrentSubtitle()
+        }
     }
 
     /// Shifts audio timing; positive delays the audio.
     func setAudioDelayMs(_ ms: Int) {
-        let clamped = min(max(ms, -3_000), 3_000)
+        let clamped = AudioDelayRouteStore.clamp(ms)
         audioDelayMs = clamped
-        if isAudioDelayPersistEnabled {
+        if isAudioDelayPerDeviceEnabled {
+            if let route = AudioOutputRouteIdentity.current() {
+                AudioDelayRouteStore.setDelayMs(clamped, forRouteKey: route.key)
+            }
+        } else if isAudioDelayPersistEnabled {
             ProfileSettings.current.set(clamped, forKey: SettingsKey.persistentAudioDelayMs)
         }
         sessionCoordinator.updateAudioDelay(Double(clamped) / 1_000)
         engine.setAudioDelay(Double(clamped) / 1000.0)
     }
 
+    static func initialAudioDelayMs() -> Int {
+        if ProfileSettings.current.bool(forKey: SettingsKey.audioDelayPerDeviceEnabled) {
+            if let route = AudioOutputRouteIdentity.current(),
+               let stored = AudioDelayRouteStore.delayMs(forRouteKey: route.key) {
+                return stored
+            }
+            return 0
+        }
+        return ProfileSettings.current.bool(forKey: SettingsKey.audioDelayPersistEnabled)
+            ? AudioDelayRouteStore.clamp(ProfileSettings.current.integer(forKey: SettingsKey.persistentAudioDelayMs))
+            : 0
+    }
+
     var isAudioDelayPersistEnabled: Bool {
         ProfileSettings.current.bool(forKey: SettingsKey.audioDelayPersistEnabled)
+    }
+
+    var isAudioDelayPerDeviceEnabled: Bool {
+        ProfileSettings.current.bool(forKey: SettingsKey.audioDelayPerDeviceEnabled)
     }
 
     var persistentAudioDelayMs: Int {
@@ -7633,6 +8097,24 @@ class PlayerViewModel: ObservableObject {
             ProfileSettings.current.set(audioDelayMs, forKey: SettingsKey.persistentAudioDelayMs)
         }
         objectWillChange.send()
+    }
+
+    func setAudioDelayPerDeviceEnabled(_ enabled: Bool) {
+        ProfileSettings.current.set(enabled, forKey: SettingsKey.audioDelayPerDeviceEnabled)
+        if enabled, let route = AudioOutputRouteIdentity.current() {
+            AudioDelayRouteStore.setDelayMs(audioDelayMs, forRouteKey: route.key)
+        }
+        objectWillChange.send()
+    }
+
+    private func applyStoredAudioDelayForCurrentRouteIfEnabled() {
+        guard isAudioDelayPerDeviceEnabled,
+              let route = AudioOutputRouteIdentity.current() else { return }
+        let stored = AudioDelayRouteStore.delayMs(forRouteKey: route.key) ?? 0
+        guard audioDelayMs != stored else { return }
+        audioDelayMs = stored
+        sessionCoordinator.updateAudioDelay(Double(stored) / 1_000)
+        engine.setAudioDelay(Double(stored) / 1000.0)
     }
 
     /// PCM amplification in whole dB (0…10).
@@ -7681,8 +8163,10 @@ class PlayerViewModel: ObservableObject {
         subtitleAutoSyncStates = [:]
         subtitleAutoSyncReports = [:]
         subtitleAutoSyncOriginals = []
+        audioSyncPreferredEmbeddedURLs = []
         subtitleAutoSyncCopies = [:]
         resetAudioSync()
+        resetGeneratedSubtitles()
         SeekPreviewDiagnostics.shared.updateSync("")
         guard !isTrailerPlaybackSession else {
             subtitleAutoSyncPlayback = nil
@@ -7708,8 +8192,10 @@ class PlayerViewModel: ObservableObject {
         return task
     }
 
-    /// Lines the add-on subtitle up once per file, when AutoSubSync is on. `force` (the
-    /// AutoSubSync tab's button) runs it anyway; pressed again, without the remembered answer.
+    /// Lines the add-on subtitle up once per file, when AutoSubSync is on. When AutoSubSync is
+    /// off, a previously synced copy (or in-sync result) cached for this file is still restored so
+    /// manual Sync Now results survive leaving and reopening the video. `force` (the AutoSubSync
+    /// tab's button) runs it anyway; pressed again, without the remembered answer.
     private func startSubtitleAutoSyncIfNeeded(
         for subtitle: NuvioSubtitle,
         force: Bool = false,
@@ -7717,8 +8203,12 @@ class PlayerViewModel: ObservableObject {
     ) {
         guard subtitleAutoSyncCopies[subtitle.url] == nil, !subtitle.url.hasPrefix("file:") else { return }
         if !force {
-            guard SubtitleAutoSyncSettings.isEnabled(in: ProfileSettings.current),
-                  subtitleAutoSyncStates[subtitle.url] == nil else { return }
+            guard subtitleAutoSyncStates[subtitle.url] == nil else { return }
+            if !SubtitleAutoSyncSettings.isEnabled(in: ProfileSettings.current) {
+                guard let playback = subtitleAutoSyncPlayback else { return }
+                restoreCachedSubtitleAutoSyncIfNeeded(for: subtitle, playback: playback)
+                return
+            }
         }
         guard let sourceTask = subtitleAutoSyncSource(prefetch: false) else { return }
         // Sync Now always checks again (a remembered answer has no details to show).
@@ -7739,14 +8229,47 @@ class PlayerViewModel: ObservableObject {
                     let alternatives = self.availableAlternativeSubtitles(for: subtitle)
                     if !alternatives.isEmpty {
                         SeekPreviewDiagnostics.shared.updateSync("hunting alternatives…")
-                        if let match = await SubtitleAutoSync.shared.findBestAlternative(
-                            candidates: alternatives, source: source, toleranceMs: tolerance) {
+                        final class AltProgressState: @unchecked Sendable {
+                            var url: String?
+                            var score: Double = -1
+                        }
+                        let progressState = AltProgressState()
+                        let match = await SubtitleAutoSync.shared.findBestAlternative(
+                            candidates: alternatives,
+                            source: source,
+                            toleranceMs: tolerance,
+                            onProgress: { [weak self] matchedSubtitle, matchedRun in
+                                await MainActor.run { [weak self] in
+                                    guard let self,
+                                          !Task.isCancelled,
+                                          self.sessionCoordinator.loadGeneration == generation else { return }
+                                    let isUpgrade = progressState.url != nil
+                                    progressState.url = matchedSubtitle.url
+                                    if case .synced(_, let res) = matchedRun.outcome {
+                                        progressState.score = res.qualityScore ?? 0
+                                    }
+                                    self.applyAlternativeSubtitleMatch(
+                                        originalSubtitle: subtitle,
+                                        matchedSubtitle: matchedSubtitle,
+                                        run: matchedRun,
+                                        announce: !isUpgrade)
+                                }
+                            })
+                        if let match {
                             guard !Task.isCancelled, self.sessionCoordinator.loadGeneration == generation else { return }
-                            self.applyAlternativeSubtitleMatch(
-                                originalSubtitle: subtitle,
-                                matchedSubtitle: match.subtitle,
-                                run: match.run,
-                                announce: true)
+                            let finalScore: Double
+                            if case .synced(_, let res) = match.run.outcome {
+                                finalScore = res.qualityScore ?? 0
+                            } else {
+                                finalScore = 0
+                            }
+                            if progressState.url != match.subtitle.url || finalScore > progressState.score + 0.001 {
+                                self.applyAlternativeSubtitleMatch(
+                                    originalSubtitle: subtitle,
+                                    matchedSubtitle: match.subtitle,
+                                    run: match.run,
+                                    announce: progressState.url == nil)
+                            }
                             return
                         }
                     }
@@ -7762,6 +8285,66 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Restores a cached `.synced` or `.kept(.inSync)` AutoSubSync run without touching the network
+    /// or hunting alternatives. Dispatched onto the next main-actor turn so calling this from
+    /// `selectSubtitle` inside `syncTracks()` never re-enters `syncTracks()`.
+    private func restoreCachedSubtitleAutoSyncIfNeeded(
+        for subtitle: NuvioSubtitle,
+        playback: (url: URL, headers: [String: String], fileKey: String, isLive: Bool)
+    ) {
+        let toleranceMs = SubtitleAutoSyncSettings.toleranceMs(in: ProfileSettings.current)
+        let sourceDescription = UsenetStreamServer.isStreamURL(playback.url)
+            ? "Usenet (preview connection)"
+            : (playback.url.host ?? playback.url.absoluteString)
+        guard let run = Self.cachedSubtitleAutoSyncRun(
+            fileKey: playback.fileKey,
+            subtitleURL: subtitle.url,
+            toleranceMs: toleranceMs,
+            sourceDescription: sourceDescription
+        ) else { return }
+        let generation = sessionCoordinator.loadGeneration
+        let started = Date()
+        subtitleAutoSyncTasks[subtitle.url]?.cancel()
+        subtitleAutoSyncTasks[subtitle.url] = Task { @MainActor [weak self] in
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionCoordinator.loadGeneration == generation,
+                  self.subtitleAutoSyncStates[subtitle.url] == nil else { return }
+            await SubtitleAutoSync.reportLine(SubtitleAutoSync.hudLine(run.outcome, started: started, cached: true))
+            guard !Task.isCancelled,
+                  self.sessionCoordinator.loadGeneration == generation,
+                  self.subtitleAutoSyncStates[subtitle.url] == nil else { return }
+            self.finishSubtitleAutoSync(subtitle, run: run, announce: false)
+        }
+    }
+
+    nonisolated static func cachedSubtitleAutoSyncRun(
+        fileKey: String,
+        subtitleURL: String,
+        toleranceMs: Int,
+        sourceDescription: String,
+        started: Date = Date()
+    ) -> SubtitleAutoSyncRun? {
+        let key = SubtitleAutoSync.cacheKey(fileKey: fileKey, subtitleURL: subtitleURL)
+        let tolerance = max(Double(toleranceMs) / 1000, SubtitleAutoSyncSettings.minimumCorrection)
+        guard let cached = SubtitleAutoSync.cachedOutcome(key: key, tolerance: tolerance) else { return nil }
+        switch cached {
+        case .synced, .kept(.inSync):
+            break
+        case .kept:
+            return nil
+        }
+        var report = SubtitleAutoSyncReport(source: sourceDescription)
+        report.fromCache = true
+        report.result = SubtitleAutoSync.describe(cached, elapsed: started)
+        if case .synced(_, let result) = cached {
+            report.parts = result.partNotes ?? []
+            report.notes = result.notes ?? []
+            report.warnings = result.warnings ?? []
+        }
+        return SubtitleAutoSyncRun(outcome: cached, report: report)
+    }
+
     /// Same-language external subtitles that can be tried as alternatives when the selected one fails.
     func availableAlternativeSubtitles(for subtitle: NuvioSubtitle) -> [NuvioSubtitle] {
         availableExternalSubtitles.filter { candidate in
@@ -7771,20 +8354,56 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    /// Matches subtitle language codes or names (e.g. "en", "eng", "en-US", "English").
+    /// Matches subtitle language codes or names (e.g. "en", "eng", "en-US", "English"), while
+    /// preventing conflicting explicit regional variants (e.g. pt-BR vs pt-PT, es-419 vs es-ES).
     nonisolated static func isSameSubtitleLanguage(_ a: String, _ b: String) -> Bool {
         let cleanA = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanB = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if cleanA.isEmpty || cleanB.isEmpty { return false }
         if cleanA == cleanB { return true }
+        if let regA = explicitRegionalVariant(cleanA),
+           let regB = explicitRegionalVariant(cleanB),
+           regA.family == regB.family,
+           regA.region != regB.region {
+            return false
+        }
         let prefixA = cleanA.components(separatedBy: CharacterSet(charactersIn: "-_")).first ?? cleanA
         let prefixB = cleanB.components(separatedBy: CharacterSet(charactersIn: "-_")).first ?? cleanB
         if prefixA == prefixB && !prefixA.isEmpty { return true }
         let normA = SubtitleLanguagePreferences.humanLanguageName(from: cleanA).lowercased()
         let normB = SubtitleLanguagePreferences.humanLanguageName(from: cleanB).lowercased()
         if !normA.isEmpty && normA == normB { return true }
+        let isPortugueseFamily: (String) -> Bool = {
+            $0 == "portuguese" || $0.hasPrefix("portuguese (")
+        }
+        if isPortugueseFamily(normA) && isPortugueseFamily(normB) { return true }
         return SubtitleLanguagePreferences.matches(cleanA, target: cleanB) ||
                SubtitleLanguagePreferences.matches(cleanB, target: cleanA)
+    }
+
+    /// Identifies explicit conflicting regional buckets for Portuguese, Spanish, and Chinese.
+    /// Unqualified codes ("por", "pt", "spa", "es", "zh") return nil so they still match any variant.
+    private nonisolated static func explicitRegionalVariant(_ code: String) -> (family: String, region: String)? {
+        let normalized = code.replacingOccurrences(of: "_", with: "-")
+        switch normalized {
+        case "pob", "pt-br", "brazilian", "portuguese (brazil)": return ("pt", "br")
+        case "pt-pt", "pt-eu", "portuguese (portugal)": return ("pt", "pt")
+        case "spl", "es-la", "es-419", "es-mx", "es-ar", "es-co", "es-cl", "es-pe", "es-us": return ("es", "419")
+        case "es-es", "castilian": return ("es", "es")
+        case "zht", "zh-tw", "zh-hk", "zh-hant", "zh-mo": return ("zh", "hant")
+        case "zhs", "zh-cn", "zh-sg", "zh-hans": return ("zh", "hans")
+        default: return nil
+        }
+    }
+
+    /// Whether an auto-sync issue warrants falling back to Sync by Audio (when enabled in Settings).
+    nonisolated static func shouldFallbackToAudioSync(for issue: SubtitleAutoSyncIssue) -> Bool {
+        switch issue {
+        case .noEmbeddedSubtitles, .noIndex, .notMatroska, .noMatch, .ambiguous, .unsupportedSource, .indexFailed:
+            return true
+        case .inSync, .unsupportedFormat, .downloadFailed, .tooFewLines:
+            return false
+        }
     }
 
     /// Whether an auto-sync issue warrants searching alternative subtitles from add-on providers.
@@ -7811,10 +8430,27 @@ class PlayerViewModel: ObservableObject {
         subtitleAutoSyncReports[originalSubtitle.url] = originalReport
 
         let isOriginalSelected = isExternalSubtitleSelected(originalSubtitle) || activeAddonSubtitle?.url == originalSubtitle.url
-        finishSubtitleAutoSync(matchedSubtitle, run: run, announce: false)
-
         if isOriginalSelected {
-            selectExternalSubtitle(matchedSubtitle)
+            if case .synced = run.outcome {
+                isPrimaryGeneratedSubtitleSelected = false
+                if pendingSelectedSecondaryExternalSubtitleURL == matchedSubtitle.url {
+                    pendingSelectedSecondaryExternalSubtitleURL = nil
+                }
+                saveSubtitleSelection(matchedSubtitle)
+                didApplySavedSubtitleSelection = true
+                didApplySubtitlePreference = true
+                hasExplicitSubtitleSelection = true
+                pendingSelectedExternalSubtitleURL = matchedSubtitle.url
+                finishSubtitleAutoSync(matchedSubtitle, run: run, announce: false)
+                aetherController?.setGeneratedSubtitleChannel(
+                    activeGeneratedSubtitleChannel,
+                    cues: currentGeneratedSubtitleCues()
+                )
+                syncGeneratedSubtitleRecognition()
+            } else {
+                finishSubtitleAutoSync(matchedSubtitle, run: run, announce: false)
+                selectExternalSubtitle(matchedSubtitle)
+            }
             let shift: String
             if case .synced(_, let res) = run.outcome {
                 shift = " (\(res.shortLabel))"
@@ -7828,10 +8464,12 @@ class PlayerViewModel: ObservableObject {
                     matchedName,
                     shift))
             }
+        } else {
+            finishSubtitleAutoSync(matchedSubtitle, run: run, announce: false)
         }
     }
 
-    private func finishSubtitleAutoSync(_ subtitle: NuvioSubtitle, run: SubtitleAutoSyncRun, announce: Bool) {
+    func finishSubtitleAutoSync(_ subtitle: NuvioSubtitle, run: SubtitleAutoSyncRun, announce: Bool) {
         subtitleAutoSyncTasks[subtitle.url] = nil
         subtitleAutoSyncReports[subtitle.url] = run.report
         switch run.outcome {
@@ -7840,26 +8478,62 @@ class PlayerViewModel: ObservableObject {
             let copy = NuvioSubtitle(
                 url: fileURL.absoluteString, language: subtitle.language,
                 label: subtitle.label, source: subtitle.source)
-            let isSelected = isExternalSubtitleSelected(subtitle)
-            // A copy from an earlier run of this subtitle steps aside for the new one.
-            subtitleAutoSyncCopies = subtitleAutoSyncCopies.filter { $0.value != subtitle.url }
-            subtitleAutoSyncCopies[copy.url] = subtitle.url
-            subtitleAutoSyncOriginals.remove(subtitle.url)
-            if let loaded = engine.subtitleTracks.first(where: { $0.externalFilename == copy.url }) {
-                if isSelected { engine.selectSubtitle(loaded.id) }
-            } else {
-                engine.addSubtitle(copy, select: isSelected)
-                addedExternalSubtitleURLs.insert(copy.url)
+            let applyCopy: () -> Void = { [weak self] in
+                guard let self else { return }
+                let isSelected = self.isExternalSubtitleSelected(subtitle)
+                // A copy from an earlier run of this subtitle steps aside for the new one.
+                self.subtitleAutoSyncCopies = self.subtitleAutoSyncCopies.filter { $0.value != subtitle.url }
+                self.subtitleAutoSyncCopies[copy.url] = subtitle.url
+                self.subtitleAutoSyncOriginals.remove(subtitle.url)
+                if let loaded = self.engine.subtitleTracks.first(where: { $0.externalFilename == copy.url }) {
+                    if isSelected { self.engine.selectSubtitle(loaded.id) }
+                } else {
+                    self.engine.addSubtitle(copy, select: isSelected)
+                    self.addedExternalSubtitleURLs.insert(copy.url)
+                }
+                self.syncTracks()
+                if isSelected {
+                    self.restoreAudioSyncDelayIfNeeded(for: subtitle)
+                }
+                if announce {
+                    self.showPlayerToast(L10n.format(
+                        "subtitle_autosync_synced_toast", fallback: "Subtitles synced (%@)", result.shortLabel))
+                }
             }
-            syncTracks()
-            if announce {
-                showPlayerToast(L10n.format(
-                    "subtitle_autosync_synced_toast", fallback: "Subtitles synced (%@)", result.shortLabel))
+            let hasActiveCue = !(currentActiveSubtitleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if isExternalSubtitleSelected(subtitle), status == .playing, hasActiveCue {
+                let generation = sessionCoordinator.loadGeneration
+                Task { @MainActor [weak self] in
+                    let deadline = Date().addingTimeInterval(2.5)
+                    while let self,
+                          self.sessionCoordinator.loadGeneration == generation,
+                          self.status == .playing,
+                          !(self.currentActiveSubtitleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                          Date() < deadline {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard let self,
+                          self.sessionCoordinator.loadGeneration == generation,
+                          case .synced(let current)? = self.subtitleAutoSyncStates[subtitle.url],
+                          current == result else { return }
+                    applyCopy()
+                }
+            } else {
+                applyCopy()
             }
         case .kept(let issue):
             subtitleAutoSyncStates[subtitle.url] = .kept(issue)
             if announce || (issue != .inSync && issue != .unsupportedSource) {
                 showPlayerToast("AutoSubSync: " + issue.message)
+            }
+            if !announce,
+               Self.shouldFallbackToAudioSync(for: issue),
+               SubtitleAutoSyncSettings.isAudioFallbackEnabled(in: ProfileSettings.current),
+               activeEngineKind == .aether,
+               isExternalSubtitleSelected(subtitle),
+               !isAudioSyncRunning,
+               !audioSyncPreferredEmbeddedURLs.contains(subtitle.url) {
+                startAudioSync(autoFallback: true)
             }
         }
     }
@@ -7873,6 +8547,10 @@ class PlayerViewModel: ObservableObject {
     /// The Auto Sync tab's button: line the playing add-on subtitle up now.
     func runSubtitleAutoSyncNow() {
         guard let subtitle = activeAddonSubtitle else { return }
+        audioSyncPreferredEmbeddedURLs.insert(subtitle.url)
+        if isAudioSyncRunning {
+            stopAudioSync(reason: "Switched to embedded AutoSubSync")
+        }
         startSubtitleAutoSyncIfNeeded(for: subtitle, force: true)
     }
 
@@ -7917,18 +8595,51 @@ class PlayerViewModel: ObservableObject {
     // MARK: - Track selection
 
     func selectSubtitle(_ track: SubtitleTrack, persist: Bool = true) {
+        if track.isGenerated {
+            selectGeneratedSubtitle(slot: .primary, isExplicit: persist)
+            return
+        }
         PlaybackTimelineRecorder.record(.subtitleSelectionRequested, engine: activeEngineKind)
         pendingSelectedExternalSubtitleURL = nil
+        isPrimaryGeneratedSubtitleSelected = false
         if track.id == "off" {
             engine.selectSubtitle(-1)
         } else if let id = Int(track.id) {
+            if track.isSecondarySelected {
+                engine.selectSecondarySubtitle(-1)
+                pendingSelectedSecondaryExternalSubtitleURL = nil
+                isSecondaryGeneratedSubtitleSelected = false
+            }
             engine.selectSubtitle(id)
         }
         PlaybackTimelineRecorder.record(.subtitleSelectionReturned, engine: activeEngineKind)
-        subtitles = subtitles.map { var t = $0; t.isSelected = (t.id == track.id); return t }
-        if !track.externalFilename.isEmpty,
-           let subtitle = availableExternalSubtitles.first(where: { $0.url == track.externalFilename }) {
-            startSubtitleAutoSyncIfNeeded(for: subtitle)
+        subtitles = subtitles.map {
+            var t = $0
+            t.isSelected = (t.id == track.id)
+            if track.id != "off", t.id == track.id {
+                t.isSecondarySelected = false
+            }
+            return t
+        }
+        aetherController?.setGeneratedSubtitleChannel(
+            activeGeneratedSubtitleChannel,
+            cues: currentGeneratedSubtitleCues()
+        )
+        syncGeneratedSubtitleRecognition()
+        if !track.externalFilename.isEmpty {
+            let subtitle = availableExternalSubtitles.first(where: { $0.url == track.externalFilename })
+                ?? (pendingTrackSelection?.subtitle?.externalURL == track.externalFilename
+                    ? NuvioSubtitle(
+                        url: track.externalFilename,
+                        language: track.language,
+                        label: track.name,
+                        source: "Saved"
+                    )
+                    : nil)
+            if let subtitle {
+                startSubtitleAutoSyncIfNeeded(for: subtitle)
+                restoreAudioSyncDelayIfNeeded(for: subtitle)
+            }
         }
         if persist {
             saveSubtitleSelection(track)
@@ -7966,6 +8677,10 @@ class PlayerViewModel: ObservableObject {
     /// otherwise `sub-add` it now and explicitly select that requested track.
     func selectExternalSubtitle(_ subtitle: NuvioSubtitle) {
         PlaybackTimelineRecorder.record(.externalSubtitleRequested, engine: activeEngineKind)
+        isPrimaryGeneratedSubtitleSelected = false
+        if pendingSelectedSecondaryExternalSubtitleURL == subtitle.url {
+            pendingSelectedSecondaryExternalSubtitleURL = nil
+        }
         startSubtitleAutoSyncIfNeeded(for: subtitle)
         if let track = subtitles.first(where: { $0.externalFilename == subtitle.url }) {
             selectSubtitle(track)
@@ -7980,6 +8695,11 @@ class PlayerViewModel: ObservableObject {
             }
             didAddExternalSubtitles = false
             addPendingExternalSubtitlesIfNeeded()
+            aetherController?.setGeneratedSubtitleChannel(
+                activeGeneratedSubtitleChannel,
+                cues: currentGeneratedSubtitleCues()
+            )
+            syncGeneratedSubtitleRecognition()
         }
     }
 
@@ -8044,6 +8764,9 @@ class PlayerViewModel: ObservableObject {
     func handleExternalSubtitleLoadFailed(_ url: String) {
         guard !url.isEmpty else { return }
         failedExternalSubtitleURLs.insert(url)
+        // AetherEngine listed the file as a selected track until it failed: that row is stale,
+        // and the pick below would keep it.
+        subtitles.removeAll { $0.externalFilename == url }
         pendingExternalSubtitles.removeAll { $0.url == url }
         if pendingSelectedExternalSubtitleURL == url {
             pendingSelectedExternalSubtitleURL = nil
@@ -8137,7 +8860,14 @@ class PlayerViewModel: ObservableObject {
             didApplyAudioPreference = true
             return
         }
-        guard let matchingTrack = audioTracks.first(where: { audioTrack($0, matches: preferred) }) else { return }
+        guard let matchingTrack = audioTracks
+            .enumerated()
+            .compactMap({ offset, track -> (offset: Int, rank: Int, track: AudioTrack)? in
+                guard let rank = Self.audioTrackMatchRank(track, matches: preferred) else { return nil }
+                return (offset, rank, track)
+            })
+            .min(by: { ($0.rank, $0.offset) < ($1.rank, $1.offset) })?
+            .track else { return }
         didApplyAudioPreference = true
         let wasDifferent = audioTracks.first(where: { $0.isSelected })?.id != matchingTrack.id
         selectAudio(matchingTrack, persist: false)
@@ -8198,9 +8928,11 @@ class PlayerViewModel: ObservableObject {
     }
 
     private static func selectedAudioTrack(_ track: AudioTrack, matches language: String) -> Bool {
-        SubtitleLanguagePreferences.matches(track.language, target: language) ||
-        SubtitleLanguagePreferences.matches(track.languageName, target: language) ||
-        SubtitleLanguagePreferences.matches(track.name, target: language)
+        audioTrackMatchRank(track, matches: language) != nil
+    }
+
+    private static func audioTrackMatchRank(_ track: AudioTrack, matches language: String) -> Int? {
+        SubtitleLanguagePreferences.trackMatchRank([track.language, track.languageName, track.name], target: language)
     }
 
     private func selectFallbackTrackWhileWaitingForExternal(
@@ -8240,23 +8972,27 @@ class PlayerViewModel: ObservableObject {
         preferredFormat: SubtitleFormatPreference,
         loadedExternalURLs: Set<String>
     ) -> (pending: NuvioSubtitle?, available: NuvioSubtitle?) {
-        let matchesCandidate: (NuvioSubtitle) -> Bool = { subtitle in
-            !self.failedExternalSubtitleURLs.contains(subtitle.url) &&
-            (forcedOnly ? Self.isForcedSubtitleLabel(subtitle.label) : !Self.isForcedSubtitleLabel(subtitle.label)) &&
-            (SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
-             SubtitleLanguagePreferences.matches(subtitle.label, target: language))
+        let matchRank: (NuvioSubtitle) -> Int? = { subtitle in
+            guard !self.failedExternalSubtitleURLs.contains(subtitle.url),
+                  forcedOnly ? Self.isForcedSubtitleLabel(subtitle.label) : !Self.isForcedSubtitleLabel(subtitle.label) else {
+                return nil
+            }
+            return SubtitleLanguagePreferences.trackMatchRank([subtitle.language, subtitle.label], target: language)
         }
         let pickBest: ([NuvioSubtitle]) -> NuvioSubtitle? = { list in
-            guard preferredFormat != .auto else { return list.first }
-            return list.first(where: { preferredFormat.matches($0) }) ?? list.first
+            let ranked = list.enumerated().compactMap { offset, sub -> (offset: Int, rank: Int, formatMismatch: Int, sub: NuvioSubtitle)? in
+                guard let rank = matchRank(sub) else { return nil }
+                let formatMismatch = (preferredFormat != .auto && !preferredFormat.matches(sub)) ? 1 : 0
+                return (offset, rank, formatMismatch, sub)
+            }
+            return ranked.min(by: { ($0.rank, $0.formatMismatch, $0.offset) < ($1.rank, $1.formatMismatch, $1.offset) })?.sub
         }
         let pending = pickBest(pendingExternalSubtitles.filter {
-            !loadedExternalURLs.contains($0.url) && matchesCandidate($0)
+            !loadedExternalURLs.contains($0.url)
         })
         let available = pickBest(availableExternalSubtitles.filter {
             !loadedExternalURLs.contains($0.url) &&
-            !addedExternalSubtitleURLs.contains($0.url) &&
-            matchesCandidate($0)
+            !addedExternalSubtitleURLs.contains($0.url)
         })
         return (pending, available)
     }
@@ -8267,6 +9003,11 @@ class PlayerViewModel: ObservableObject {
         guard SubtitleLanguagePreferences.smartMatchingEnabled() else { return }
         // Do not lock subtitle preference before audio tracks arrive from the demuxer
         guard !audioTracks.isEmpty else { return }
+        defer {
+            if didApplySubtitlePreference {
+                fallBackToGeneratedSubtitlesIfNeeded()
+            }
+        }
         let effectiveAudio = audioTracks.first(where: { $0.isSelected }) ?? audioTracks.first
         let allowForcedSubtitles = Self.allowsAutomaticForcedSubtitles
         let preferExternal = Self.prefersExternalSubtitles
@@ -8463,8 +9204,7 @@ class PlayerViewModel: ObservableObject {
         }
 
         return preferredLanguages.contains { language in
-            SubtitleLanguagePreferences.matches(selectedTrack.language, target: language) ||
-            SubtitleLanguagePreferences.matches(selectedTrack.name, target: language)
+            SubtitleLanguagePreferences.trackMatchRank([selectedTrack.language, selectedTrack.name], target: language) != nil
         }
     }
 
@@ -8483,6 +9223,7 @@ class PlayerViewModel: ObservableObject {
         }
         PlaybackTimelineRecorder.record(.audioSelectionReturned, engine: activeEngineKind)
         audioTracks = audioTracks.map { var t = $0; t.isSelected = (t.id == track.id); return t }
+        handleAudioTrackChangedForGeneratedSubtitles()
         if persist {
             saveAudioSelection(track)
             didApplySavedAudioSelection = true
@@ -8522,37 +9263,15 @@ class PlayerViewModel: ObservableObject {
     }
 
     private func audioTrackMatches(_ audio: PlayerTrackSelection.Audio, language: String) -> Bool {
-        SubtitleLanguagePreferences.matches(audio.language, target: language) ||
-        SubtitleLanguagePreferences.matches(audio.languageName, target: language) ||
-        SubtitleLanguagePreferences.matches(audio.name, target: language)
+        SubtitleLanguagePreferences.trackMatchRank([audio.language, audio.languageName, audio.name], target: language) != nil
     }
 
     nonisolated static func detectedLanguage(for track: AudioTrack) -> String? {
         let langCode = track.language.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !langCode.isEmpty && langCode.lowercased() != "und" {
-            if let match = SubtitleLanguagePreferences.supportedLanguages.first(where: {
-                SubtitleLanguagePreferences.matches(langCode, target: $0)
-            }) {
-                return match
-            }
-        }
-
         let langName = track.languageName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !langName.isEmpty {
-            if let match = SubtitleLanguagePreferences.supportedLanguages.first(where: {
-                SubtitleLanguagePreferences.matches(langName, target: $0)
-            }) {
-                return match
-            }
-        }
-
         let trackTitle = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trackTitle.isEmpty {
-            if let match = SubtitleLanguagePreferences.supportedLanguages.first(where: {
-                SubtitleLanguagePreferences.matches(trackTitle, target: $0)
-            }) {
-                return match
-            }
+        if let resolved = SubtitleLanguagePreferences.detectedTrackLanguage(from: [langCode, langName, trackTitle]) {
+            return resolved
         }
 
         let fallbackCandidate = !langCode.isEmpty && langCode.lowercased() != "und"
@@ -8624,6 +9343,91 @@ class PlayerViewModel: ObservableObject {
         pendingTrackSelection = selection
     }
 
+    func saveAudioSyncDelay(subtitleURL: String, loadedURL: String?, delayMs: Int, originalDelayMs: Int) {
+        guard let fileKey = subtitleAutoSyncPlayback?.fileKey,
+              !fileKey.isEmpty,
+              !subtitleURL.isEmpty else { return }
+        let entry = PlayerTrackSelection.AudioSync(
+            fileKey: fileKey,
+            subtitleURL: subtitleURL,
+            copyFilename: Self.audioSyncCopyFilename(for: loadedURL, subtitleURL: subtitleURL),
+            delayMs: delayMs,
+            originalDelayMs: originalDelayMs
+        )
+        var selection = pendingTrackSelection ?? PlayerTrackSelection()
+        selection.audioSync = entry
+        selection.updatedAt = Date()
+        pendingTrackSelection = selection
+        guard let activeTrackSelectionKey else { return }
+        PlayerTrackSelectionStore.saveAudioSync(entry, for: activeTrackSelectionKey)
+    }
+
+    func clearSavedAudioSyncDelay(for subtitleURL: String) {
+        if pendingTrackSelection?.audioSync?.subtitleURL == subtitleURL {
+            pendingTrackSelection?.audioSync = nil
+            pendingTrackSelection?.updatedAt = Date()
+        }
+        guard let activeTrackSelectionKey else { return }
+        guard PlayerTrackSelectionStore.selection(for: activeTrackSelectionKey)?.audioSync?.subtitleURL == subtitleURL else {
+            return
+        }
+        PlayerTrackSelectionStore.saveAudioSync(nil, for: activeTrackSelectionKey)
+    }
+
+    private func clearSavedAudioSyncDelayIfMatchingCurrentSubtitle() {
+        guard let saved = pendingTrackSelection?.audioSync else { return }
+        if activeAddonSubtitle?.url == saved.subtitleURL || audioSyncStatus?.subtitleURL == saved.subtitleURL {
+            clearSavedAudioSyncDelay(for: saved.subtitleURL)
+        }
+    }
+
+    func restoreAudioSyncDelayIfNeeded(for subtitle: NuvioSubtitle) {
+        guard !didRestoreAudioSyncDelay,
+              audioSyncRun == nil,
+              activeEngineKind == .aether,
+              let saved = pendingTrackSelection?.audioSync,
+              let playback = subtitleAutoSyncPlayback else { return }
+        let currentLoadedURL = selectedAudioSyncExternalSubtitleURL ?? subtitle.url
+        guard Self.matchesSavedAudioSync(
+            savedFileKey: saved.fileKey,
+            savedSubtitleURL: saved.subtitleURL,
+            savedCopyFilename: saved.copyFilename,
+            fileKey: playback.fileKey,
+            subtitleURL: subtitle.url,
+            loadedURL: currentLoadedURL
+        ) else { return }
+        didRestoreAudioSyncDelay = true
+        guard subtitleDelayMs == 0 else { return }
+        setSubtitleDelayMs(saved.delayMs, fromAudioSync: true)
+        audioSyncStatus = AudioSyncStatus(
+            phase: .stopped(L10n.string("player_autosync_audio_restored", fallback: "Restored")),
+            subtitleURL: subtitle.url,
+            loadedURL: currentLoadedURL,
+            originalDelayMs: saved.originalDelayMs,
+            syncedDelayMs: saved.delayMs,
+            isOriginalTimingSelected: false,
+            applied: Double(saved.delayMs) / 1000.0
+        )
+    }
+
+    nonisolated static func audioSyncCopyFilename(for loadedURL: String?, subtitleURL: String) -> String? {
+        guard let loadedURL, !loadedURL.isEmpty, loadedURL != subtitleURL else { return nil }
+        return URL(string: loadedURL)?.lastPathComponent ?? loadedURL
+    }
+
+    nonisolated static func matchesSavedAudioSync(
+        savedFileKey: String,
+        savedSubtitleURL: String,
+        savedCopyFilename: String?,
+        fileKey: String,
+        subtitleURL: String,
+        loadedURL: String?
+    ) -> Bool {
+        savedFileKey == fileKey
+            && savedSubtitleURL == subtitleURL
+            && savedCopyFilename == audioSyncCopyFilename(for: loadedURL, subtitleURL: subtitleURL)
+    }
+
     private static func effectiveTrackSelection(
         stored: PlayerTrackSelection?,
         session: PlayerTrackSelection?,
@@ -8632,6 +9436,7 @@ class PlayerViewModel: ObservableObject {
         guard stored != nil || session != nil else { return nil }
         var effective = stored ?? PlayerTrackSelection()
         if let audio = session?.audio { effective.audio = audio }
+        effective.audioSync = stored?.audioSync
         if let subtitle = session?.subtitle {
             switch subtitle.kind {
             case .off, .embedded:
@@ -8652,7 +9457,7 @@ class PlayerViewModel: ObservableObject {
                 }
             }
         }
-        return effective.audio == nil && effective.subtitle == nil ? nil : effective
+        return effective.audio == nil && effective.subtitle == nil && effective.audioSync == nil ? nil : effective
     }
 
     private static func matchingExternalSubtitle(
@@ -8758,8 +9563,7 @@ class PlayerViewModel: ObservableObject {
     static func preferredSubtitleRank(of track: SubtitleTrack?, in languages: [String]) -> Int? {
         guard let track, track.id != "off", !isForcedSubtitle(track) else { return nil }
         return languages.firstIndex { language in
-            SubtitleLanguagePreferences.matches(track.language, target: language) ||
-            SubtitleLanguagePreferences.matches(track.name, target: language)
+            SubtitleLanguagePreferences.trackMatchRank([track.language, track.name], target: language) != nil
         }
     }
 
@@ -8767,8 +9571,7 @@ class PlayerViewModel: ObservableObject {
     static func preferredSubtitleRank(of subtitle: NuvioSubtitle, in languages: [String]) -> Int? {
         guard !isForcedSubtitleLabel(subtitle.label) else { return nil }
         return languages.firstIndex { language in
-            SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
-            SubtitleLanguagePreferences.matches(subtitle.label, target: language)
+            SubtitleLanguagePreferences.trackMatchRank([subtitle.language, subtitle.label], target: language) != nil
         }
     }
 
@@ -8831,17 +9634,16 @@ class PlayerViewModel: ObservableObject {
         language: String,
         preferredFormat: SubtitleFormatPreference = .auto
     ) -> SubtitleTrack? {
-        let matching = tracks.filter { track in
-            track.id != "off" &&
-            !isForcedSubtitle(track) &&
-            (SubtitleLanguagePreferences.matches(track.language, target: language) ||
-             SubtitleLanguagePreferences.matches(track.name, target: language))
+        let ranked = tracks.enumerated().compactMap { offset, track -> (offset: Int, rank: Int, formatMismatch: Int, track: SubtitleTrack)? in
+            guard track.id != "off",
+                  !isForcedSubtitle(track),
+                  let rank = SubtitleLanguagePreferences.trackMatchRank([track.language, track.name], target: language) else {
+                return nil
+            }
+            let formatMismatch = (preferredFormat != .auto && !preferredFormat.matches(track)) ? 1 : 0
+            return (offset, rank, formatMismatch, track)
         }
-        if preferredFormat != .auto,
-           let formatMatch = matching.first(where: { preferredFormat.matches($0) }) {
-            return formatMatch
-        }
-        return matching.first
+        return ranked.min(by: { ($0.rank, $0.formatMismatch, $0.offset) < ($1.rank, $1.formatMismatch, $1.offset) })?.track
     }
 
     static func matchingPreferredFullExternalSubtitle(
@@ -8861,17 +9663,16 @@ class PlayerViewModel: ObservableObject {
         language: String,
         preferredFormat: SubtitleFormatPreference = .auto
     ) -> SubtitleTrack? {
-        let matching = tracks.filter { track in
-            track.id != "off" &&
-            isForcedSubtitle(track) &&
-            (SubtitleLanguagePreferences.matches(track.language, target: language) ||
-             SubtitleLanguagePreferences.matches(track.name, target: language))
+        let ranked = tracks.enumerated().compactMap { offset, track -> (offset: Int, rank: Int, formatMismatch: Int, track: SubtitleTrack)? in
+            guard track.id != "off",
+                  isForcedSubtitle(track),
+                  let rank = SubtitleLanguagePreferences.trackMatchRank([track.language, track.name], target: language) else {
+                return nil
+            }
+            let formatMismatch = (preferredFormat != .auto && !preferredFormat.matches(track)) ? 1 : 0
+            return (offset, rank, formatMismatch, track)
         }
-        if preferredFormat != .auto,
-           let formatMatch = matching.first(where: { preferredFormat.matches($0) }) {
-            return formatMatch
-        }
-        return matching.first
+        return ranked.min(by: { ($0.rank, $0.formatMismatch, $0.offset) < ($1.rank, $1.formatMismatch, $1.offset) })?.track
     }
 
     static func matchingForcedExternalSubtitle(
@@ -8892,8 +9693,7 @@ class PlayerViewModel: ObservableObject {
         forcedOnly: Bool
     ) -> Bool {
         (!forcedOnly || isForcedSubtitleLabel(subtitle.label)) &&
-        (SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
-         SubtitleLanguagePreferences.matches(subtitle.label, target: language))
+        SubtitleLanguagePreferences.trackMatchRank([subtitle.language, subtitle.label], target: language) != nil
     }
 
     static var allowsAutomaticForcedSubtitles: Bool {
@@ -8949,8 +9749,7 @@ class PlayerViewModel: ObservableObject {
             return
         }
         controlsHideTimer?.invalidate()
-        // 2.3 T3: the glass live info bar hides after 8 s (Android P/PlayerRuntimeControllerPlaybackEvents.kt:1343-1360).
-        let timeout = interval ?? (isLiveTVGlassPlayer ? 8.0 : (isTimelineFocused ? 5.0 : 10.0))
+        let timeout = interval ?? (isTimelineFocused ? 5.0 : 10.0)
         controlsHideTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -9039,11 +9838,15 @@ class PlayerViewModel: ObservableObject {
         seriesEpisodes
     }
 
-    func isEpisodeWatched(_ episode: NuvioVideo) -> Bool {
-        guard let meta = activeMeta else { return false }
-        let key = "\(episode.season):\(episode.episode)"
-        return WatchedStore.catalogWatchedEpisodeKeys(meta: meta).contains(key)
-            || WatchedStore.episodeWatchCount(meta: meta, season: episode.season, episode: episode.episode) > 0
+    /// "season:episode" of the listed episodes that were watched. For all of them at once: the
+    /// snapshot looks up every connected service, too much for each row on every redraw.
+    func watchedPanelEpisodeKeys(in snapshot: WatchedSnapshot) -> Set<String> {
+        guard let meta = activeMeta else { return [] }
+        var keys = snapshot.catalogWatchedEpisodeKeys(meta: meta)
+        for episode in panelEpisodes where snapshot.episodeWatchCount(meta: meta, season: episode.season, episode: episode.episode) > 0 {
+            keys.insert("\(episode.season):\(episode.episode)")
+        }
+        return keys
     }
 
     var canShowLiveChannelsPanel: Bool {
@@ -9063,17 +9866,10 @@ class PlayerViewModel: ObservableObject {
         didHandOffToMultiview = true
         liveZapTask?.cancel()
         liveZapTask = nil
-        liveTVGlassReopenTask?.cancel() // 2.3 T20: a pending glass open never starts after the handoff
-        liveTVGlassReopenTask = nil
         liveZapBannerHideTask?.cancel()
         liveZapBannerHideTask = nil
         liveZapBannerChannel = nil
         liveZapBannerSubtitle = nil
-        if isLiveTVGlassPlayer {
-            // 2.4 T2: the glass Multiview takes the lock check while the session still holds it; the stall watch ends.
-            LiveTVGlassMultiviewController.stageLockCheck(LiveTVGlassPlayerSession.shared.channelLockCheck)
-            stopLiveTVGlassRecovery()
-        }
 
         var handoff: IPTVMultiviewHandoffSession?
         if let detached = sessionCoordinator.detachLiveSessionForMultiview() {
@@ -9085,13 +9881,6 @@ class PlayerViewModel: ObservableObject {
                 probe: detached.probe,
                 startedAt: detached.startedAt
             )
-            PictureInPictureManager.shared.invalidateSession()
-            sessionCoordinator.stopAll()
-        } else if isLiveTVGlassPlayer {
-            // 2.4 T2: no handoff: the glass player's client stops now and notes the settle clock, so tile 1 opens
-            // after the settle and never beside it (shutdown skips noteStop after a Multiview handoff, :5591).
-            // 2.4 T35 (R7-1): noted before the stop (was after it), so the cancel's completion cannot clear the marks.
-            LiveTVGlassStreamSettle.noteStop(reason: "player-to-multiview", url: liveTVGlassActiveURL)
             PictureInPictureManager.shared.invalidateSession()
             sessionCoordinator.stopAll()
         }
@@ -9139,2240 +9928,6 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Glass live player actions (2.3 T4)
-
-    /// LIVE (Android `P/PlayerViewModelLiveOverlay.kt:769-878` reconnectToLiveEdge): a fresh connection to the playing
-    /// channel starts at "now", the live edge; never a seek. Cancels a channel change in flight and the pause, asks the
-    /// bridge for a fresh URL (`LiveTVGlassRestorePolicy`), then reopens through the zap path without its banner.
-    /// The channel is the bridge's current one (it follows zaps), else the context's; with no bridge (a Home start)
-    /// nothing resolves and LIVE is silent. Android's in-flight skip for automatic reopens and its session events are
-    /// not built. 2.4 T12 (D192): every reopen of the playing channel (LIVE, the stall and stream-end reconnects,
-    /// Retry, the return from Home) asks the glass screen's lock check first (Android `LiveLockFallbackPolicy
-    /// .reopenRefused`, `P/PlayerViewModelLiveOverlay.kt:807-809`); a refusal closes the player (`closeBecauseLocked`).
-    @MainActor
-    func reconnectLiveTVGlassToLiveEdge(appInitiated: Bool = true, mustRestore: Bool = false) {
-        guard isLiveTVGlassPlayer else { return }
-        let bridge = IPTVLivePlaybackBridge.shared
-        guard let channel = bridge.currentChannel ?? liveTVGlass?.channel else {
-            // 2.3 T7: a Home start has no channel and no bridge; a restore (Retry, an automatic reconnect there)
-            // reopens the URL it last played, else the stream-ended screen. LIVE stays silent.
-            if mustRestore { reopenLiveTVGlassLastURL() }
-            return
-        }
-        // 2.4 T12: no lock check registered (a Home start) = nothing locked, as the zap. Leaving the app hides
-        // "Show locked" (`LiveTVGlassLockSession`), so the return from Home refuses a locked channel.
-        if LiveTVGlassPlayerSession.shared.channelLockCheck?(channel) == true {
-            print("[LiveTVGlass] live reconnect refused channel=\(channel.id) reason=locked")
-            PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live reconnect refused channel=\(channel.id) reason=locked") // 2.4 T14 (R1-8)
-            liveZapTask?.cancel()
-            // Android: after a stream-end wait or a stall nothing else would tell the viewer.
-            if !appInitiated { showLiveTVGlassStreamEndedError() }
-            liveTVGlassCloseBecauseLocked = true
-            return
-        }
-        liveZapTask?.cancel()
-        // Pressing LIVE while paused reconnects and resumes (Android userPausedManually = false); the new load autoplays.
-        scenePauseIntentPending = false
-        cancelPauseOverlaySchedule()
-        showPauseOverlay = false
-        let lastURL = activeStreamURL
-        let lastHeaders = activeHTTPHeaders
-        // 2.3 T13 (R1-1): reconnect the copy playing (a Sources pick or a backup), not copy 0.
-        let isPlayingChannel = bridge.currentChannelID == channel.id
-        let backupIndex = isPlayingChannel ? bridge.currentBackupIndex : 0
-        let addonAttempt = isPlayingChannel ? bridge.currentAddonAttempt : 0
-        let changeToken = beginLiveTVGlassChange()
-        liveZapTask = Task { @MainActor [weak self] in
-            defer { self?.endLiveTVGlassChange(changeToken) }
-            // tune(to:) is nil while the bridge is inactive (`IPTVLivePlaybackBridge.swift:151`).
-            var resolved = await bridge.tune(to: channel, backupIndex: backupIndex, addonAttempt: addonAttempt)
-            guard !Task.isCancelled else { return }
-            if LiveTVGlassRestorePolicy.asksAgain(freshURL: resolved?.url.absoluteString, mustRestore: mustRestore) {
-                try? await Task.sleep(nanoseconds: LiveTVGlassRestorePolicy.retryDelayNanoseconds)
-                guard !Task.isCancelled else { return }
-                resolved = await bridge.tune(to: channel, backupIndex: backupIndex, addonAttempt: addonAttempt)
-                guard !Task.isCancelled else { return }
-            }
-            guard let self else { return }
-            let outcome = LiveTVGlassRestorePolicy.outcome(
-                freshURL: resolved?.url.absoluteString,
-                lastURL: lastURL,
-                mustRestore: mustRestore,
-                appInitiated: appInitiated
-            )
-            switch outcome {
-            case .open(let url, let fresh):
-                // 2.3 T20: the change token spans the settle and the open.
-                if fresh, let resolved {
-                    await self.reopenLiveTVGlassStream(resolved, site: "player-reconnect").value
-                } else if let lastStreamURL = URL(string: url) {
-                    await self.reopenLiveTVGlassStream(IPTVResolvedLiveStream(
-                        url: lastStreamURL,
-                        headers: lastHeaders,
-                        channel: channel,
-                        backupIndex: bridge.currentBackupIndex,
-                        addonAttempt: bridge.currentAddonAttempt,
-                        backupLabel: nil,
-                        programmes: bridge.programmes(for: channel)
-                    ), site: "player-reconnect-lasturl").value
-                }
-            case .showError:
-                // 2.3 T7: the stream-ended screen (was T4's toast), Android `showLiveStreamEndedError`.
-                self.showLiveTVGlassStreamEndedError()
-            case .silent:
-                break
-            }
-        }
-    }
-
-    /// One connection (C0019): mpv's `loadfile replace` ends the old file itself (`MPVPlaybackController.swift:2039`);
-    /// AetherEngine's `load` is outside this repo, so on Aether the old stream is stopped first (its phase goes
-    /// `.idle`, not `.ended`, `AetherPlaybackController.swift:5169`), then the zap path reopens the channel.
-    /// 2.3 T20: the open waits out the settle after the last real stop, so the provider sees the old client go before
-    /// the new one connects (build 100 overlapped up to 0.88 s). Callers inside a change task await the returned
-    /// task, so their change token (the stall watch's `zapInFlight`) spans the wait.
-    @MainActor
-    @discardableResult
-    private func reopenLiveTVGlassStream(
-        _ stream: IPTVResolvedLiveStream,
-        site: String = "player-reopen", // 2.4 T29: the trace's open and stop site
-        onOpen: (@MainActor () -> Void)? = nil // 2.3 T24 (R4-5): runs once the delayed open goes out
-    ) -> Task<Void, Never> {
-        LiveTVGlassLiveTrace.start() // 2.4 T29: a glass load site
-        liveTVGlassErrorScreen = nil // 2.3 T7: any reopen (a zap, Sources, LIVE, Retry) leaves the error screen
-        // 2.3 T8: every glass open goes through here (zap, Sources, LIVE, a backup): the coordinator sees the stream.
-        noteLiveTVGlassStreamShown(channel: stream.channel, backupIndex: stream.backupIndex)
-        if activeEngineKind == .aether, let engine = aetherController?.engine {
-            // 2.3 T20: only a stop that ended a stream restarts the settle; an idle engine keeps the earlier time.
-            if engine.state != .idle { // 2.3 T24 (R4-3): the shared clock
-                LiveTVGlassStreamSettle.noteStop(reason: site, url: liveTVGlassActiveURL)
-            }
-            engine.stop(resetDisplayCriteria: false)
-        }
-        liveTVGlassReopenTask?.cancel() // 2.3 T20: a newer reopen replaces a pending open
-        let since = LiveTVGlassStreamSettle.lastStopUptime // 2.3 T24 (R4-3)
-        let task = Task { @MainActor [weak self] in
-            await LiveTVGlassStreamSettle.waitRemainder(since: since)
-            guard !Task.isCancelled, let self else { return }
-            self.liveTVGlassReopenTask = nil
-            LiveTVGlassLiveTrace.noteOpen(url: stream.url, site: site, channel: stream.channel.name) // 2.4 T29
-            self.noteLiveTVGlassRefusalChainOpen(isRefusalRetry: false) // 2.4 T29 (F4)
-            self.applyResolvedLiveZap(stream, showsBanner: false)
-            onOpen?() // 2.3 T24 (R4-5)
-            self.armLiveTVGlassBackupTimer() // 2.3 T8: counted from this open request
-        }
-        liveTVGlassReopenTask = task
-        return task
-    }
-
-    /// The CC button's short press (Android `toggleLiveCaptions`, `P/PlayerViewModelLiveOverlay.kt:186-218`); returns
-    /// the note. Nothing persists (`persist: false`): films keep their own subtitle choice.
-    @MainActor
-    func toggleLiveTVGlassCaptions() -> String {
-        let tracks = subtitles.filter { $0.id != "off" }
-        let action = LiveTVGlassCaptionsRule.action(tracks: tracks.map {
-            LiveTVGlassCaptionsRule.Track(id: $0.id, name: $0.name, codec: $0.codec, isSelected: $0.isSelected)
-        })
-        let unavailable = L10n.string(
-            "live_overlay_captions_note_unavailable",
-            fallback: "Captions not available on this channel"
-        )
-        switch action {
-        case .unavailable:
-            return unavailable
-        case .turnOff:
-            let off = subtitles.first { $0.id == "off" }
-                ?? SubtitleTrack(id: "off", name: "Off", language: "", isSelected: false)
-            selectSubtitle(off, persist: false)
-            return L10n.string("live_overlay_captions_note_off", fallback: "Captions off")
-        case .turnOn(let id):
-            guard let track = tracks.first(where: { $0.id == id }) else { return unavailable }
-            selectSubtitle(track, persist: false)
-            return L10n.string("live_overlay_captions_note_on", fallback: "Captions on")
-        }
-    }
-
-    /// Sources (Android `onShowSourcesPanel`, `P/LiveTvPlayerOverlay.kt:455-460`; `showLiveSourcesPanel`,
-    /// `P/PlayerViewModelLiveOverlay.kt:421-485`). The playing copy is the bridge's current channel at its backup
-    /// index, else the context's channel (as LIVE). No bridge or no candidates (a Home start) shows the error.
-    /// Android's folder-lock-exempt list (Today's NFL Games) and its header message are not built.
-    @MainActor
-    func openLiveTVGlassSourcesPanel() {
-        guard isLiveTVGlassPlayer else { return }
-        liveTVGlassSourcesTask?.cancel()
-        liveTVGlassSources = LiveTVGlassSourcesState(isLoading: true)
-        openSidePanel(.liveTVGlassSources)
-        let bridge = IPTVLivePlaybackBridge.shared
-        guard bridge.isActive,
-              let candidatesProvider = LiveTVGlassPlayerSession.shared.sourceCandidates,
-              let current = bridge.currentChannel ?? liveTVGlass?.channel else {
-            liveTVGlassSources = LiveTVGlassSourcesState(hasError: true)
-            return
-        }
-        let backupIndex = bridge.currentChannelID == current.id ? bridge.currentBackupIndex : 0
-        let channels = candidatesProvider()
-        let profileID = ProfileSettings.activeProfileID ?? ""
-        liveTVGlassSourcesTask = Task { @MainActor [weak self] in
-            let options = await LiveTVGlassSourcesMatching.options(
-                current: current, backupIndex: backupIndex, channels: channels
-            )
-            guard !Task.isCancelled, let self, self.sidePanel == .liveTVGlassSources else { return }
-            self.liveTVGlassSources = LiveTVGlassSourcesState(options: options)
-            // Android attachFreeConnectionsToSources (`:497-523`): after the list shows; one provider at a time.
-            let withUsage = await LiveTVGlassSourcesMatching.withFreeConnections(options, profileID: profileID)
-            // Only the list still showing: a dismiss or a switch in the meantime keeps its own state.
-            guard !Task.isCancelled,
-                  self.sidePanel == .liveTVGlassSources,
-                  self.liveTVGlassSources.options.map(\.id) == options.map(\.id) else { return }
-            self.liveTVGlassSources.options = withUsage
-        }
-    }
-
-    /// A Sources row (Android `selectLiveSource`, `P/PlayerViewModelLiveOverlay.kt:534-590`). The current row closes
-    /// the panel; another resolves through the bridge (the glass resolver), reopens on one connection (C0019),
-    /// closes the panel and replaces the glass context with the picked copy (its new token refreshes the overlay).
-    /// No URL shows the error. Android's session events, its MediaSession title and LastWatched are not built.
-    @MainActor
-    func selectLiveTVGlassSource(_ option: LiveTVGlassSourceOption) {
-        guard isLiveTVGlassPlayer, let context = liveTVGlass else { return }
-        if option.isCurrent {
-            closeSidePanel()
-            return
-        }
-        liveTVGlassSourcesTask?.cancel()
-        liveZapTask?.cancel()
-        let bridge = IPTVLivePlaybackBridge.shared
-        let changeToken = beginLiveTVGlassChange()
-        liveZapTask = Task { @MainActor [weak self] in
-            defer { self?.endLiveTVGlassChange(changeToken) }
-            // tune(to:) is nil while the bridge is inactive (`IPTVLivePlaybackBridge.swift:151`).
-            let resolved = await bridge.tune(to: option.channel, backupIndex: option.backupIndex)
-            guard !Task.isCancelled, let self else { return }
-            guard let resolved else {
-                self.liveTVGlassSources.hasError = true
-                return
-            }
-            let opening = self.reopenLiveTVGlassStream(resolved, site: "player-sources")
-            self.closeSidePanel()
-            let picked = LiveTVGlassPlayerContext(
-                channelID: resolved.channel.id,
-                channelName: option.name,
-                logoURL: option.logoURL,
-                providerID: option.providerID,
-                providerName: option.providerName,
-                channel: resolved.channel,
-                programmes: resolved.programmes,
-                channelList: context.channelList
-            )
-            // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(picked)
-            self.liveTVGlass = picked
-            await opening.value // 2.3 T20: the change token spans the settle and the open
-        }
-    }
-
-    // MARK: - Glass live player recovery (2.3 T7)
-
-    /// The stall watch's and the end handler's channel key (Android `providerId to streamId`).
-    static func liveTVGlassWatchKey(_ context: LiveTVGlassPlayerContext) -> String {
-        "\(context.providerID.uuidString)/\(context.channelID)"
-    }
-
-    /// A monotonic clock in ms (Android `SystemClock.elapsedRealtime`).
-    private static func liveTVGlassNowMs() -> Int64 {
-        Int64(ProcessInfo.processInfo.systemUptime * 1_000)
-    }
-
-    private static func liveTVGlassSeconds(_ ms: Int64) -> String {
-        String(format: "%.1f", Double(ms) / 1_000)
-    }
-
-    /// A glass channel change, LIVE, Sources or reconnect task starts resolving (Android `liveZapJob` active).
-    @MainActor
-    private func beginLiveTVGlassChange() -> UUID {
-        // 2.3 T24 (R4-1): a newer change drops a pending open; the shared stop time stays, so the wait does not restart.
-        liveTVGlassReopenTask?.cancel()
-        liveTVGlassReopenTask = nil
-        let token = UUID()
-        liveTVGlassChangeToken = token
-        return token
-    }
-
-    /// That task ended; a newer one keeps its own token.
-    @MainActor
-    private func endLiveTVGlassChange(_ token: UUID) {
-        if liveTVGlassChangeToken == token { liveTVGlassChangeToken = nil }
-    }
-
-    /// Starts the 1 Hz stall watch (Android `startLiveStallWatch`, `P/PlayerViewModelLiveOverlay.kt:910-1161`); one
-    /// loop per player, kept across channel changes (a new channel key resets it).
-    @MainActor
-    private func startLiveTVGlassWatch() {
-        guard liveTVGlassWatchTask == nil else { return }
-        _ = LiveTVGlassNetworkReader.shared // starts its path monitor before a give-up reads it
-        liveTVGlassWatchTask = Task { @MainActor [weak self] in
-            let loop = LiveTVGlassWatchLoopState()
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled, let self else { return }
-                self.liveTVGlassWatchStep(loop)
-            }
-        }
-    }
-
-    /// Shutdown or a context end: the watch stops, a stream-end wait is dropped, the error screen goes.
-    /// With the switch off every value is already nil or false, so nothing is written.
-    @MainActor
-    private func stopLiveTVGlassRecovery() {
-        liveTVGlassWatchTask?.cancel()
-        liveTVGlassWatchTask = nil
-        // 2.3 T9: a running catch-up ends (false with the switch off: nothing is written).
-        endLiveTVGlassCatchUpSpeed(reason: "player stopped (shutdown or left the channel)")
-        liveTVGlassEndWaitToken = nil
-        liveTVGlassEndPending = false
-        if liveTVGlassErrorScreen != nil { liveTVGlassErrorScreen = nil }
-        // 2.3 T8: the open-error retry, a backup switch and the backup timer.
-        liveTVGlassErrorRetryTask?.cancel()
-        liveTVGlassErrorRetryTask = nil
-        liveTVGlassBackupTask?.cancel()
-        liveTVGlassBackupTask = nil
-        liveTVGlassBackupRun = nil
-        liveTVGlassBackupTimerTask?.cancel()
-        liveTVGlassBackupTimerTask = nil
-        liveTVGlassBackupRecentTask?.cancel() // 2.3 T10
-        liveTVGlassBackupRecentTask = nil
-        liveTVGlassReopenTask?.cancel() // 2.3 T20: a pending glass open
-        liveTVGlassReopenTask = nil
-        liveTVGlassRejoinTask?.cancel() // 2.4 T11: a rejoin client check or reopen (nil with the switch off)
-        liveTVGlassRejoinTask = nil
-    }
-
-    /// 2.3 T10 (Android `releaseForBackground`, P/PlayerRuntimeControllerMpv.kt:288-301, `errorRetryJob?.cancel()`):
-    /// the controller stops the live stream for the background; nothing may open one meanwhile. Cancels a channel
-    /// change or stream-end reconnect wait (both `liveZapTask`; the wait clears its own flag and banner), the
-    /// open-error retry, a backup switch, the backup timer and the backup's Recently Watched wait.
-    @MainActor
-    private func cancelLiveTVGlassOpensForBackground() {
-        // 2.3 T24 (R4-2): the controller's release stop follows this hook.
-        LiveTVGlassLiveTrace.log("release background site=player") // 2.4 T29
-        if aetherController?.engine.state != .idle {
-            LiveTVGlassStreamSettle.noteStop(reason: "player-background", url: liveTVGlassActiveURL)
-        }
-        liveZapTask?.cancel()
-        liveZapTask = nil
-        liveTVGlassReopenTask?.cancel() // 2.3 T20: a pending glass open (the settle wait)
-        liveTVGlassReopenTask = nil
-        liveTVGlassRejoinTask?.cancel() // 2.4 T11: a rejoin check or reopen (also `liveZapTask` while it runs)
-        liveTVGlassRejoinTask = nil
-        liveTVGlassErrorRetryTask?.cancel()
-        liveTVGlassErrorRetryTask = nil
-        liveTVGlassBackupTask?.cancel()
-        liveTVGlassBackupTask = nil
-        liveTVGlassBackupRun = nil
-        liveTVGlassBackupTimerTask?.cancel()
-        liveTVGlassBackupTimerTask = nil
-        liveTVGlassBackupRecentTask?.cancel()
-        liveTVGlassBackupRecentTask = nil
-        // 2.3 T18 (R2-2): the cancelled zap never opened; the next zap counts from the playing channel.
-        liveTVGlassZapIndex = nil
-    }
-
-    /// 2.3 T10 (Android `resumeForLifecycle`, P/PlayerRuntimeControllerMpv.kt:322-345, and the ON_RESUME live-edge
-    /// reconnect, P/PlayerScreen.kt:891-916): the way back from a background release opens exactly one stream.
-    /// 2.4 T12: a channel locked again is refused by `reconnectLiveTVGlassToLiveEdge`, which closes the player
-    /// (Android `closeBecauseLocked`, P/PlayerScreen.kt:924-933).
-    @MainActor
-    private func resumeLiveTVGlassAfterBackground() {
-        let bridge = IPTVLivePlaybackBridge.shared
-        let action = LiveTVGlassBackgroundPolicy.resumeAction(
-            isLiveChannel: isLiveTVGlassPlayer && isLiveStream,
-            releasedForBackground: true,
-            crashRecoveryPending: false,
-            reconnectFollows: (bridge.currentChannel ?? liveTVGlass?.channel) != nil
-        )
-        print("[LiveTVGlass] LIVE_BACKGROUND_RESUME: action=\(action)")
-        switch action {
-        case .none:
-            return
-        case .leaveToReconnect:
-            reconnectLiveTVGlassToLiveEdge()
-        case .rebuildPlaying:
-            // Android rebuilds only with a stream URL (`currentStreamUrl.isNotEmpty()`).
-            guard let lastURL = activeStreamURL, !lastURL.allSatisfy(\.isWhitespace) else { return }
-            reopenLiveTVGlassLastURL()
-        }
-    }
-
-    /// One second of the watch (Android's loop body). Only on AetherEngine: as Android's MPV, mpv has no watch.
-    @MainActor
-    private func liveTVGlassWatchStep(_ loop: LiveTVGlassWatchLoopState) {
-        guard !didShutdown, let context = liveTVGlass,
-              activeEngineKind == .aether, let aether = aetherController else {
-            loop.reset()
-            liveTVGlassTuneInPlayerGone() // 2.3 T9
-            return
-        }
-        let engine = aether.engine
-        let key = Self.liveTVGlassWatchKey(context)
-        let nowMs = Self.liveTVGlassNowMs()
-        let generation = sessionCoordinator.loadGeneration
-        // 2.3 T9: the catch-up's second (Android's tune-in watch, its own 1 s loop there), before any early return.
-        liveTVGlassTuneInStep(aether: aether, key: key, nowMs: nowMs)
-        // Android liveLastFirstFrameAtMs: when the current load's first frame came (the stream-end policy reads it).
-        if engine.hasFirstFrameReadyForDisplay, liveTVGlassFirstFrameGeneration != generation {
-            liveTVGlassFirstFrameGeneration = generation
-            liveTVGlassFirstFrameAtMs = nowMs
-            liveTVGlassErrorRetryCount = 0 // 2.3 T8: Android resetErrorRetryState on the first frame
-            resetLiveTVGlassRefusalChain() // 2.4 T29 (F4)
-        }
-        // Retry clears the latched give-up and the tries; a channel change asked for this channel arms its open wait.
-        let zapOpened = liveTVGlassZapOpenKey != nil && liveTVGlassZapOpenKey == key
-        if key != loop.watchedKey || liveTVGlassStallResetRequested || zapOpened {
-            let retryPressed = key == loop.watchedKey && liveTVGlassStallResetRequested
-            // No channel watched yet = the player's first open.
-            let firstOpen = loop.watchedKey == nil
-            liveTVGlassStallResetRequested = false
-            if zapOpened { liveTVGlassZapOpenKey = nil }
-            loop.watch.reset()
-            loop.noBytes.reset()
-            loop.watchedKey = key
-            if retryPressed || zapOpened {
-                // Retry and an Up/Down or mini guide change get one 15 s try, then the give-up screen.
-                loop.watch.noteOpenStarted(nowMs: nowMs, singleTry: true)
-            } else if firstOpen {
-                loop.watch.noteOpenStarted(nowMs: nowMs, singleTry: true, firstOpen: true)
-            }
-        }
-
-        let phase = engine.playbackPhase
-        let isPlayingPhase = phase == .playing
-        let buffering: Bool
-        switch phase {
-        case .rebuffering, .stalled: buffering = true
-        default: buffering = false
-        }
-        let route = engine.videoRoute
-        let hasVideoRoute = route == .loopback || route == .software || route == .remoteBypass
-        let userPaused = Self.liveTVGlassViewerPaused(aether) // 2.4 T92: not the player's own stop
-        var statusIsError = false
-        if case .error = status { statusIsError = true }
-        let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
-        let appActive = UIApplication.shared.applicationState == .active
-        // Android connectionWait: here the controller's lifecycle reload and the silent failover own the session.
-        // 2.3 T8: an open-error retry waiting (Android errorRetryJob) counts too.
-        let connectionWait = aether.isLifecycleReloadPending || isFailingOver || isReloadingStream
-            || liveTVGlassErrorRetryTask != nil
-        let changeInFlight = liveTVGlassChangeInFlight
-        // Remote HLS (.remoteBypass) and no telemetry are not counted, as Android's HLS.
-        let bytesCounted = (route == .loopback || route == .software) && engine.liveTelemetry != nil
-
-        // The open wait runs first, so it also covers a reopen whose load has not started yet.
-        if loop.watch.openWaitPending {
-            let completed = LiveTVGlassStallRules.openWaitCompleted(
-                firstOpen: loop.watch.openWaitForFirstOpen,
-                openStartedSinceRequest: liveTVGlassOpenRequestGeneration.map { $0 != generation } ?? false,
-                hasPlayer: true,
-                firstFrame: engine.hasFirstFrameReadyForDisplay,
-                ready: isPlayingPhase
-            )
-            let openEligible = LiveTVGlassStallRules.openWaitEligible(
-                userPaused: userPaused,
-                hasError: hasError,
-                locked: false,
-                endPending: liveTVGlassEndPending,
-                connectionWait: connectionWait || !appActive,
-                zapInFlight: changeInFlight,
-                errorShownThisOpen: loop.watch.openErrorShownThisOpen,
-                sourcesPanelOpen: sidePanel == .liveTVGlassSources
-            )
-            let openAction = loop.watch.sampleOpen(nowMs: nowMs, completed: completed, eligible: openEligible)
-            if openAction != .none {
-                handleLiveTVGlassStallAction(openAction, loop: loop, key: key, nowMs: nowMs, bytesCounted: bytesCounted)
-                return
-            }
-        }
-
-        let renderedFrames = loop.frames.sample(engine: engine, loadGeneration: generation, nowMs: nowMs)
-        let eligible = LiveTVGlassStallRules.stallEligible(
-            userPaused: userPaused,
-            playWhenReady: appActive && !didShutdown,
-            hasError: hasError,
-            locked: false,
-            endPending: liveTVGlassEndPending,
-            connectionWait: connectionWait,
-            zapInFlight: changeInFlight
-        )
-        traceLiveTVGlassStill(
-            aether: aether, loop: loop, loadGeneration: generation, nowMs: nowMs,
-            watched: eligible && hasRenderedFirstFrame, bytesCounted: bytesCounted
-        )
-        // Buffering after the first frame with no source bytes for 5 s: a silent reopen.
-        let noBytesMs = loop.noBytes.sample(
-            nowMs: nowMs,
-            totalBytes: bytesCounted ? engine.liveTelemetry?.demuxerBytesFetched : nil,
-            eligible: eligible && hasRenderedFirstFrame,
-            loading: buffering,
-            buffering: buffering
-        )
-        // The 3 s path (picture frozen, sound playing) and the arm-at-open of the 15 s path.
-        let playing = eligible && isPlayingPhase && hasVideoRoute
-        let seconds = engine.currentTime
-        let positionMs = seconds.isFinite ? Int64(seconds * 1_000) : 0
-        let action = loop.watch.sample(
-            nowMs: nowMs,
-            renderedFrames: renderedFrames,
-            positionMs: positionMs,
-            eligible: eligible,
-            playing: playing,
-            armAtOpen: playing,
-            noBytesMs: noBytesMs
-        )
-        handleLiveTVGlassStallAction(action, loop: loop, key: key, nowMs: nowMs, bytesCounted: bytesCounted)
-    }
-
-    /// 2.4 T95: while the picture stands still by itself, one trace line a second with where the bytes are. Only logs.
-    @MainActor
-    private func traceLiveTVGlassStill(
-        aether: AetherPlaybackController, loop: LiveTVGlassWatchLoopState, loadGeneration: UInt64, nowMs: Int64,
-        watched: Bool, bytesCounted: Bool
-    ) {
-        let engine = aether.engine
-        let telemetry = bytesCounted ? engine.liveTelemetry : nil
-        let position = engine.currentTime
-        guard let due = loop.still.sample(
-            loadGeneration: loadGeneration, positionSec: position, bytes: telemetry?.demuxerBytesFetched, watched: watched
-        ) else { return }
-        // Only the loopback route cuts pieces.
-        let cut: (cutAheadSec: Double?, sinceCutSec: Int64?) = engine.videoRoute == .loopback
-            ? LiveTVGlassLiveTrace.cutEdge.ahead(positionSec: position, nowMs: nowMs) : (nil, nil)
-        LiveTVGlassLiveTrace.noteStill(LiveTVGlassStillWatch.event(
-            due, positionSec: position, bytes: telemetry?.demuxerBytesFetched,
-            unreadBytes: telemetry?.readerWindowAheadBytes, readingAgeMs: aether.liveTVGlassTelemetryAgeMs(nowMs: nowMs),
-            cutAheadSec: cut.cutAheadSec, sinceCutSec: cut.sinceCutSec, enginePaused: engine.state == .paused
-        ))
-    }
-
-    /// Android `handleStallAction`: reopen, or the give-up screen with its cause line. No VPN gate.
-    @MainActor
-    private func handleLiveTVGlassStallAction(
-        _ action: LiveTVGlassStallWatch.Action,
-        loop: LiveTVGlassWatchLoopState,
-        key: String,
-        nowMs: Int64,
-        bytesCounted: Bool
-    ) {
-        let maxTries = LiveTVGlassStallPolicy.MAX_TRIES
-        switch action {
-        case .none:
-            return
-        case .reopen(let stalledMs, let tryNumber, let noBytesMs, let openWaitMs):
-            if let openWaitMs {
-                print("[LiveTVGlass] live open wait: no first frame after \(openWaitMs / 1_000)s, reopen count=\(tryNumber)/\(maxTries) channel=\(key)")
-            } else if let noBytesMs {
-                print("[LiveTVGlass] no-bytes reopen silent=\(Self.liveTVGlassSeconds(noBytesMs))s count=\(tryNumber)/\(maxTries) channel=\(key)")
-            } else if let stalledMs {
-                print("[LiveTVGlass] video stall reopen stalled=\(Self.liveTVGlassSeconds(stalledMs))s count=\(tryNumber)/\(maxTries) channel=\(key)")
-            } else {
-                // A reopen before any frame (armed at open) says firstFrame=false.
-                let firstFrameNote = hasRenderedFirstFrame ? "" : " firstFrame=false"
-                print("[LiveTVGlass] live stall reconnect try=\(tryNumber) channel=\(key)\(firstFrameNote)")
-            }
-            // Android noteLiveOpenRequested: the open wait counts from the open this asks for.
-            liveTVGlassOpenRequestGeneration = sessionCoordinator.loadGeneration
-            // A Home start has no bridge: it reopens the URL it last played.
-            reconnectLiveTVGlassToLiveEdge(appInitiated: false, mustRestore: !IPTVLivePlaybackBridge.shared.isActive)
-        case .giveUp(let stalledMs, let noBytesMs, let openWaitMs):
-            let silentMs = noBytesMs ?? loop.noBytes.silentForMs(nowMs: nowMs)
-            // A give-up from the open wait says "no data", not the byte clock's reading.
-            let cause = LiveTVGlassStallRules.giveUpCause(
-                counted: bytesCounted,
-                silentMs: silentMs,
-                online: LiveTVGlassNetworkReader.shared.isOnline,
-                openNeverCompleted: openWaitMs != nil
-            )
-            let path: String
-            if openWaitMs != nil {
-                path = "open-wait"
-            } else if noBytesMs != nil {
-                path = "no-bytes"
-            } else if let stalledMs {
-                path = "video-stall stalled=\(Self.liveTVGlassSeconds(stalledMs))s"
-            } else {
-                path = "15s"
-            }
-            print("[LiveTVGlass] live stall reconnect gave up count=\(maxTries)/\(maxTries) path=\(path) cause=\(cause.logName) channel=\(key)")
-            liveTVGlassStallGaveUp(cause: cause)
-        }
-    }
-
-    /// The stall watch's give-up, after its reopens are used.
-    @MainActor
-    private func liveTVGlassStallGaveUp(cause: LiveTVGlassGiveUpCause) {
-        // 2.3 T8: backup stream first (Android STALL); the give-up screen is what runs when there is none.
-        let showGaveUp: @MainActor () -> Void = { [weak self] in self?.showLiveTVGlassGaveUpError(cause: cause) }
-        if startLiveTVGlassBackup(.stall, onNoBackup: showGaveUp) { return }
-        showLiveTVGlassGaveUpError(cause: cause)
-    }
-
-    /// The stream-end handler's give-up, after its reconnects are used.
-    @MainActor
-    private func liveTVGlassStreamEndGaveUp() {
-        // 2.3 T8: backup stream first (STALL); the stream-ended screen is what runs when there is none.
-        let showEnded: @MainActor () -> Void = { [weak self] in self?.showLiveTVGlassStreamEndedError() }
-        if startLiveTVGlassBackup(.stall, onNoBackup: showEnded) { return }
-        showLiveTVGlassStreamEndedError()
-    }
-
-    /// Android `showLiveGaveUpError`: the headline and the cause line; the engine stops under it, so its sound stops
-    /// and nothing clears the screen but Retry, Up/Down or Back.
-    @MainActor
-    private func showLiveTVGlassGaveUpError(cause: LiveTVGlassGiveUpCause) {
-        liveTVGlassBannerTask?.cancel()
-        liveTVGlassBannerName = nil
-        if LiveTVGlassErrorScreenPolicy.stopsPlayer(.gaveUp), activeEngineKind == .aether {
-            if aetherController?.engine.state != .idle { // 2.3 T24 (R4-2)
-                LiveTVGlassStreamSettle.noteStop(reason: "player-gaveup", url: liveTVGlassActiveURL)
-            }
-            aetherController?.engine.stop(resetDisplayCriteria: false)
-        }
-        presentLiveTVGlassErrorScreen(.gaveUp(cause: cause))
-    }
-
-    /// Android `showLiveStreamEndedError`: no "Reconnecting…" banner over it; the player is not stopped.
-    @MainActor
-    func showLiveTVGlassStreamEndedError() {
-        liveTVGlassBannerTask?.cancel()
-        liveTVGlassBannerName = nil
-        presentLiveTVGlassErrorScreen(.streamEnded())
-    }
-
-    @MainActor
-    private func presentLiveTVGlassErrorScreen(_ screen: LiveTVGlassErrorScreenState) {
-        cancelPauseOverlaySchedule()
-        showPauseOverlay = false
-        liveTVGlassErrorScreen = screen
-    }
-
-    /// Android `retryLiveAfterGiveUp`: clears the screen, asks the watch to reset (its give-up is latched) and
-    /// reopens the channel as a restore, so a Retry with no fresh address still reopens the last one.
-    @MainActor
-    func retryLiveTVGlassAfterGiveUp() {
-        let channelLabel = liveTVGlass.map(PlayerViewModel.liveTVGlassWatchKey) ?? "nil"
-        print("[LiveTVGlass] live give-up retry pressed channel=\(channelLabel)")
-        liveTVGlassErrorScreen = nil
-        liveTVGlassStallResetRequested = true
-        // 2.3 T8: Retry resets the open-error retries (Android resetErrorRetryState).
-        liveTVGlassErrorRetryCount = 0
-        resetLiveTVGlassRefusalChain() // 2.4 T29 (F4)
-        liveTVGlassErrorRetryTask?.cancel()
-        liveTVGlassErrorRetryTask = nil
-        // The watch's open wait (one attempt for a Retry) counts from the open this asks for.
-        liveTVGlassOpenRequestGeneration = sessionCoordinator.loadGeneration
-        reconnectLiveTVGlassToLiveEdge(appInitiated: true, mustRestore: LiveTVGlassErrorScreenPolicy.RETRY_MUST_RESTORE)
-    }
-
-    /// A restore with no channel to resolve (a Home start): the URL the player last played, on one connection
-    /// (C0019); none shows the stream-ended screen.
-    @MainActor
-    private func reopenLiveTVGlassLastURL(refusalRetry: Bool = false) { // 2.4 T29 (F4): a refusal retry keeps its chain
-        guard let lastURLString = activeStreamURL,
-              !lastURLString.allSatisfy(\.isWhitespace),
-              let lastURL = URL(string: lastURLString) else {
-            showLiveTVGlassStreamEndedError()
-            return
-        }
-        liveTVGlassErrorScreen = nil
-        scenePauseIntentPending = false
-        cancelPauseOverlaySchedule()
-        showPauseOverlay = false
-        LiveTVGlassLiveTrace.start() // 2.4 T29: a glass load site
-        let changeToken = beginLiveTVGlassChange() // 2.3 T24 (R4-2): held across the settle, as the other reopens
-        if activeEngineKind == .aether {
-            if aetherController?.engine.state != .idle { // 2.3 T24 (R4-2)
-                LiveTVGlassStreamSettle.noteStop(reason: "player-lasturl", url: liveTVGlassActiveURL)
-            }
-            aetherController?.engine.stop(resetDisplayCriteria: false)
-        }
-        liveStreamStartedAt = Date()
-        reloadAttempts = 0
-        retriedLiveURLs = []
-        failedStreamURLs = []
-        let prepared = PreparedNextStream(
-            url: lastURL,
-            httpHeaders: activeHTTPHeaders,
-            subtitleLine: subtitle,
-            subtitles: [],
-            filename: activeFilename
-        )
-        // 2.3 T24 (R4-2): the open waits out the settle after the last glass stop, as reopenLiveTVGlassStream.
-        liveTVGlassReopenTask = Task { @MainActor [weak self] in
-            defer { self?.endLiveTVGlassChange(changeToken) }
-            await LiveTVGlassStreamSettle.waitRemainder(since: LiveTVGlassStreamSettle.lastStopUptime)
-            guard !Task.isCancelled, let self else { return }
-            self.liveTVGlassReopenTask = nil
-            LiveTVGlassLiveTrace.noteOpen(
-                url: lastURL,
-                site: refusalRetry ? "player-refusal-retry" : "player-lasturl",
-                channel: self.title
-            ) // 2.4 T29
-            self.noteLiveTVGlassRefusalChainOpen(isRefusalRetry: refusalRetry) // 2.4 T29 (F4)
-            self.replaceStream(prepared: prepared, episode: nil, resumeFrom: nil)
-            self.armLiveTVGlassBackupTimer() // 2.3 T8: counted from this open request
-        }
-    }
-
-    /// Android `onLiveStreamEnded` (`P/PlayerLiveStreamEnd.kt:40-171`), called by `tick` once per load: the provider
-    /// closed the stream. Reconnect after a growing wait with "Reconnecting…" in the name banner, or give up.
-    @MainActor
-    private func handleLiveTVGlassStreamEnded() {
-        guard let context = liveTVGlass else { return }
-        // The old channel ending while the viewer's channel change resolves is not a provider close.
-        if liveTVGlassChangeInFlight {
-            print("[LiveTVGlass] LIVE_END: ignored, channel change in flight")
-            return
-        }
-        let key = Self.liveTVGlassWatchKey(context)
-        if key != liveTVGlassEndKey {
-            liveTVGlassEndKey = key
-            liveTVGlassEndPolicy.reset()
-        }
-        let decision = liveTVGlassEndPolicy.onEnded(
-            nowMs: Self.liveTVGlassNowMs(),
-            isLive: true,
-            inBackground: UIApplication.shared.applicationState != .active,
-            viewerLeft: didShutdown,
-            firstFrameAtMs: liveTVGlassFirstFrameAtMs
-        )
-        switch decision {
-        case .natural:
-            return
-        case .ignore:
-            print("[LiveTVGlass] LIVE_END: ignored (background or leaving) channel=\(key)")
-        case .reconnect(let tryNumber, let delayMs):
-            print("[LiveTVGlass] LIVE_END: provider closed channel=\(key), reconnect try=\(tryNumber) in \(delayMs) ms")
-            let reconnectingText = L10n.string("live_stream_reconnecting", fallback: "Reconnecting…")
-            // The wait is the change task (Android channelSwitchJob), so a zap, LIVE or Sources cancels it.
-            liveZapTask?.cancel()
-            // The stall watch must not also reconnect or count this close while the wait runs.
-            liveTVGlassEndPending = true
-            liveTVGlassBannerTask?.cancel()
-            liveTVGlassBannerName = reconnectingText
-            let endGeneration = sessionCoordinator.loadGeneration
-            let waitToken = UUID()
-            liveTVGlassEndWaitToken = waitToken
-            liveZapTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
-                // Only the newest wait clears the flag (Android liveEndWaitJob === self); shutdown dropped it.
-                guard let self, self.liveTVGlassEndWaitToken == waitToken else { return }
-                self.liveTVGlassEndWaitToken = nil
-                self.liveTVGlassEndPending = false
-                if Task.isCancelled {
-                    // A cancelled wait leaves no "Reconnecting…"; a zap's name banner keeps its own text.
-                    if self.liveTVGlassBannerName == reconnectingText { self.liveTVGlassBannerName = nil }
-                    return
-                }
-                let stillHere = self.liveTVGlass.map(PlayerViewModel.liveTVGlassWatchKey) == key
-                guard stillHere,
-                      self.sessionCoordinator.loadGeneration == endGeneration,
-                      !self.liveTVGlassChangeInFlight,
-                      UIApplication.shared.applicationState == .active,
-                      !self.didShutdown else {
-                    self.liveTVGlassBannerName = nil
-                    return
-                }
-                self.liveTVGlassBannerTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    guard !Task.isCancelled, let self else { return }
-                    self.liveTVGlassBannerName = nil
-                }
-                self.reconnectLiveTVGlassToLiveEdge(
-                    appInitiated: false,
-                    mustRestore: !IPTVLivePlaybackBridge.shared.isActive
-                )
-                // 2.3 T8: this reconnect's change token, so the backup timer knows it (Android liveEndReconnectJob).
-                self.liveTVGlassEndReconnectToken = self.liveTVGlassChangeToken
-            }
-        case .giveUp:
-            print("[LiveTVGlass] LIVE_END: gave up channel=\(key)")
-            liveTVGlassEndPending = false
-            liveTVGlassBannerTask?.cancel()
-            liveTVGlassBannerName = nil
-            liveTVGlassStreamEndGaveUp()
-        }
-    }
-
-    // MARK: - Glass live player catch-up after tune-in (2.3 T9)
-
-    /// Android `audioPathOf` (`P/PlayerLiveTuneIn.kt:290-293`) on AetherEngine: a Dolby bitstream sent
-    /// unchanged (`.streamCopy`) is PASSTHROUGH; `.none` (no session or no audio picked yet) is no selected track; the
-    /// rest, copied AAC included, is played as PCM by the system or the engine.
-    @MainActor
-    private static func liveTVGlassAudioPath(_ engine: AetherEngine) -> LiveTVGlassAudioPath? {
-        guard engine.audioDelivery != .none else { return nil }
-        return LiveTVGlassTuneInRules.audioPath(
-            copiedUnchanged: engine.audioDelivery == .streamCopy,
-            codec: liveTVGlassAudioCodec(engine)
-        )
-    }
-
-    /// The playing audio track's codec as libavcodec names it ("aac", "ac3"); nil when the engine names no track.
-    @MainActor
-    private static func liveTVGlassAudioCodec(_ engine: AetherEngine) -> String? {
-        guard let active = engine.activeAudioTrackIndex else { return nil }
-        return engine.audioTracks.first(where: { $0.id == active })?.codec
-    }
-
-    /// Android `catchUpTrackEndReason`.
-    private static func liveTVGlassCatchUpTrackEndReason(_ path: LiveTVGlassAudioPath?) -> String {
-        path == nil ? "player released or tracks cleared (no audio track selected)" : "audio track is not PCM-decoded"
-    }
-
-    /// The "Catch up after tune-in" row of the active profile, read when the step needs it.
-    @MainActor
-    private func liveTVGlassCatchUpEnabled() -> Bool {
-        ProfileSettings.activeProfileID.flatMap { LiveTVGlassDisplayOptions(profileID: $0) }?.catchUpAfterTuneIn ?? false
-    }
-
-    /// Android `player == null` in `liveTuneInTick`: no AetherEngine player (shutdown, mpv, context gone).
-    @MainActor
-    private func liveTVGlassTuneInPlayerGone() {
-        let rt = liveTVGlassTuneIn
-        if rt.fast {
-            // No engine to set back: the next player starts at the viewer's speed.
-            rt.fast = false
-            rt.catchUpDone = true
-            print("[LiveTVGlass] catch-up method=SPEED end=-1s start=\(rt.fastStartAheadSec)s reason=player released (Home or left the player) elapsed=\((Self.liveTVGlassNowMs() - rt.fastStartedAtMs) / 1_000)s")
-            LiveTVGlassLiveTrace.log("catchup end reason=player released start=\(rt.fastStartAheadSec)s \(rt.reserveLow.text)")
-        }
-        rt.fastLoadGeneration = nil
-        rt.lastLoadGeneration = nil
-    }
-
-    /// 2.4 T92: the engine reads paused and it is not the player's own stop (`LiveTVGlassEnginePause`).
-    @MainActor
-    private static func liveTVGlassViewerPaused(_ aether: AetherPlaybackController) -> Bool {
-        LiveTVGlassEnginePause.viewerPaused(
-            enginePaused: aether.engine.state == .paused, enginePause: aether.liveTVGlassEnginePause()
-        )
-    }
-
-    /// Android `liveTuneInTick` (`P/PlayerLiveTuneIn.kt:236-326`): the catch-up and (2.4 T11) the rejoin watch. A
-    /// tune-in is one backup-coordinator generation; an open is a new load generation of the session coordinator.
-    @MainActor
-    private func liveTVGlassTuneInStep(aether: AetherPlaybackController, key: String, nowMs: Int64) {
-        let rt = liveTVGlassTuneIn
-        let engine = aether.engine
-        LiveTVGlassEdgeTrace.shared.follow(engine) // 2.4 T109: trace only
-        if rt.generation != liveTVGlassBackup.generation {
-            endLiveTVGlassCatchUpSpeed(reason: "new tune-in")
-            rt.resetFor(liveTVGlassBackup.generation)
-            // 2.4 T11: the reset cleared the own opens; an adopted preview's open is still this device's own.
-            if let adoptedOpenAt = liveTVGlassAdoptedOpenAt { rt.noteOwnOpen(startedAt: adoptedOpenAt) }
-        }
-        let buffer = aether.liveTVGlassBufferAheadMs()
-        let aheadSec = max(0, buffer.aheadMs / 1_000)
-        // 2.4 T80: the PCM catch-up's reading, the engine's segment cache included; 2.4 T87: the rejoin watch's too.
-        let downloadedSec = max(0, aether.liveTVGlassDownloadedAheadMs(playerAheadMs: buffer.aheadMs) / 1_000)
-        let loadGeneration = sessionCoordinator.loadGeneration
-
-        // An open (a new load: Home return, LIVE, a reconnect, a zap) opens the catch-up decision again.
-        let opened = rt.lastLoadGeneration != loadGeneration
-        rt.lastLoadGeneration = loadGeneration
-        if opened {
-            rt.openedNow()
-            rt.catchUpDone = false
-            rt.catchUpWindowStartMs = 0
-            rt.readySinceMs = 0
-            // 2.4 T11: this open's own addresses join the tune-in's set (read off main; never with the row or switch off).
-            if liveTVGlassRejoinEnabled() { sampleLiveTVGlassOwnAddresses(generation: rt.generation) }
-        }
-        // 2.4 T109: and only away from the item's own live edge.
-        let edgeDistanceSec = LiveTVGlassTuneInRules.edgeDistanceSec(
-            positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime
-        )
-        // 2.4 T105: the PCM catch-up runs only while the source delivers.
-        rt.edgeWatch.note(edgeSec: engine.currentItemLiveEdgeTime, nowMs: nowMs)
-        let sourceQuiet = LiveTVGlassTuneInRules.catchUpSourceIsQuiet(
-            quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: engine.liveTargetDurationSeconds,
-            seenStepSec: rt.edgeWatch.stepSec(nowMs: nowMs)
-        )
-        // A viewer who paused chose to be behind: no catch-up start until this device's next open.
-        // 2.4 T92: the player's own stop (a quiet source, a fresh item) is not one.
-        if Self.liveTVGlassViewerPaused(aether) { rt.pausedSinceOpen = true }
-
-        // Wait for a playing picture, then let the buffer settle.
-        var statusIsError = false
-        if case .error = status { statusIsError = true }
-        let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
-        let ready = hasRenderedFirstFrame && engine.playbackPhase == .playing && !hasError
-        if !ready {
-            rt.readySinceMs = 0
-        } else if rt.readySinceMs == 0 {
-            rt.readySinceMs = nowMs
-        }
-        let settled = ready && nowMs - rt.readySinceMs >= LiveTVGlassTuneInRules.SETTLE_MS
-
-        // A rebuilt player. tvOS: a reload of the same URL keeps the engine's rate (AetherEngine `rateSurvivesLoad`),
-        // so the viewer's speed is set back explicitly.
-        if rt.fast, rt.fastLoadGeneration != loadGeneration {
-            rt.fast = false
-            rt.fastLoadGeneration = nil
-            logLiveTVGlassCatchUpEdge("end rebuilt", engine) // 2.4 T109: already the new item's values
-            engine.setRate(playbackSpeed.rawValue)
-            print("[LiveTVGlass] catch-up method=SPEED ended: the player was rebuilt (new instance runs at the viewer's speed)")
-            LiveTVGlassLiveTrace.log("catchup end reason=player rebuilt start=\(rt.fastStartAheadSec)s \(rt.reserveLow.text)")
-        }
-        // A running PCM catch-up ends when the buffer is under the target, the setting goes off, or the track turns Dolby.
-        // 2.4 T11: the channel the rejoin watch reads (nil on a Home start: the watch reads nothing).
-        let rejoinChannel = IPTVLivePlaybackBridge.shared.currentChannel ?? liveTVGlass?.channel
-        if rt.fast {
-            rt.reserveLow.note(playerAheadMs: buffer.aheadMs) // 2.4 T113
-            let path = Self.liveTVGlassAudioPath(engine)
-            if rt.reopenRunning {
-                // 2.4 T11: a rejoin reopen's break is named as such.
-                endLiveTVGlassCatchUpSpeed(reason: "rejoin reopen", endAheadSec: downloadedSec)
-            } else if rt.pausedSinceOpen {
-                endLiveTVGlassCatchUpSpeed(reason: "paused by the viewer", endAheadSec: downloadedSec)
-            } else if !liveTVGlassCatchUpEnabled() {
-                endLiveTVGlassCatchUpSpeed(reason: "setting turned off", endAheadSec: downloadedSec)
-            } else if path != .pcm {
-                endLiveTVGlassCatchUpSpeed(reason: Self.liveTVGlassCatchUpTrackEndReason(path), endAheadSec: downloadedSec)
-            } else if liveTVGlassEndPending {
-                // A stream that ended reads 0 s ahead: that is the end, not the target reached.
-                rt.catchUpSpeedOff = true // 2.4 T105
-                endLiveTVGlassCatchUpSpeed(reason: "stream ended", endAheadSec: downloadedSec)
-            } else if edgeDistanceSec != nil, LiveTVGlassTuneInRules.catchUpSpeedIsDone(bufferAheadSec: downloadedSec) {
-                // 2.4 T111: without an edge only the player's own few seconds are read, which is not the target reached.
-                endLiveTVGlassCatchUpSpeed(reason: "reached", endAheadSec: downloadedSec)
-            } else if let stop = LiveTVGlassTuneInRules.catchUpSpeedStopReason(
-                edgeDistanceSec: edgeDistanceSec, unknownLooks: rt.unknownEdgeLooks,
-                playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
-            ) {
-                // 2.4 T105: back to the viewer's speed at once, and not again in this tune-in.
-                rt.catchUpSpeedOff = true
-                endLiveTVGlassCatchUpSpeed(reason: stop, endAheadSec: downloadedSec, playerAheadSec: aheadSec)
-            } else if nowMs - rt.fastStartedAtMs > LiveTVGlassTuneInRules.CATCH_UP_MAX_MS {
-                endLiveTVGlassCatchUpSpeed(reason: "time limit", endAheadSec: downloadedSec)
-            }
-            // 2.4 T11 (Android review M2): the rejoin watch runs during a catch-up too; a reopen ends it as a rebuilt player.
-            if settled, !liveTVGlassChangeInFlight, !liveTVGlassRejoinRunning {
-                liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, targetDurationSec: engine.liveTargetDurationSeconds, nowMs: nowMs)
-            }
-            return
-        }
-        if rt.catchUpDone && rt.rejoinResolved { return }
-        // Android `channelSwitchJob?.isActive`: a change, LIVE, Sources or reconnect resolving, or a rejoin check running.
-        if !settled || liveTVGlassChangeInFlight || liveTVGlassRejoinRunning { return }
-        // 2.4 T11: the watch reads the clients for the whole tune-in; the catch-up decision does not wait for it.
-        liveTVGlassRejoinWatchTick(channel: rejoinChannel, aheadSec: downloadedSec, targetDurationSec: engine.liveTargetDurationSeconds, nowMs: nowMs)
-        if !rt.catchUpDone {
-            runLiveTVGlassCatchUp(aether: aether, key: key, playerAheadSec: aheadSec, downloadedSec: downloadedSec, edgeDistanceSec: edgeDistanceSec, sourceQuiet: sourceQuiet, buffer: buffer, nowMs: nowMs)
-        }
-    }
-
-    // MARK: - Glass rejoin after a cold start (2.4 T11; Android `P/PlayerLiveTuneIn.kt:328-692`)
-
-    /// "Rejoin after a cold start": the switch and the active profile's row, re-read at each use.
-    @MainActor
-    private func liveTVGlassRejoinEnabled() -> Bool {
-        let profileID = ProfileSettings.activeProfileID
-        guard LiveTVGlassSwitch.isOn(profileID: profileID) else { return false }
-        return profileID.flatMap { LiveTVGlassDisplayOptions(profileID: $0) }?.rejoinAfterColdStart ?? false
-    }
-
-    /// One rejoin line in Export Diagnostics (Android `Log.i(TAG_REJOIN, …)`); never a URL, token, address or uuid.
-    private static func logLiveTVGlassRejoin(_ line: String) {
-        PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlassRejoin", message: line)
-    }
-
-    /// Android `logRejoinOnChange`: one line per change of the watch's state, not one per poll.
-    @MainActor
-    private func logLiveTVGlassRejoinOnChange(key: String, _ line: String) {
-        let rt = liveTVGlassTuneIn
-        if rt.rejoinLastLogged == key { return }
-        rt.rejoinLastLogged = key
-        rt.rejoinGuardLogged = false
-        Self.logLiveTVGlassRejoin(line)
-    }
-
-    /// Android `rt.ownAddressUnion += ownInterfaceAddresses()` at an open: read off main, kept for the same tune-in only.
-    @MainActor
-    private func sampleLiveTVGlassOwnAddresses(generation: Int) {
-        Task { @MainActor [weak self] in
-            let sampled = await Task.detached(priority: .utility) { LiveTVGlassRejoin.ownInterfaceAddresses() }.value
-            guard let self, self.liveTVGlassTuneIn.generation == generation else { return }
-            self.liveTVGlassTuneIn.ownAddressUnion.formUnion(sampled)
-        }
-    }
-
-    /// Android `rejoinWatchTick` (`:329-348`): starts a client read when one is due.
-    @MainActor
-    private func liveTVGlassRejoinWatchTick(channel: IPTVBaseChannel?, aheadSec: Int64, targetDurationSec: Double?, nowMs: Int64) {
-        let rt = liveTVGlassTuneIn
-        if rt.rejoinResolved { return }
-        if rt.rejoinDone {
-            rt.rejoinResolved = true
-            return
-        }
-        guard liveTVGlassRejoinEnabled() else { return }
-        // A Home start has no channel: nothing is read. A stream-end wait is Android's channelSwitchJob too (here it
-        // holds no change token): no read starts while it runs.
-        guard let channel, !liveTVGlassEndPending else { return }
-        let sincePoll = rt.rejoinLastPollMs.map { nowMs - $0 }
-        let needSec = LiveTVGlassRejoin.rejoinMinAheadSec(targetDurationSec: targetDurationSec) // 2.4 T93
-        let step = LiveTVGlassRejoin.rejoinWatchStep(
-            sinceTuneInMs: nowMs - rt.generationSeenAtMs,
-            bufferAheadSec: aheadSec,
-            sinceLastPollMs: sincePoll,
-            pausedSinceOpen: rt.pausedSinceOpen,
-            wasLow: rt.rejoinWasLow,
-            minAheadSec: needSec
-        )
-        rt.rejoinWasLow = step == .bufferLow
-        switch step {
-        case .wait:
-            break
-        case .poll:
-            rt.rejoinLastPollMs = nowMs
-            startLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec, needSec: needSec)
-        case .bufferLow:
-            LiveTVGlassRejoinLast.shared.note(.idle(aheadSec: aheadSec, needSec: needSec), tuneIn: rt.rejoinTuneIn)
-            logLiveTVGlassRejoinOnChange(key: "buffer-low", "watch idle: buffer ahead \(aheadSec)s is not over \(needSec)s; no client reads until it is channel=\(channel.name)")
-        case .pausedByUser:
-            LiveTVGlassRejoinLast.shared.note(.paused, tuneIn: rt.rejoinTuneIn)
-            logLiveTVGlassRejoinOnChange(key: "paused", "watch suspended: the viewer paused; no rejoin until this device opens the channel again channel=\(channel.name)")
-        }
-    }
-
-    /// Android `startRejoinCheck` (`:454-528`): reads the provider's limit and Dispatcharr's clients, and reopens the
-    /// channel once when the rule says so. Held in `liveTVGlassRejoinTask` and `liveZapTask` (a zap, LIVE, Sources,
-    /// Home, shutdown and the background release cancel it). Nothing is done when the clients cannot be read.
-    @MainActor
-    private func startLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64, needSec: Int64) {
-        let rt = liveTVGlassTuneIn
-        let generation = liveTVGlassBackup.generation
-        let token = UUID()
-        liveTVGlassRejoinToken = token
-        let task = Task { @MainActor [weak self] in
-            await self?.runLiveTVGlassRejoinCheck(channel: channel, aheadSec: aheadSec, needSec: needSec, generation: generation)
-            guard let self else { return }
-            // Android `finally`: one rejoin per tune-in; the watch is over once it has reopened.
-            if generation == self.liveTVGlassBackup.generation && rt.rejoinDone {
-                rt.rejoinResolved = true
-                rt.readySinceMs = 0
-            }
-            if self.liveTVGlassRejoinToken == token {
-                self.liveTVGlassRejoinToken = nil
-                self.liveTVGlassRejoinTask = nil
-            }
-        }
-        liveTVGlassRejoinTask = task
-        liveZapTask = task
-    }
-
-    /// The playing channel's source, and whether its channels' uuids may be read (Android `liveChannelUuid` needs a
-    /// saved login and a recordable provider).
-    private struct LiveTVGlassRejoinSource: Sendable {
-        let source: IPTVSource?
-        let recordable: Bool
-    }
-
-    /// The source of `sourceID` and its gate, as `LiveTVGlassRecordingCenter.readGate`. Reads the stores: call off main.
-    private nonisolated static func liveTVGlassRejoinSource(
-        profileID: String,
-        sourceID: UUID,
-        login: LiveTVGlassDvrLogin?
-    ) -> LiveTVGlassRejoinSource {
-        let sources = ((try? IPTVSourceStore().load(profileID: profileID)) ?? []).filter { $0.id == sourceID }
-        guard login != nil else { return LiveTVGlassRejoinSource(source: sources.first, recordable: false) }
-        let ids = LiveTVGlassDvrLoginCenter.recordableProviderIDs(profileID: profileID, sources: sources, login: login)
-        return LiveTVGlassRejoinSource(source: sources.first, recordable: ids.contains(sourceID))
-    }
-
-    /// The check's body. Every write after an await carries the generation guard, as Android's; a cancelled task
-    /// (Android: cancelled at its next suspend) stops after the await it was in.
-    @MainActor
-    private func runLiveTVGlassRejoinCheck(channel: IPTVBaseChannel, aheadSec: Int64, needSec: Int64, generation: Int) async {
-        let rt = liveTVGlassTuneIn
-        let tuneIn = rt.rejoinTuneIn
-        let name = channel.name
-        let timeoutNs = UInt64(LiveTVGlassRejoin.CLIENT_READ_TIMEOUT_MS) * 1_000_000
-        // Still this check's tune-in, the task not cancelled, the switch and the row still on.
-        let current = { @MainActor [weak self] () -> Bool in
-            guard let self else { return false }
-            return !Task.isCancelled && generation == self.liveTVGlassBackup.generation && self.liveTVGlassRejoinEnabled()
-        }
-        guard let profileID = ProfileSettings.activeProfileID else { return }
-        let center = LiveTVGlassDvrLoginCenter.shared
-        let login = center.login
-        let sourceID = channel.sourceID
-        let gate = await LiveTVGlassRejoin.withTimeout(ns: timeoutNs) {
-            await Task.detached(priority: .utility) {
-                PlayerViewModel.liveTVGlassRejoinSource(profileID: profileID, sourceID: sourceID, login: login)
-            }.value
-        }
-        guard current() else { return }
-        let source = gate?.source
-        // An Xtream provider's limit must be readable; only an M3U provider's may be unknown. A read limit is kept for
-        // the tune-in; a failed read is tried again after LIMIT_READ_RETRY_MS, not at every poll.
-        let limitMustBeKnown = source?.kind == .xtream
-        var limit = rt.rejoinLimit
-        if limit == nil, Self.liveTVGlassNowMs() >= rt.rejoinLimitRetryAtMs {
-            var read: Int?
-            if let source {
-                read = await LiveTVGlassRejoin.withTimeout(ns: timeoutNs) { await LiveTVGlassConnectionUsage.xtream(source)?.max }
-            }
-            guard current() else { return }
-            if read == nil { rt.rejoinLimitRetryAtMs = Self.liveTVGlassNowMs() + LiveTVGlassRejoin.LIMIT_READ_RETRY_MS }
-            limit = read
-        }
-        if let limit { rt.rejoinLimit = limit }
-        if !LiveTVGlassRejoin.rejoinWorthReadingClientCount(
-            enabled: true,
-            alreadyRejoinedThisTune: rt.rejoinDone,
-            bufferAheadSec: aheadSec,
-            providerMaxConnections: limit,
-            limitMustBeKnown: limitMustBeKnown,
-            minAheadSec: needSec
-        ) {
-            let why = LiveTVGlassRejoin.rejoinDecision(
-                enabled: true,
-                alreadyRejoinedThisTune: rt.rejoinDone,
-                bufferAheadSec: aheadSec,
-                clientCount: nil,
-                providerMaxConnections: limit,
-                limitMustBeKnown: limitMustBeKnown,
-                minAheadSec: needSec
-            )
-            LiveTVGlassRejoinLast.shared.note(
-                .decision(why, rule: nil, aheadSec: aheadSec, needSec: needSec, clients: nil, own: nil, other: nil),
-                tuneIn: tuneIn
-            )
-            logLiveTVGlassRejoinOnChange(key: "skip-\(why.rawValue)", "skipped: \(why.rawValue) limit=\(limit.map(String.init) ?? "null") ahead=\(aheadSec)s channel=\(name)")
-            return
-        }
-        // The channel uuid is kept for the tune-in: an Xtream channel needs a GET to learn it.
-        var uuid = rt.rejoinUuid
-        if uuid == nil, let source, gate?.recordable == true {
-            switch source.kind {
-            case .xtream:
-                if let channelId = LiveTVGlassRecordingCenter.xtreamChannelId(streamURL: channel.streamURL) {
-                    let read: Result<String, LiveTVGlassDvrError>? = await LiveTVGlassRejoin.withTimeout(ns: timeoutNs) {
-                        await center.withClient(profileID: profileID) { await $0.channelUuid(channelId) }
-                    }
-                    guard current() else { return }
-                    if case .success(let value)? = read { uuid = value }
-                }
-            case .m3u:
-                uuid = LiveTVGlassRecordingCenter.m3uChannelUuid(streamURL: channel.streamURL)
-            default:
-                uuid = nil
-            }
-            if let uuid { rt.rejoinUuid = uuid }
-        }
-        // The age sample is taken before the client list is read: an open noted during the read has a negative age.
-        let sampledAtMs = Self.liveTVGlassNowMs()
-        var clients: LiveTVGlassDvrChannelClients?
-        if let uuid {
-            let read: Result<LiveTVGlassDvrChannelClients, LiveTVGlassDvrError>? = await LiveTVGlassRejoin.withTimeout(ns: timeoutNs) {
-                await center.withClient(profileID: profileID) { await $0.channelClients(uuid: uuid) }
-            }
-            guard current() else { return }
-            if case .success(let value)? = read { clients = value }
-        }
-        // The address read sits above the generation check: nothing awaits between the check and the decision.
-        let sampled = await Task.detached(priority: .utility) { LiveTVGlassRejoin.ownInterfaceAddresses() }.value
-        guard current() else { return }
-        rt.ownAddressUnion.formUnion(sampled)
-        let mine = rt.ownAddressUnion
-        let (opens, ages) = rt.ownOpensWithAges(nowUptimeMs: sampledAtMs)
-        let decision = LiveTVGlassRejoin.rejoinWatchDecision(
-            enabled: true,
-            alreadyRejoinedThisTune: rt.rejoinDone,
-            bufferAheadSec: aheadSec,
-            connectedAtEpochSec: clients?.connectedAtEpochSec,
-            ownOpensEpochSec: opens,
-            ownOpenAgesSec: ages,
-            providerMaxConnections: limit,
-            limitMustBeKnown: limitMustBeKnown,
-            ipAddresses: clients?.ipAddresses ?? [],
-            ownAddresses: mine,
-            minAheadSec: needSec
-        )
-        let split = clients.flatMap {
-            LiveTVGlassRejoin.rejoinSplitClients(
-                connectedAtEpochSec: $0.connectedAtEpochSec,
-                ownOpensEpochSec: opens,
-                ipAddresses: $0.ipAddresses,
-                ownAddresses: mine,
-                ownOpenAgesSec: ages
-            )
-        }
-        // When a still-young own open's tight band is what leaves the poll unknown, say so with that open's age.
-        let bandHit = clients.flatMap {
-            LiveTVGlassRejoin.rejoinTightBandHitIndex(
-                connectedAtEpochSec: $0.connectedAtEpochSec,
-                ownOpensEpochSec: opens,
-                ipAddresses: $0.ipAddresses,
-                ownAddresses: mine,
-                ownOpenAgesSec: ages
-            )
-        }
-        let bandNote = bandHit.map {
-            " tightBandHides=ownOpenAged\(Int(ages[$0]))s(limit\(Int(LiveTVGlassRejoin.OWN_OPEN_TIGHT_MAX_AGE_SEC))s)"
-        } ?? ""
-        let countText = clients.map { String($0.count) }
-        LiveTVGlassRejoinLast.shared.note(
-            .decision(
-                decision, rule: split?.rule, aheadSec: aheadSec, needSec: needSec,
-                clients: clients?.count, own: split?.own, other: split?.other
-            ),
-            tuneIn: tuneIn
-        )
-        let key = "decision-\(decision.rawValue)-\(countText ?? "null")-\(split.map { String($0.own) } ?? "null")-\(split.map { String($0.other) } ?? "null")-\(split?.rule.rawValue ?? "null")-\(bandHit != nil)"
-        logLiveTVGlassRejoinOnChange(
-            key: key,
-            "decision=\(decision.rawValue) rule=\(split?.rule.rawValue.lowercased() ?? "unknown") ahead=\(aheadSec)s need=over \(needSec)s clients=\(countText ?? "unreadable") ownClients=\(split.map { String($0.own) } ?? "unreadable") otherClients=\(split.map { String($0.other) } ?? "unreadable") ownOpens=\(opens.count) ownAddresses=\(mine.count) limit=\(limit.map(String.init) ?? "unknown") channel=\(name)\(bandNote)"
-        )
-        guard decision == .rejoin else { return }
-        // Re-read right before the stop: still playing, still buffered, no error, not paused.
-        guard !didShutdown, activeEngineKind == .aether, let aether = aetherController else { return }
-        let engine = aether.engine
-        var statusIsError = false
-        if case .error = status { statusIsError = true }
-        let hasError = statusIsError || playbackStartupError != nil || liveTVGlassErrorScreen != nil
-        let stillGood = engine.playbackPhase == .playing
-            && aether.liveTVGlassDownloadedAheadMs(playerAheadMs: aether.liveTVGlassBufferAheadMs().aheadMs) / 1_000
-                > LiveTVGlassRejoin.rejoinMinAheadSec(targetDurationSec: engine.liveTargetDurationSeconds) // 2.4 T87, T93: as the watch
-            && !hasError && engine.state != .paused && !rt.pausedSinceOpen
-        if !stillGood {
-            LiveTVGlassRejoinLast.shared.note(.playbackChanged, tuneIn: tuneIn)
-            if !rt.rejoinGuardLogged {
-                rt.rejoinGuardLogged = true
-                Self.logLiveTVGlassRejoin("skipped: playback changed while the clients were read channel=\(name)")
-            }
-            return
-        }
-        await reopenLiveTVGlassForRejoin(channel: channel, generation: generation)
-    }
-
-    /// Android `reopenOnce` (`:541-551`, never forced on tvOS: no adb trigger): marks the rejoin done for this tune-in
-    /// and runs the reopen (stop, break, open, wait for a picture).
-    @MainActor
-    private func reopenLiveTVGlassForRejoin(channel: IPTVBaseChannel, generation: Int) async {
-        let rt = liveTVGlassTuneIn
-        rt.rejoinDone = true
-        rt.reopenRunning = true
-        let tuneIn = rt.rejoinTuneIn // 2.4 T93: a zap during the reopen starts another
-        let steps = LiveTVGlassRejoinReopenStepsImpl(vm: self, channel: channel, generation: generation, tuneIn: tuneIn)
-        let outcome = await LiveTVGlassRejoin.runRejoinReopen(steps)
-        steps.endChange()
-        rt.reopenRunning = false
-        LiveTVGlassRejoinLast.shared.note(.reopened(outcome), tuneIn: tuneIn)
-        Self.logLiveTVGlassRejoin("outcome=\(outcome.rawValue) channel=\(channel.name)")
-    }
-
-    /// 2.4 T93: Control Center, Siri and system alerts only make the app inactive; the reopen goes on, or the picture would
-    /// stay black until the stall watch. Home also cancels it on its own (`cancelLiveTVGlassOpensForBackground`).
-    static func liveTVGlassRejoinInBackground(_ state: UIApplication.State) -> Bool {
-        state == .background
-    }
-
-    /// Android `ReopenSteps` (`:604-691`): the player side of the reopen loop (`LiveTVGlassRejoin.runRejoinReopen`).
-    /// Runs inside the rejoin task, so `Task.isCancelled` is that task's.
-    @MainActor
-    private final class LiveTVGlassRejoinReopenStepsImpl: LiveTVGlassRejoinReopenSteps {
-        private weak var vm: PlayerViewModel?
-        private let channel: IPTVBaseChannel
-        private let generation: Int
-        private let tuneIn: UUID
-        /// Set once the stop is issued; from then a user pause no longer abandons (reopen, then the pause is honoured).
-        private var stopIssued = false
-        /// Set right before the open; a missing player after it is not a leave.
-        private var openIssued = false
-        /// The change token held from the stop until the open is issued (the stall and open-error watches stay muted).
-        private var changeToken: UUID?
-
-        init(vm: PlayerViewModel, channel: IPTVBaseChannel, generation: Int, tuneIn: UUID) {
-            self.vm = vm
-            self.channel = channel
-            self.generation = generation
-            self.tuneIn = tuneIn
-        }
-
-        func abandoned() -> Bool {
-            guard let vm else { return true }
-            return LiveTVGlassRejoin.rejoinAbandonedNow(
-                jobActive: !Task.isCancelled,
-                generationMoved: generation != vm.liveTVGlassBackup.generation,
-                inBackground: PlayerViewModel.liveTVGlassRejoinInBackground(UIApplication.shared.applicationState),
-                userPaused: vm.aetherController.map { PlayerViewModel.liveTVGlassViewerPaused($0) } ?? false,
-                settingOff: !vm.liveTVGlassRejoinEnabled(),
-                playerReleased: vm.didShutdown || vm.aetherController == nil,
-                stopIssued: stopIssued,
-                openIssued: openIssued
-            )
-        }
-
-        func markAppInitiated(retry: Bool) {
-            // Android also notes LiveChannelStatus.noteAppReconnect: not copied (D-line).
-            LiveTVGlassRejoinLast.shared.note(.reopening(retry: retry), tuneIn: tuneIn)
-            PlayerViewModel.logLiveTVGlassRejoin("reopen \(retry ? "retry" : "attempt") engine=aether channel=\(channel.name)")
-        }
-
-        func stopStream() {
-            stopIssued = true
-            guard let vm else { return }
-            if changeToken == nil { changeToken = vm.beginLiveTVGlassChange() }
-            if vm.activeEngineKind == .aether, let engine = vm.aetherController?.engine {
-                if engine.state != .idle {
-                    LiveTVGlassStreamSettle.noteStop(reason: "player-rejoin", url: vm.liveTVGlassActiveURL)
-                }
-                engine.stop(resetDisplayCriteria: false)
-            }
-        }
-
-        func breakDelay() async {
-            try? await Task.sleep(nanoseconds: UInt64(LiveTVGlassRejoin.REJOIN_BREAK_MS) * 1_000_000)
-        }
-
-        func openAndWait() async -> LiveTVGlassReopenOutcome {
-            // Each pass starts before its open, so a missing player abandons again.
-            openIssued = false
-            guard let vm else { return .abandoned }
-            let bridge = IPTVLivePlaybackBridge.shared
-            // The copy playing (a Sources pick or a backup), as `reconnectLiveTVGlassToLiveEdge`.
-            let isPlayingChannel = bridge.currentChannelID == channel.id
-            // 2.4 T19 (R2-4): the lock check runs on every glass reopen; a locked channel closes the player as the
-            // reconnect's refusal does (`reconnectLiveTVGlassToLiveEdge`), and the rejoin loop ends.
-            if LiveTVGlassPlayerSession.shared.channelLockCheck?(channel) == true {
-                print("[LiveTVGlass] rejoin reopen refused channel=\(channel.id) reason=locked")
-                PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "rejoin reopen refused channel=\(channel.id) reason=locked")
-                vm.liveZapTask?.cancel()
-                vm.liveTVGlassCloseBecauseLocked = true
-                return .abandoned
-            }
-            let resolved = await bridge.tune(
-                to: channel,
-                backupIndex: isPlayingChannel ? bridge.currentBackupIndex : 0,
-                addonAttempt: isPlayingChannel ? bridge.currentAddonAttempt : 0
-            )
-            if abandoned() { return .abandoned }
-            guard let resolved else { return .refused }
-            openIssued = true
-            vm.liveTVGlassTuneIn.noteOwnOpen() // this open's connections are this device's own
-            let loadGenerationBefore = vm.sessionCoordinator.loadGeneration
-            await vm.reopenLiveTVGlassStream(resolved, site: "player-rejoin").value
-            endChange()
-            return await waitForPicture(after: loadGenerationBefore)
-        }
-
-        /// The change token ends once the open is issued (or the reopen ends without one).
-        func endChange() {
-            guard let token = changeToken else { return }
-            changeToken = nil
-            vm?.endLiveTVGlassChange(token)
-        }
-
-        /// Android `waitForPicture`: 500 ms, then a 250 ms poll up to 20 s. A first frame counts only from a new load
-        /// (a cancelled pending open leaves the old `hasRenderedFirstFrame`; a load resets it, `applyStreamState`).
-        private func waitForPicture(after loadGenerationBefore: UInt64) async -> LiveTVGlassReopenOutcome {
-            let deadline = PlayerViewModel.liveTVGlassNowMs() + LiveTVGlassRejoin.REOPEN_FIRST_FRAME_WAIT_MS
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            while PlayerViewModel.liveTVGlassNowMs() < deadline {
-                if abandoned() { return .abandoned }
-                guard let vm else { return .abandoned }
-                if vm.sessionCoordinator.loadGeneration != loadGenerationBefore, vm.hasRenderedFirstFrame { return .picture }
-                var statusIsError = false
-                if case .error = vm.status { statusIsError = true }
-                if statusIsError || vm.playbackStartupError != nil || vm.liveTVGlassErrorScreen != nil { return .refused }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-            return .refused
-        }
-    }
-
-    /// Android `runCatchUp` (`P/PlayerLiveTuneIn.kt:364-430`). SPEED sets the engine's rate, never `setSpeed`, so
-    /// `playbackSpeed` and the controller's speed stay the viewer's. SEEK is AetherEngine's live-edge seek (2.4 T110:
-    /// `runLiveTVGlassJump`).
-    @MainActor
-    private func runLiveTVGlassCatchUp(
-        aether: AetherPlaybackController,
-        key: String,
-        playerAheadSec: Int64,
-        downloadedSec: Int64,
-        edgeDistanceSec: Double?,
-        sourceQuiet: Bool,
-        buffer: (positionMs: Int64, aheadMs: Int64),
-        nowMs: Int64
-    ) {
-        let rt = liveTVGlassTuneIn
-        let enabled = liveTVGlassCatchUpEnabled()
-        if !enabled {
-            rt.catchUpDone = true
-            LiveTVGlassLiveTrace.log("catchup skipped reason=setting off")
-            return
-        }
-        let engine = aether.engine
-        guard let soundPath = Self.liveTVGlassAudioPath(engine) else {
-            // Not done: the audio track is not selected yet, the next tick asks again.
-            print("[LiveTVGlass] catch-up waiting: no selected audio track yet channel=\(key)")
-            return
-        }
-        // 2.4 T110: Test Mode can have this decision, and nothing else, take the track for Dolby.
-        let asDolby = TestModeCenter.shared.catchUpAsDolby
-        let path = LiveTVGlassTuneInRules.decisionPath(soundPath, asDolby: asDolby)
-        let audio = "\(engine.audioDelivery.rawValue) codec=\(Self.liveTVGlassAudioCodec(engine) ?? "unknown")"
-            + " dolby=\(LiveTVGlassTuneInRules.dolbyWord(soundPath, asDolby: asDolby))"
-        if path == .passthrough {
-            if rt.jumped {
-                rt.catchUpDone = true
-                LiveTVGlassLiveTrace.log("catchup jump skipped reason=already jumped in this tune-in audio=\(audio)")
-                return
-            }
-            // The Rejoin watch may have begun a check in this same second: ask again when it is over.
-            if liveTVGlassChangeInFlight || liveTVGlassRejoinRunning { return }
-        }
-        if path == .pcm, rt.catchUpSpeedOff {
-            rt.catchUpDone = true
-            LiveTVGlassLiveTrace.log("catchup skipped reason=stopped earlier in this tune-in ahead=\(downloadedSec)s player=\(playerAheadSec)s audio=\(audio)")
-            return
-        }
-        // 2.4 T80: SPEED decides on everything downloaded (Android's buffer ahead); 2.4 T110: SEEK on the live edge alone.
-        let aheadSec = downloadedSec
-        // Not done at the first sample; re-checked once per tick for CATCH_UP_WINDOW_MS, started as soon as one qualifies.
-        if rt.catchUpWindowStartMs == 0 { rt.catchUpWindowStartMs = nowMs }
-        let sinceWindowMs = nowMs - rt.catchUpWindowStartMs
-        // 2.4 T111: the edge moves in steps of one piece; both decisions leave room for one.
-        let stepSec = LiveTVGlassTuneInRules.edgeStepSec(
-            targetDurationSec: engine.liveTargetDurationSeconds, seenSec: rt.edgeWatch.stepSec(nowMs: nowMs)
-        )
-        let stepText = "step=" + (stepSec.map { String(format: "%.2fs", $0) } ?? "-")
-        let jumpBlock = LiveTVGlassTuneInRules.jumpBlock(
-            positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime, stepSec: stepSec,
-            seekable: Self.liveTVGlassCatchUpSeekable(engine), viewerSpeed: playbackSpeed.rawValue, sourceQuiet: sourceQuiet
-        )
-        // 2.4 T105: SPEED also wants the player's own reserve and a source that delivers; 2.4 T109: and room to the live edge.
-        let speedBlock = LiveTVGlassTuneInRules.catchUpSpeedStartBlock(
-            bufferAheadSec: aheadSec, edgeDistanceSec: edgeDistanceSec, stepSec: stepSec,
-            playerAheadMs: buffer.aheadMs, sourceQuiet: sourceQuiet
-        )
-        let qualifies = path == .passthrough ? jumpBlock == nil : speedBlock == nil
-        let step = LiveTVGlassTuneInRules.catchUpSampleStep(
-            startsNow: qualifies,
-            sinceWindowStartMs: sinceWindowMs,
-            pausedSinceOpen: rt.pausedSinceOpen
-        )
-        if step == .keepChecking { return }
-        rt.catchUpDone = true
-        if step == .skipPaused {
-            print("[LiveTVGlass] catch-up skipped: the viewer paused since the channel was opened; no catch-up start channel=\(key)")
-            LiveTVGlassLiveTrace.log("catchup skipped reason=paused ahead=\(aheadSec)s audio=\(audio)")
-            return
-        }
-        let target = LiveTVGlassTuneInRules.CATCH_UP_TARGET_SEC
-        switch LiveTVGlassTuneInRules.catchUpMethodFor(enabled: enabled, path: path) {
-        case .off:
-            break
-        case .speed:
-            if playbackSpeed.rawValue != 1 {
-                print("[LiveTVGlass] catch-up method=SPEED skipped: the viewer's playback speed is \(playbackSpeed.rawValue)x, not 1.0x; catch-up not started audio=\(audio) channel=\(key)")
-                LiveTVGlassLiveTrace.log("catchup skipped reason=viewer speed \(playbackSpeed.rawValue) ahead=\(aheadSec)s")
-            } else if step == .giveUp {
-                print("[LiveTVGlass] catch-up method=SPEED skipped: \(speedBlock ?? "-") start=\(aheadSec)s target=\(target)s player=\(playerAheadSec)s after \(sinceWindowMs / 1_000)s of checking audio=\(audio) channel=\(key)")
-                let left = edgeDistanceSec.map { String(format: "%.1fs", $0) } ?? "-" // 2.4 T109
-                LiveTVGlassLiveTrace.log("catchup skipped reason=\(speedBlock ?? "-") ahead=\(aheadSec)s player=\(playerAheadSec)s left=\(left) \(stepText) audio=\(audio)")
-            } else {
-                logLiveTVGlassCatchUpEdge("start \(stepText)", engine) // before the rate changes
-                engine.setRate(LiveTVGlassTuneInRules.catchUpSpeedFor(running: true))
-                rt.fastStarted(
-                    aheadSec: aheadSec, playerAheadMs: buffer.aheadMs,
-                    loadGeneration: sessionCoordinator.loadGeneration, nowMs: nowMs
-                )
-                startLiveTVGlassCatchUpLook()
-                // Android also calls AutoDelayStore.noteLagChanged (the Sports card delay): 2.6/2.7 (R2.3-005).
-                print("[LiveTVGlass] catch-up method=SPEED start=\(aheadSec)s speed=\(LiveTVGlassTuneInRules.CATCH_UP_SPEED) audio=\(audio) channel=\(key)")
-                LiveTVGlassLiveTrace.log("catchup start ahead=\(aheadSec)s player=\(playerAheadSec)s speed=\(LiveTVGlassTuneInRules.CATCH_UP_SPEED) audio=\(audio)")
-            }
-        case .seek:
-            // Passthrough audio: a rate change would leave the bitstream path, so the rate is never set here.
-            guard step == .start, let item = engine.currentAVPlayer?.currentItem else {
-                logLiveTVGlassJumpSkipped(jumpBlock ?? "no item", engine, audio: "\(stepText) audio=\(audio)")
-                return
-            }
-            let itemID = ObjectIdentifier(item)
-            let tuneIn = rt.generation
-            let loadGeneration = sessionCoordinator.loadGeneration
-            Task { @MainActor [weak self] in
-                await self?.runLiveTVGlassJump(
-                    aether: aether, itemID: itemID, tuneIn: tuneIn, loadGeneration: loadGeneration, audio: audio
-                )
-            }
-        }
-    }
-
-    /// 2.4 T110: the Dolby jump. Everything is read again here, in one piece with the engine's seek: both are on the main
-    /// actor and the engine reads the same edge before it first waits, so nothing can move in between. It asks the engine
-    /// directly, never the controller's or the viewer's seek, so no control, pause or position of the app is touched. The
-    /// engine's state stays at `.playing` only on the loopback route without a rewind window (`AetherEngine+Live.swift`
-    /// `seekToLiveEdge`, its live-only branch); its other branch is an ordinary seek with `.seeking` in between.
-    /// `.remoteBypass` has no target duration, so it never gets here (2.4 T111).
-    @MainActor
-    private func runLiveTVGlassJump(
-        aether: AetherPlaybackController, itemID: ObjectIdentifier, tuneIn: Int, loadGeneration: UInt64, audio: String
-    ) async {
-        let rt = liveTVGlassTuneIn
-        let engine = aether.engine
-        let nowMs = Self.liveTVGlassNowMs()
-        let soundPath = Self.liveTVGlassAudioPath(engine)
-        let decisionPath = soundPath.map {
-            LiveTVGlassTuneInRules.decisionPath($0, asDolby: TestModeCenter.shared.catchUpAsDolby)
-        }
-        let positionSec = engine.clock.currentTime
-        let liveEdgeSec = engine.currentItemLiveEdgeTime
-        let targetDurationSec = engine.liveTargetDurationSeconds
-        let seenStepSec = rt.edgeWatch.stepSec(nowMs: nowMs)
-        let edgeStepSec = LiveTVGlassTuneInRules.edgeStepSec(targetDurationSec: targetDurationSec, seenSec: seenStepSec)
-        let block = LiveTVGlassTuneInRules.jumpChangedBlock(
-            sameItem: isLiveTVGlassJumpItem(aether, itemID: itemID, tuneIn: tuneIn, loadGeneration: loadGeneration),
-            wanted: liveTVGlassCatchUpEnabled(),
-            passthrough: decisionPath == .passthrough,
-            paused: rt.pausedSinceOpen || Self.liveTVGlassViewerPaused(aether),
-            playing: engine.playbackPhase == .playing,
-            changing: liveTVGlassChangeInFlight || liveTVGlassRejoinRunning || liveTVGlassEndPending
-        ) ?? LiveTVGlassTuneInRules.jumpBlock(
-            positionSec: positionSec, liveEdgeSec: liveEdgeSec, stepSec: edgeStepSec,
-            seekable: Self.liveTVGlassCatchUpSeekable(engine), viewerSpeed: playbackSpeed.rawValue,
-            sourceQuiet: LiveTVGlassTuneInRules.catchUpSourceIsQuiet(
-                quietMs: rt.edgeWatch.quietMs(nowMs: nowMs), targetDurationSec: targetDurationSec, seenStepSec: seenStepSec
-            )
-        )
-        guard block == nil, !rt.jumped, let stepSec = edgeStepSec, let askedSec = LiveTVGlassTuneInRules.jumpPlaceSec(
-            positionSec: positionSec, liveEdgeSec: liveEdgeSec, stepSec: stepSec
-        ) else {
-            logLiveTVGlassJumpSkipped(block ?? "already jumped in this tune-in", engine, audio: "audio=\(audio)")
-            return
-        }
-        rt.jumped = true
-        rt.jumpReturnSec = nil
-        LiveTVGlassLiveTrace.log("catchup jump asked audio=\(audio)")
-        // The seek can take long or never come back, so the landing is looked for beside it.
-        Task { @MainActor [weak self] in
-            var why = "not playing after 10s"
-            var landed: (atSec: Double, edgeSec: Double?, tookMs: Int64)?
-            for _ in 0..<LiveTVGlassTuneInRules.JUMP_LOOKS {
-                try? await Task.sleep(nanoseconds: UInt64(LiveTVGlassTuneInRules.JUMP_LOOK_MS) * 1_000_000)
-                guard let self, self.isLiveTVGlassJumpItem(
-                    aether, itemID: itemID, tuneIn: tuneIn, loadGeneration: loadGeneration
-                ) else {
-                    why = "item changed"
-                    break
-                }
-                // The engine sets its clock to the asked place first; only a clock that runs on from there is a landing.
-                let atSec = engine.clock.currentTime
-                if let returnSec = rt.jumpReturnSec, atSec != returnSec, engine.playbackPhase == .playing {
-                    landed = (atSec, engine.currentItemLiveEdgeTime, rt.jumpTookMs)
-                    break
-                }
-            }
-            let line = LiveTVGlassTuneInRules.jumpLine(
-                positionSec: positionSec, liveEdgeSec: liveEdgeSec, targetDurationSec: targetDurationSec,
-                stepSec: stepSec, askedSec: askedSec, landed: landed, why: why
-            )
-            // This kind leaves a full export last (2.4 T109).
-            LiveTVGlassLiveTrace.log("\(LiveTVGlassTraceDetail.catchUpEdge.rawValue) jump \(line) audio=\(audio)")
-        }
-        await engine.seekToLiveEdge(offsetSeconds: LiveTVGlassTuneInRules.jumpOffsetSec(stepSec: stepSec))
-        guard rt.generation == tuneIn else { return }
-        rt.jumpTookMs = Self.liveTVGlassNowMs() - nowMs
-        rt.jumpReturnSec = engine.clock.currentTime
-    }
-
-    /// 2.4 T110: still the item the jump was decided for. The engine can change the item inside one load.
-    @MainActor
-    private func isLiveTVGlassJumpItem(
-        _ aether: AetherPlaybackController, itemID: ObjectIdentifier, tuneIn: Int, loadGeneration: UInt64
-    ) -> Bool {
-        guard !didShutdown, activeEngineKind == .aether, aetherController === aether,
-              liveTVGlassTuneIn.generation == tuneIn, sessionCoordinator.loadGeneration == loadGeneration,
-              let item = aether.engine.currentAVPlayer?.currentItem else { return false }
-        return ObjectIdentifier(item) == itemID
-    }
-
-    @MainActor
-    private func logLiveTVGlassJumpSkipped(_ reason: String, _ engine: AetherEngine, audio: String) {
-        LiveTVGlassLiveTrace.log(
-            "catchup jump skipped reason=\(reason) \(LiveTVGlassEdgeTrace.shared.text(engine)) \(audio)"
-        )
-    }
-
-    /// 2.4 T109: the watch's one second is too long beside a limit of 2 s, so the distance to the live edge gets its own
-    /// loop. It ends with 1.05x, whoever ended that.
-    @MainActor
-    private func startLiveTVGlassCatchUpLook() {
-        liveTVGlassCatchUpLookTask?.cancel()
-        liveTVGlassTuneIn.unknownEdgeLooks = 0
-        liveTVGlassCatchUpLookTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(LiveTVGlassTuneInRules.CATCH_UP_LOOK_MS) * 1_000_000)
-                guard !Task.isCancelled, let self, self.liveTVGlassTuneIn.fast else { return }
-                self.liveTVGlassCatchUpLook()
-            }
-        }
-    }
-
-    @MainActor
-    private func liveTVGlassCatchUpLook() {
-        let rt = liveTVGlassTuneIn
-        // A rebuilt player and a stream that ended keep their own reasons in the watch's second.
-        guard activeEngineKind == .aether, let aether = aetherController,
-              rt.fastLoadGeneration == sessionCoordinator.loadGeneration, !liveTVGlassEndPending else { return }
-        let engine = aether.engine
-        let edgeDistanceSec = LiveTVGlassTuneInRules.edgeDistanceSec(
-            positionSec: engine.clock.currentTime, liveEdgeSec: engine.currentItemLiveEdgeTime
-        )
-        // 2.4 T111: an item change leaves the edge unread for a moment.
-        rt.unknownEdgeLooks = edgeDistanceSec == nil ? rt.unknownEdgeLooks + 1 : 0
-        let playerAheadMs = aether.liveTVGlassBufferAheadMs().aheadMs
-        rt.reserveLow.note(playerAheadMs: playerAheadMs) // 2.4 T113
-        guard let stop = LiveTVGlassTuneInRules.catchUpEdgeStop(
-            edgeDistanceSec: edgeDistanceSec, unknownLooks: rt.unknownEdgeLooks
-        ) else { return }
-        rt.catchUpSpeedOff = true
-        endLiveTVGlassCatchUpSpeed(
-            reason: stop,
-            endAheadSec: max(0, aether.liveTVGlassDownloadedAheadMs(playerAheadMs: playerAheadMs) / 1_000),
-            playerAheadSec: max(0, playerAheadMs / 1_000)
-        )
-    }
-
-    /// 2.4 T109: one line of its own kind, so the export keeps it however long the trace grows.
-    @MainActor
-    private func logLiveTVGlassCatchUpEdge(_ what: String, _ engine: AetherEngine) {
-        LiveTVGlassLiveTrace.log(
-            "\(LiveTVGlassTraceDetail.catchUpEdge.rawValue) \(what) \(LiveTVGlassEdgeTrace.shared.text(engine))"
-        )
-    }
-
-    /// Android `isCurrentMediaItemSeekable` for the catch-up seek: a live session on a native AVPlayer route, where
-    /// `seekToLiveEdge` snaps the item (`AetherEngine+Live.swift:883-930`). The software route is not counted.
-    @MainActor
-    private static func liveTVGlassCatchUpSeekable(_ engine: AetherEngine) -> Bool {
-        engine.isLive && (engine.videoRoute == .loopback || engine.videoRoute == .remoteBypass)
-    }
-
-    /// Android `endCatchUpSpeed` (`P/PlayerLiveTuneIn.kt:432-441`): the engine's rate back to the viewer's speed, and
-    /// the end line. Nothing when no catch-up runs.
-    @MainActor
-    private func endLiveTVGlassCatchUpSpeed(reason: String, endAheadSec: Int64? = nil, playerAheadSec: Int64? = nil) {
-        let rt = liveTVGlassTuneIn
-        guard rt.fast else { return }
-        rt.fast = false
-        rt.catchUpDone = true // the decision for this player is made; only a rebuilt player (a new open) asks again
-        liveTVGlassCatchUpLookTask?.cancel() // 2.4 T109
-        liveTVGlassCatchUpLookTask = nil
-        if activeEngineKind == .aether, let engine = aetherController?.engine {
-            logLiveTVGlassCatchUpEdge("end", engine) // before the rate changes
-            engine.setRate(playbackSpeed.rawValue)
-        }
-        let elapsedMs = Self.liveTVGlassNowMs() - rt.fastStartedAtMs
-        print("[LiveTVGlass] catch-up method=SPEED end=\(endAheadSec ?? -1)s start=\(rt.fastStartAheadSec)s reason=\(reason) elapsed=\(elapsedMs / 1_000)s")
-        let player = playerAheadSec.map { " player=\($0)s" } ?? ""
-        LiveTVGlassLiveTrace.log("catchup end reason=\(reason) ahead=\(endAheadSec ?? -1)s\(player) start=\(rt.fastStartAheadSec)s elapsed=\(elapsedMs / 1_000)s \(rt.reserveLow.text)")
-    }
-
-    // MARK: - Glass live player open errors and backup stream (2.3 T8)
-
-    /// The profile's glass options (the backup rows), read at each use as the zap reads `showCountryPrefix`.
-    @MainActor
-    private func liveTVGlassBackupSettings() -> LiveTVGlassDisplaySettings {
-        ProfileSettings.activeProfileID.flatMap { LiveTVGlassDisplayOptions(profileID: $0) }?.load()
-            ?? LiveTVGlassDisplaySettings()
-    }
-
-    /// Android `onLiveChannelShownForBackup` (`P/PlayerLiveBackup.kt:62-70`): the stream this open plays. A new
-    /// stream drops the open-error retries (Android `errorRetryCount = 0` on a new stream); a new tune (not a backup
-    /// switch or a reconnect) also drops the timer and a switch still resolving.
-    @MainActor
-    private func noteLiveTVGlassStreamShown(channel: IPTVBaseChannel, backupIndex: Int) {
-        liveTVGlassBackupShowing = (channel: channel, backupIndex: backupIndex)
-        let key = LiveTVGlassBackupPool.candidate(channel: channel, backupIndex: backupIndex).key
-        let generationBefore = liveTVGlassBackup.generation
-        liveTVGlassBackup.onChannelShown(key)
-        if liveTVGlassBackup.generation != generationBefore {
-            liveTVGlassErrorRetryCount = 0
-            resetLiveTVGlassRefusalChain() // 2.4 T29 (F4)
-            liveTVGlassErrorRetryTask?.cancel()
-            liveTVGlassErrorRetryTask = nil
-        }
-        guard liveTVGlassBackup.lastWasNewTune else { return }
-        liveTVGlassBackupTimerTask?.cancel()
-        liveTVGlassBackupTimerTask = nil
-        liveTVGlassBackupRecentTask?.cancel() // 2.3 T10: a new tune drops a backup's Recently Watched wait
-        liveTVGlassBackupRecentTask = nil
-        liveTVGlassBackupTask?.cancel()
-        liveTVGlassBackupTask = nil
-        liveTVGlassBackupRun = nil
-    }
-
-    /// Android `armLiveBackupTimer` (`P/PlayerLiveBackup.kt:93-107`): "Try a backup after" 5 s / 10 s, counted from
-    /// this open request (tvOS has no provider-grant event); fires only with no first frame and the same generation.
-    @MainActor
-    private func armLiveTVGlassBackupTimer() {
-        guard isLiveTVGlassPlayer, liveTVGlassBackupShowing != nil else { return }
-        let settings = liveTVGlassBackupSettings()
-        let nowMs = Self.liveTVGlassNowMs()
-        guard settings.backupEnabled,
-              let deadlineMs = LiveTVGlassBackupAfter.timerDeadlineMs(after: settings.backupAfter, startedAtMs: nowMs)
-        else { return }
-        let generation = liveTVGlassBackup.generation
-        let delayMs = max(0, deadlineMs - nowMs)
-        liveTVGlassBackupTimerTask?.cancel()
-        liveTVGlassBackupTimerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.liveTVGlassBackupTimerTask = nil
-            guard generation == self.liveTVGlassBackup.generation, !self.hasRenderedFirstFrame, !self.didShutdown else {
-                return
-            }
-            self.startLiveTVGlassBackup(.timer) { }
-        }
-    }
-
-    /// Android `onPlayerError`'s live order (`P/PlayerRuntimeControllerInitialization.kt:1558-1852`) for a terminal
-    /// open or play error on the glass live player, once per load. Handled one main-actor turn later, so the
-    /// engine's `errorInfo` (assigned before its state) is read settled.
-    @MainActor
-    private func handleLiveTVGlassOpenError(_ reason: String) {
-        let generation = sessionCoordinator.loadGeneration
-        // 2.3 T13 (R1-3): a load the background release stopped is no open error; no retry from the background.
-        guard aetherController?.liveReleasedForBackground != true,
-              UIApplication.shared.applicationState == .active else { return }
-        guard !didShutdown,
-              liveTVGlassErrorHandledGeneration != generation,
-              liveTVGlassErrorScreen == nil else { return }
-        liveTVGlassErrorHandledGeneration = generation
-        playbackStartupError = nil
-        status = .buffering
-        Task { @MainActor [weak self] in
-            guard let self, !self.didShutdown, self.sessionCoordinator.loadGeneration == generation else { return }
-            // 2.3 T18 (R2-1): the release may have run since this was queued; no retry or backup after it.
-            guard self.aetherController?.liveReleasedForBackground != true,
-                  UIApplication.shared.applicationState == .active else { return }
-            self.runLiveTVGlassOpenError(reason, generation: generation)
-        }
-    }
-
-    /// The order: the no-picture cut (a backup first, then its screen); a connection or stream limit straight to the
-    /// error screen; else two retries of the same address 1.5 s apart (Android `attemptAutoRetry`, reopened on one
-    /// connection, C0023), then a backup, then the error screen with Android's live words (today's diagnostic text
-    /// when Android has none).
-    @MainActor
-    private func runLiveTVGlassOpenError(_ reason: String, generation: UInt64) {
-        let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
-        let showing = liveTVGlassBackupShowing.map {
-            LiveTVGlassBackupPool.candidate(channel: $0.channel, backupIndex: $0.backupIndex)
-        }
-        let providerName = showing?.providerName ?? liveTVGlass?.providerName ?? ""
-        let cut = info.map {
-            LiveTVGlassOpenFailureKind.noPictureCutApplies(
-                kind: $0.kind,
-                underlyingDomain: $0.underlyingDomain,
-                underlyingCode: $0.underlyingCode,
-                hasRenderedFirstFrame: hasRenderedFirstFrame
-            )
-        } ?? false
-        let channelLabel = liveTVGlass.map(PlayerViewModel.liveTVGlassWatchKey) ?? "nil"
-        print("[LiveTVGlass] live open error kind=\(info?.kind.rawValue ?? "nil") code=\(info?.underlyingCode.map { String($0) } ?? "nil") cut=\(cut) retries=\(liveTVGlassErrorRetryCount) channel=\(channelLabel)")
-        if cut {
-            // Android liveChannelDisplayName: the channel last switched to, else the stream's title.
-            let text = LiveTVGlassLiveErrorWords.noPictureText(channelName: liveTVGlass?.channelName ?? title)
-            let showNoPicture: @MainActor () -> Void = { [weak self] in
-                self?.showLiveTVGlassOpenErrorScreen(.noPicture(text))
-            }
-            if !startLiveTVGlassBackup(.fatal, onNoBackup: showNoPicture) { showNoPicture() }
-            return
-        }
-        let screen: LiveTVGlassErrorScreenState
-        if let words = LiveTVGlassLiveErrorWords.message(info: info, providerName: providerName, noPictureChannelName: nil) {
-            screen = .playerError(words)
-        } else {
-            screen = .playerError(diagnostic: PlaybackErrorDiagnostic.analyze(
-                errorMessage: reason,
-                streamURL: activeStreamURL.flatMap(URL.init(string:)),
-                addonName: activeAddonName,
-                provider: activeProviderName
-            ))
-        }
-        let showError: @MainActor () -> Void = { [weak self] in self?.showLiveTVGlassOpenErrorScreen(screen) }
-        // 2.4 T29 (F4): a 503/429 whose chain opened right after our own glass stop is likely our old client still
-        // held: the same address again after Retry-After, before any words. The first open (the screen's, before any
-        // reopen here) anchors at the load's start.
-        let refusalStatus = info.flatMap {
-            LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode)
-        }
-        if refusalStatus != nil, liveTVGlassRefusalChain == nil, let started = liveStreamStartedAt {
-            liveTVGlassRefusalChain = (
-                openUptime: LiveTVGlassStreamSettle.nowUptime - Date().timeIntervalSince(started),
-                lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime // 2.4 T32 (R6-4): was lastStopUptime
-            )
-        }
-        if let delay = LiveTVGlassRefusalRetry.decide(
-            status: refusalStatus,
-            triesSoFar: liveTVGlassRefusalTries,
-            chainOpenUptime: liveTVGlassRefusalChain?.openUptime,
-            lastStopUptime: liveTVGlassRefusalChain?.lastStop,
-            url: liveTVGlassActiveURL,
-            site: "player"
-        ) {
-            liveTVGlassRefusalTries += 1
-            liveTVGlassErrorRetryTask?.cancel()
-            liveTVGlassErrorRetryTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard !Task.isCancelled, let self else { return }
-                self.liveTVGlassErrorRetryTask = nil
-                // As the auto-retry below: a zap, Sources, LIVE or Retry in the meantime opened something else.
-                guard !self.didShutdown,
-                      self.isLiveTVGlassPlayer,
-                      self.sessionCoordinator.loadGeneration == generation,
-                      !self.liveTVGlassChangeInFlight,
-                      self.liveTVGlassErrorScreen == nil else { return }
-                guard self.aetherController?.liveReleasedForBackground != true,
-                      UIApplication.shared.applicationState == .active else { return }
-                if let channel = IPTVLivePlaybackBridge.shared.currentChannel ?? self.liveTVGlass?.channel,
-                   LiveTVGlassPlayerSession.shared.channelLockCheck?(channel) == true {
-                    print("[LiveTVGlass] live refusal retry refused channel=\(channel.id) reason=locked")
-                    PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live refusal retry refused channel=\(channel.id) reason=locked")
-                    self.liveZapTask?.cancel()
-                    self.liveTVGlassCloseBecauseLocked = true
-                    return
-                }
-                self.liveTVGlassOpenRequestGeneration = self.sessionCoordinator.loadGeneration
-                self.reopenLiveTVGlassLastURL(refusalRetry: true)
-            }
-            return
-        }
-        // Retrying won't free a connection: the message now, no retries and no backup (Android liveConnectionLimitHit).
-        if LiveTVGlassLiveErrorWords.isConnectionOrUserStreamLimit(info) {
-            showError()
-            return
-        }
-        if liveTVGlassErrorRetryCount < 2 {
-            liveTVGlassErrorRetryCount += 1
-            print("[LiveTVGlass] live open error auto-retry \(liveTVGlassErrorRetryCount)/2 after 1500ms channel=\(channelLabel)")
-            PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live open error auto-retry \(liveTVGlassErrorRetryCount)/2 after 1500ms channel=\(channelLabel)") // 2.4 T14 (R1-8)
-            liveTVGlassErrorRetryTask?.cancel()
-            liveTVGlassErrorRetryTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled, let self else { return }
-                self.liveTVGlassErrorRetryTask = nil
-                // A zap, Sources, LIVE or Retry in the meantime opened something else: theirs stands.
-                guard !self.didShutdown,
-                      self.isLiveTVGlassPlayer,
-                      self.sessionCoordinator.loadGeneration == generation,
-                      !self.liveTVGlassChangeInFlight,
-                      self.liveTVGlassErrorScreen == nil else { return }
-                // 2.3 T13 (R1-3): never reopen from the background or after the release.
-                guard self.aetherController?.liveReleasedForBackground != true,
-                      UIApplication.shared.applicationState == .active else { return }
-                // 2.4 T19 (R2-4): the lock check runs on every glass reopen, as the reconnect's refusal.
-                if let channel = IPTVLivePlaybackBridge.shared.currentChannel ?? self.liveTVGlass?.channel,
-                   LiveTVGlassPlayerSession.shared.channelLockCheck?(channel) == true {
-                    print("[LiveTVGlass] live open error auto-retry refused channel=\(channel.id) reason=locked")
-                    PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live open error auto-retry refused channel=\(channel.id) reason=locked")
-                    self.liveZapTask?.cancel()
-                    self.liveTVGlassCloseBecauseLocked = true
-                    return
-                }
-                self.liveTVGlassOpenRequestGeneration = self.sessionCoordinator.loadGeneration
-                self.reopenLiveTVGlassLastURL()
-            }
-            return
-        }
-        if !startLiveTVGlassBackup(.retriesExhausted, onNoBackup: showError) { showError() }
-    }
-
-    /// 2.4 T29 (F4): an open went out; a non-retry open starts a new refusal chain (tries 0, anchored now).
-    @MainActor
-    private func noteLiveTVGlassRefusalChainOpen(isRefusalRetry: Bool) {
-        guard !isRefusalRetry else { return }
-        liveTVGlassRefusalTries = 0
-        liveTVGlassRefusalChain = (
-            openUptime: LiveTVGlassStreamSettle.nowUptime,
-            lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime // 2.4 T32 (R6-4): was lastStopUptime
-        )
-    }
-
-    /// 2.4 T29 (F4): with the open-error retries (first frame, Retry, a new stream).
-    @MainActor
-    private func resetLiveTVGlassRefusalChain() {
-        liveTVGlassRefusalTries = 0
-        liveTVGlassRefusalChain = nil
-    }
-
-    /// The player-error and no-picture screens (Android `showFatalError`, `showLiveNoPictureError`): no name banner
-    /// over them; the player is not stopped (`LiveTVGlassErrorScreenPolicy.stopsPlayer`).
-    @MainActor
-    private func showLiveTVGlassOpenErrorScreen(_ screen: LiveTVGlassErrorScreenState) {
-        guard !didShutdown, isLiveTVGlassPlayer else { return }
-        liveTVGlassBannerTask?.cancel()
-        liveTVGlassBannerName = nil
-        presentLiveTVGlassErrorScreen(screen)
-    }
-
-    /// Android `startLiveBackup` (`P/PlayerLiveBackup.kt:110-213`): switch to the next backup of the stream showing.
-    /// False when nothing is done and the caller keeps its own ending (the row off, no channel, a Home start); true
-    /// when the switch took over, `onNoBackup` then runs if every backup is used or none exists. One switch at a time
-    /// per generation. Every trigger but the timer cancels a channel change in flight and holds the change token;
-    /// the timer takes both only when a backup is ready to open (`LiveTVGlassBackupTimerOwnerAction`).
-    @MainActor
-    @discardableResult
-    private func startLiveTVGlassBackup(
-        _ trigger: LiveTVGlassBackupTrigger,
-        onNoBackup: @escaping @MainActor () -> Void
-    ) -> Bool {
-        guard isLiveTVGlassPlayer, !didShutdown, liveTVGlassBackupSettings().backupEnabled else { return false }
-        let bridge = IPTVLivePlaybackBridge.shared
-        guard bridge.isActive, let showing = liveTVGlassBackupShowing else { return false }
-        let generation = liveTVGlassBackup.generation
-        if let run = liveTVGlassBackupRun, run.generation == generation {
-            // The running switch ends its own way; every caller's give-up still runs if it finds nothing.
-            if trigger != .timer {
-                let earlier = liveTVGlassBackupNoBackup
-                liveTVGlassBackupNoBackup = { earlier?(); onNoBackup() }
-            }
-            return true
-        }
-        liveTVGlassBackupNoBackup = onNoBackup
-        let current = LiveTVGlassBackupPool.candidate(channel: showing.channel, backupIndex: showing.backupIndex)
-        print("[LiveTVGlass] live backup trigger=\(trigger.rawValue) channel=\(current.streamID) provider=\(current.providerID)")
-        PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live backup trigger=\(trigger.rawValue) channel=\(current.streamID) provider=\(current.providerID)") // 2.4 T14 (R1-8)
-        // Hidden and locked: the glass model's listable channels (not hidden; not locked unless shown) and its lock
-        // check (Android `backupLiveSourcePool`'s blocked set).
-        let lockCheck = LiveTVGlassPlayerSession.shared.channelLockCheck
-        let listableIDs = LiveTVGlassPlayerSession.shared.sourceCandidates?().map(\.id)
-        let listable = listableIDs.map { Set($0) }
-        var blockedIDs = Set<String>()
-        for channel in bridge.channels {
-            let hidden = listable.map { !$0.contains(channel.id) } ?? false
-            if hidden || lockCheck?(channel) == true { blockedIDs.insert(channel.id) }
-        }
-        let pool = LiveTVGlassBackupPool(current: showing.channel, channels: bridge.channels) { channel in
-            blockedIDs.contains(channel.id)
-        }
-        // The timer's owner rule compares against what ran when it fired.
-        let seenChangeToken = liveTVGlassChangeToken
-        let seenEndWaitToken = liveTVGlassEndWaitToken
-        var changeToken: UUID?
-        if trigger != .timer {
-            liveZapTask?.cancel()
-            changeToken = beginLiveTVGlassChange()
-        }
-        let runToken = UUID()
-        liveTVGlassBackupRun = (token: runToken, generation: generation)
-        let task = Task { @MainActor [weak self] in
-            var heldChangeToken = changeToken
-            defer {
-                if let self {
-                    if let heldChangeToken { self.endLiveTVGlassChange(heldChangeToken) }
-                    if self.liveTVGlassBackupRun?.token == runToken {
-                        self.liveTVGlassBackupRun = nil
-                        self.liveTVGlassBackupTask = nil
-                    }
-                }
-            }
-            while true {
-                guard let self, !Task.isCancelled else { return }
-                let decision = self.liveTVGlassBackup.decide(
-                    generation: generation,
-                    current: current,
-                    candidates: pool.candidates,
-                    excluded: pool.excluded,
-                    followOwns: false
-                )
-                switch decision {
-                case .stale:
-                    return
-                case .followOwns, .exhausted:
-                    print("[LiveTVGlass] live backup trigger=\(trigger.rawValue) none left channel=\(current.streamID)")
-                    PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live backup trigger=\(trigger.rawValue) none left channel=\(current.streamID)") // 2.4 T20 (R3-5)
-                    let noBackup = self.liveTVGlassBackupNoBackup
-                    self.liveTVGlassBackupNoBackup = nil
-                    noBackup?()
-                    return
-                case .switchTo(let candidate):
-                    guard let entry = pool.entries[candidate.key] else {
-                        self.liveTVGlassBackup.backupFailedToStart(generation: generation)
-                        continue
-                    }
-                    // resolve, not tune: the bridge moves only when the backup really opens.
-                    let resolved = await bridge.resolve(channel: entry.channel, backupIndex: entry.backupIndex)
-                    guard !Task.isCancelled else { return }
-                    guard let resolved else {
-                        self.liveTVGlassBackup.backupFailedToStart(generation: generation)
-                        continue
-                    }
-                    guard generation == self.liveTVGlassBackup.generation, !self.didShutdown else { return }
-                    // 2.3 T18 (R2-1): a backup never opens from the background or after the release.
-                    guard self.aetherController?.liveReleasedForBackground != true,
-                          UIApplication.shared.applicationState == .active else { return }
-                    if trigger == .timer {
-                        let changeNow = self.liveTVGlassChangeToken
-                        let endWaitNow = self.liveTVGlassEndWaitToken
-                        let action = LiveTVGlassBackupTimerOwnerAction.decide(
-                            ownerPresentAndActive: changeNow != nil || endWaitNow != nil,
-                            ownerIsSeenAtTimer: changeNow == seenChangeToken && endWaitNow == seenEndWaitToken,
-                            ownerIsEndReconnect: endWaitNow != nil
-                                || (changeNow != nil && changeNow == self.liveTVGlassEndReconnectToken)
-                        )
-                        if action == .yield {
-                            print("[LiveTVGlass] live backup trigger=TIMER skipped: the viewer changed the channel meanwhile")
-                            return
-                        }
-                        self.liveZapTask?.cancel()
-                        self.liveZapTask = self.liveTVGlassBackupTask
-                        heldChangeToken = self.beginLiveTVGlassChange()
-                    }
-                    // 2.3 T20: the held change token spans the settle and the open.
-                    await self.playLiveTVGlassBackup(resolved, candidate: candidate).value
-                    return
-                }
-            }
-        }
-        liveTVGlassBackupTask = task
-        if trigger != .timer { liveZapTask = task }
-        return true
-    }
-
-    /// Android `playLiveBackup` (`P/PlayerLiveBackup.kt:215-244`): the bridge marks the copy tuned, the copy reopens
-    /// on one connection (C0023; the coordinator keeps the tried set), the glass context moves to it as a Sources
-    /// pick does, and "Playing backup: <provider> · <channel>" shows for 4 s.
-    @MainActor
-    private func playLiveTVGlassBackup(
-        _ resolved: IPTVResolvedLiveStream,
-        candidate: LiveTVGlassBackupCandidate
-    ) -> Task<Void, Never> { // 2.3 T20: the reopen's open task
-        // 2.3 T10: the glass screen's onChannelTuned (run synchronously by markChannelTuned) skips Recently Watched;
-        // the wait below writes it on the backup's first frame.
-        let openLoadGeneration = sessionCoordinator.loadGeneration
-        LiveTVGlassPlayerSession.shared.defersRecentRecord = true
-        IPTVLivePlaybackBridge.shared.markChannelTuned(
-            resolved.channel,
-            backupIndex: resolved.backupIndex,
-            addonAttempt: resolved.addonAttempt
-        )
-        LiveTVGlassPlayerSession.shared.defersRecentRecord = false
-        // 2.3 T24 (R4-5): "Playing backup" shows once the delayed open goes out, not while it waits.
-        let opening = reopenLiveTVGlassStream(resolved, site: "player-backup", onOpen: { [weak self] in
-            guard let self else { return }
-            let note = L10n.format(
-                "livetv_backup_note",
-                fallback: "Playing backup: %1$s · %2$s",
-                candidate.providerName,
-                candidate.channelName
-            )
-            self.liveTVGlassBannerTask?.cancel()
-            self.liveTVGlassBannerName = note
-            self.liveTVGlassBannerTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                guard !Task.isCancelled, let self else { return }
-                self.liveTVGlassBannerName = nil
-            }
-        })
-        watchLiveTVGlassBackupRecent(channel: resolved.channel, openLoadGeneration: openLoadGeneration)
-        if let context = liveTVGlass {
-            let showCountryPrefix = ProfileSettings.activeProfileID.flatMap { LiveTVGlassDisplayOptions(profileID: $0) }?
-                .load().showCountryPrefix ?? true
-            let backupContext = LiveTVGlassPlayerContext(
-                channelID: resolved.channel.id,
-                channelName: LiveTVGlassChannelName.display(name: candidate.channelName, showCountryPrefix: showCountryPrefix),
-                logoURL: resolved.channel.logoURL,
-                providerID: UUID(uuidString: candidate.providerID) ?? resolved.channel.sourceID,
-                providerName: candidate.providerName,
-                channel: resolved.channel,
-                programmes: resolved.programmes,
-                channelList: context.channelList,
-                channelIndex: resolved.channel.id == context.channelID ? context.channelIndex : nil
-            )
-            // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(backupContext)
-            liveTVGlass = backupContext
-        }
-        return opening
-    }
-
-    /// 2.3 T10 (Android `P/PlayerLiveBackup.kt:224-232`): Recently Watched only once the backup really plays, up to a
-    /// minute: 500 ms, then up to 240 checks 250 ms apart, while the backup generation is the one shown. The first
-    /// frame is T7's per-load signal (`liveTVGlassFirstFrameGeneration`) for a load newer than the one playing at
-    /// the switch. The key is the glass model's (`IPTVChannelGrouping.swift:502`).
-    @MainActor
-    private func watchLiveTVGlassBackupRecent(channel: IPTVBaseChannel, openLoadGeneration: UInt64) {
-        let shownGeneration = liveTVGlassBackup.generation
-        let key = IPTVFavoritesStore.key(sourceID: channel.sourceID, channelID: channel.rawChannelID)
-        liveTVGlassBackupRecentTask?.cancel()
-        liveTVGlassBackupRecentTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            for attempt in 0..<240 {
-                if attempt > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
-                guard !Task.isCancelled, let self, !self.didShutdown,
-                      shownGeneration == self.liveTVGlassBackup.generation else { return }
-                let loadGeneration = self.sessionCoordinator.loadGeneration
-                if loadGeneration != openLoadGeneration, self.liveTVGlassFirstFrameGeneration == loadGeneration {
-                    self.liveTVGlassBackupRecentTask = nil
-                    if let profileID = ProfileSettings.activeProfileID {
-                        LiveTVGlassRecents.record(key: key, profileID: profileID)
-                    }
-                    return
-                }
-            }
-        }
-    }
-
-    // MARK: - Glass live player channel zap and mini guide (2.3 T6)
-
-    /// The glass player's list position (Android `LiveOverlayUiState.channelIndex`): a zap's pending one, else the
-    /// context's. Nil with no list (a Home start, search).
-    var liveTVGlassChannelIndex: Int? {
-        guard let context = liveTVGlass else { return nil }
-        if let zap = liveTVGlassZapIndex, zap.token == context.token { return zap.index }
-        return context.channelIndex
-    }
-
-    /// Up (-1) / Down (+1) while the overlay is hidden or the error screen shows (Android `switchLiveChannel`,
-    /// `P/PlayerViewModelLiveOverlay.kt:589-634`): clamps, never wraps (`LiveTVGlassZapRules`); steps past locked
-    /// channels; moves the index now and cancels a change still in flight, so quick presses move on one by one.
-    /// Not `zapLiveChannel`, which wraps. Android's session events and `reopenAfterFailedZap` are not built.
-    @MainActor
-    func zapLiveTVGlassChannel(delta: Int, isRepeat: Bool = false) {
-        guard isLiveTVGlassPlayer, let context = liveTVGlass else { return }
-        let list = context.channelList
-        let isLocked = LiveTVGlassPlayerSession.shared.channelLockCheck
-        guard let index = LiveTVGlassZapRules.zapTarget(
-            current: liveTVGlassChannelIndex,
-            size: list.count,
-            delta: delta,
-            isLocked: { isLocked?(list[$0]) ?? false }
-        ) else { return }
-        playLiveTVGlassChannel(at: index, in: context, deferOpen: isRepeat)
-    }
-
-    /// A mini guide row (Android `SelectMiniGuideChannel`, `:162-165`): the guide closes, then
-    /// `switchLiveChannelToIndex` (`:636-662`): the playing row or an index out of range shows the overlay for a
-    /// while; a locked row is not played.
-    @MainActor
-    func selectLiveTVGlassMiniGuideRow(_ index: Int) {
-        closeLiveTVGlassMiniGuide()
-        guard isLiveTVGlassPlayer, let context = liveTVGlass else { return }
-        let list = context.channelList
-        guard list.indices.contains(index), index != liveTVGlassChannelIndex else {
-            revealControls()
-            return
-        }
-        if LiveTVGlassPlayerSession.shared.channelLockCheck?(list[index]) == true { return }
-        playLiveTVGlassChannel(at: index, in: context)
-    }
-
-    /// Android `playLiveChannelRef` (`:664-745`) over the bridge: resolve, reopen on one connection (C0019, C0023),
-    /// then a new context (same list, this index) begun in the session, as `selectLiveTVGlassSource`, and the name
-    /// banner. No URL: the index goes back to the playing channel and "Could not open <name>" shows.
-    @MainActor
-    private func playLiveTVGlassChannel(at index: Int, in context: LiveTVGlassPlayerContext, deferOpen: Bool = false) {
-        let list = context.channelList
-        guard list.indices.contains(index) else { return }
-        let channel = list[index]
-        liveTVGlassZapIndex = (token: context.token, index: index)
-        liveZapTask?.cancel()
-        let bridge = IPTVLivePlaybackBridge.shared
-        // 2.3 T7: the change's open wait counts from the open this asks for (Android playLiveChannelRef notes it).
-        liveTVGlassOpenRequestGeneration = sessionCoordinator.loadGeneration
-        // 2.3 T13 (R1-2): a held-key repeat moves the index and the banner now; the open waits for the key to rest.
-        if deferOpen { showLiveTVGlassChannelBanner(channel.name) }
-        let changeToken = beginLiveTVGlassChange()
-        liveZapTask = Task { @MainActor [weak self] in
-            defer { self?.endLiveTVGlassChange(changeToken) }
-            if deferOpen {
-                // The next step's `liveZapTask?.cancel()` ends this wait; only the channel opened is tuned.
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled, let self else { return }
-                self.liveTVGlassOpenRequestGeneration = self.sessionCoordinator.loadGeneration
-            }
-            // tune(to:) is nil while the bridge is inactive (`IPTVLivePlaybackBridge.swift:151`).
-            let resolved = await bridge.tune(to: channel)
-            guard !Task.isCancelled, let self else { return }
-            guard let resolved else {
-                if self.liveTVGlassZapIndex?.token == context.token { self.liveTVGlassZapIndex = nil }
-                self.showLiveTVGlassChannelBanner(
-                    L10n.string("multiview_could_not_open", fallback: "Could not open %1$s")
-                        .replacingOccurrences(of: "%1$s", with: channel.name)
-                )
-                return
-            }
-            let opening = self.reopenLiveTVGlassStream(resolved, site: deferOpen ? "player-held" : "player-zap")
-            let profileID = ProfileSettings.activeProfileID
-            let showCountryPrefix = profileID.flatMap { LiveTVGlassDisplayOptions(profileID: $0) }?
-                .load().showCountryPrefix ?? true
-            let zapped = LiveTVGlassPlayerContext(
-                channelID: resolved.channel.id,
-                channelName: LiveTVGlassChannelName.display(
-                    name: resolved.channel.name,
-                    showCountryPrefix: showCountryPrefix
-                ),
-                logoURL: resolved.channel.logoURL,
-                providerID: resolved.channel.sourceID,
-                providerName: resolved.channel.sourceName,
-                channel: resolved.channel,
-                programmes: resolved.programmes,
-                channelList: list,
-                channelIndex: index
-            )
-            // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(zapped)
-            self.liveTVGlass = zapped
-            // 2.3 T7: Android `liveZapOpenKey`: the stall watch arms this channel's one 15 s open wait.
-            self.liveTVGlassZapOpenKey = PlayerViewModel.liveTVGlassWatchKey(zapped)
-            self.liveTVGlassZapIndex = nil
-            self.showLiveTVGlassChannelBanner(resolved.channel.name)
-            await opening.value // 2.3 T20: the change token spans the settle and the open
-        }
-    }
-
-    /// Android `showChannelBanner` (`:1218-1226`): 2.5 s.
-    @MainActor
-    private func showLiveTVGlassChannelBanner(_ name: String) {
-        liveTVGlassBannerTask?.cancel()
-        liveTVGlassBannerName = name
-        liveTVGlassBannerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.liveTVGlassBannerName = nil
-        }
-    }
-
-    /// Android `ToggleMiniGuide` (`:160`, `showLiveMiniGuide` `:1185-1213`): no list, nothing; opening hides the
-    /// controls (`openSidePanel`).
-    @MainActor
-    func toggleLiveTVGlassMiniGuide() {
-        guard isLiveTVGlassPlayer else { return }
-        if sidePanel == .liveTVGlassMiniGuide {
-            closeLiveTVGlassMiniGuide()
-            return
-        }
-        guard let context = liveTVGlass, !context.channelList.isEmpty else { return }
-        openSidePanel(.liveTVGlassMiniGuide)
-    }
-
-    /// Android `dismissLiveMiniGuide` (`:1215-1217`): only the guide goes; the controls stay hidden (unlike
-    /// `closeSidePanel`, which shows them).
-    @MainActor
-    func closeLiveTVGlassMiniGuide() {
-        guard sidePanel == .liveTVGlassMiniGuide else { return }
-        sidePanel = nil
-        controlsAutoHideSuspended = false
-        if status == .paused {
-            schedulePauseOverlay()
-        }
-    }
-
     @MainActor
     func presentLiveZapBanner(channel: IPTVBaseChannel, subtitle: String?, programmes: [IPTVProgramme]) {
         liveZapBannerHideTask?.cancel()
@@ -11389,9 +9944,8 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    /// `showsBanner` false: the glass player's LIVE reopen (2.3 T4), which shows no zap banner.
     @MainActor
-    private func applyResolvedLiveZap(_ resolved: IPTVResolvedLiveStream, showsBanner: Bool = true) {
+    private func applyResolvedLiveZap(_ resolved: IPTVResolvedLiveStream) {
         let updatedMeta = NuvioMeta(
             id: "iptv:\(resolved.channel.id)",
             name: resolved.channel.name,
@@ -11430,7 +9984,6 @@ class PlayerViewModel: ObservableObject {
             filename: resolved.channel.name
         )
         replaceStream(prepared: prepared, episode: nil, resumeFrom: nil)
-        guard showsBanner else { return }
         presentLiveZapBanner(
             channel: resolved.channel,
             subtitle: resolved.backupLabel,
@@ -11812,7 +10365,7 @@ class PlayerViewModel: ObservableObject {
         return vm
     }()
 
-    private func buildSceneContext(
+    func buildSceneContext(
         meta: NuvioMeta? = nil,
         currentEpisode: NuvioVideo? = nil,
         sessionID: UUID? = nil
@@ -11985,26 +10538,18 @@ class PlayerViewModel: ObservableObject {
             tvSupportsHDR = false
         }
 
-        let engineOutputFormat = aether?.engine.videoFormat
+        let engineDynamicRangeState = aether?.engine.dynamicRangeState
         let dynamicRangeReport = reportedValue([debug?.dynamicRange, debug?.hdr]) ?? hdrRaw
         let effectiveHDRRaw = dynamicRangeReport
             .components(separatedBy: "→")
             .last?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? dynamicRangeReport
         let dynamicRange: String
-        if let engineOutputFormat {
-            switch engineOutputFormat {
-            case .hdr10Plus:
-                dynamicRange = isDV ? "Dolby Vision → HDR10+" : "HDR10+"
-            case .hdr10:
-                dynamicRange = isDV ? "Dolby Vision → HDR10" : "HDR10"
-            case .hlg:
-                dynamicRange = isDV ? "Dolby Vision → HLG" : "HLG"
-            case .sdr:
-                dynamicRange = isDV ? "Dolby Vision → SDR" : "SDR"
-            case .dolbyVision:
-                dynamicRange = "Dolby Vision"
-            }
+        if let engineDynamicRangeState {
+            dynamicRange = AetherPlaybackController.sceneDynamicRangeLabel(
+                engineDynamicRangeState,
+                isDolbyVisionSource: isDV
+            )
         } else if isDV {
             if effectiveHDRRaw.localizedCaseInsensitiveContains("HDR10+") {
                 dynamicRange = "Dolby Vision → HDR10+"
@@ -12124,6 +10669,9 @@ class PlayerViewModel: ObservableObject {
             audioBitrate: audioBitrate,
             audioSpatialFormat: audioSpatialFormat,
             audioDecoder: audioDecoder,
+            audioOutputFormat: reportedValue([debug?.audioOutputFormat]),
+            audioShapingDetail: reportedValue([debug?.audioShapingDetail]),
+            audioStereoFoldedWarning: debug?.audioStereoFoldedWarning ?? false,
             avSyncGapMs: Self.sceneAVSyncGap(debug: debug)
         )
     }
@@ -12343,6 +10891,11 @@ class PlayerViewModel: ObservableObject {
         eventAction: TraktScrobbleAction? = nil,
         isPeriodicHeartbeat: Bool = false
     ) {
+        // A save of its own (pausing, stopping, leaving, the end of a title) announces what the
+        // periodic saves kept quiet, whether or not it writes anything itself.
+        defer {
+            if force || !isPeriodicHeartbeat { ProgressAnnouncements.releaseOwed() }
+        }
         guard !isLiveStream else {
             print("[ContinueWatching][Player] saveProgress skipped: isLiveStream=true")
             return
@@ -12453,10 +11006,16 @@ class PlayerViewModel: ObservableObject {
         #if DEBUG
         print("[ContinueWatching][Player] completesPlayback=\(completesPlayback) (ep=\(epString))")
         #endif
-        // A glass DVR recording carries an Authorization header: never persist its stream (review 2 R2-1).
-        let isUntrackedRecording = isUntrackedPlaybackSession
-            || activeMeta.id.lowercased().hasPrefix("dvr:recording:")
-        if !completesPlayback && !usesWatchPartySharedSource && !isUntrackedRecording {
+        // The periodic save of a title still playing writes quietly: see `ProgressAnnouncements`.
+        let isQuietHeartbeat = isPeriodicHeartbeat && !force && !completesPlayback
+        // Past the completion boundary the periodic save has nothing new to record once the
+        // ledger row is complete. Seeking back makes the row resumable again, so the next
+        // crossing is recorded.
+        let completionIsSaved = completesPlayback && isPeriodicHeartbeat && !force
+            && WatchProgressLedger.record(contentId: activeMeta.id, season: season, episode: episode)
+                .map(WatchProgressLedger.isComplete) == true
+        if isQuietHeartbeat { ProgressAnnouncements.beginHolding() }
+        if !completesPlayback && !usesWatchPartySharedSource {
             LastPlaybackStreamStore.save(
                 metaId: activeMeta.id,
                 url: activeStreamURL,
@@ -12476,7 +11035,7 @@ class PlayerViewModel: ObservableObject {
                 profileId: WatchedStore.activeProfileId
             )
         }
-        if shouldSaveNuvioSyncProgress {
+        if shouldSaveNuvioSyncProgress, !completionIsSaved {
             if completesPlayback {
                 // Record completion, not the raw position. An ending marker fires
                 // during the credits — well before the 90% the ledger needs to call
@@ -12517,6 +11076,16 @@ class PlayerViewModel: ObservableObject {
                     season: season,
                     episode: episode,
                     episodeId: currentEpisodeVideo?.id
+                )
+            }
+        }
+        if isQuietHeartbeat {
+            ProgressAnnouncements.endHolding()
+            // What Nuvio Sync did on the Continue Watching notification it no longer gets.
+            if shouldSaveNuvioSyncProgress {
+                NuvioSyncManager.current?.schedulePush(
+                    scope: .progress,
+                    delay: NuvioSyncManager.progressHeartbeatInterval
                 )
             }
         }
@@ -12595,22 +11164,19 @@ class PlayerViewModel: ObservableObject {
     /// Trailers use the movie's metadata for artwork and playback, but are not
     /// playback of that movie. Keep the marker check as a compatibility
     /// fallback while the session flag protects against subtitle changes.
-    /// `isUntrackedSession` (2.4 T10, default false): a recording played from Library > Recordings is never tracked.
     static func shouldTrackPlayback(
         subtitle: String,
         isTrailerSession: Bool,
-        isActionSession: Bool = false,
-        isUntrackedSession: Bool = false
+        isActionSession: Bool = false
     ) -> Bool {
-        !isTrailerSession && !isActionSession && !isUntrackedSession && subtitle != PlaybackMarkers.trailerSubtitle
+        !isTrailerSession && !isActionSession && subtitle != PlaybackMarkers.trailerSubtitle
     }
 
     private var isTrackablePlayback: Bool {
         Self.shouldTrackPlayback(
             subtitle: subtitle,
             isTrailerSession: isTrailerPlaybackSession,
-            isActionSession: isActionPlaybackSession,
-            isUntrackedSession: isUntrackedPlaybackSession
+            isActionSession: isActionPlaybackSession
         )
     }
 
@@ -12990,9 +11556,9 @@ class PlayerViewModel: ObservableObject {
         return false
     }
 
-    private func loadedStreamLooksLikeReplacement() -> Bool {
+    private func loadedStreamLooksLikeReplacement(loadedDuration: Double? = nil) -> Bool {
         Self.streamLooksLikeReplacement(
-            loadedDuration: time.duration,
+            loadedDuration: loadedDuration ?? time.duration,
             pendingResumeSeconds: pendingResumeSeconds,
             expectedDurationSeconds: expectedDurationSeconds,
             isStandalonePlaybackSession: isStandalonePlaybackSession,
@@ -13004,7 +11570,7 @@ class PlayerViewModel: ObservableObject {
     /// it — that the loaded file is a replacement/expired-link slate, then
     /// pauses and surfaces an error. Returns true once handled so the caller
     /// skips all progress bookkeeping. Idempotent after the first detection.
-    private func detectReplacementStream(_ c: PlaybackEngineControlling) -> Bool {
+    private func detectReplacementStream(_ c: PlaybackEngineControlling, loadedDuration: Double) -> Bool {
         guard !isStandalonePlaybackSession else { return false }
         // A reload is already resolving/loading a fresh stream — treat the old
         // slate as handled so no bookkeeping runs against it.
@@ -13013,7 +11579,7 @@ class PlayerViewModel: ObservableObject {
 
         // Judge only once the file has loaded; while opening, engines report a
         // zero/partial duration that would read as a false mismatch.
-        guard !c.isPlayerLoading, loadedStreamLooksLikeReplacement() else {
+        guard !c.isPlayerLoading, loadedStreamLooksLikeReplacement(loadedDuration: loadedDuration) else {
             replacementStreamHits = 0
             return false
         }
@@ -13111,17 +11677,7 @@ class PlayerViewModel: ObservableObject {
             showPlayerToast("Picture in Picture is unavailable for this Watch Party source")
             return
         }
-        let refusal = PictureInPictureManager.shared.startPictureInPicture()
-        if PlayerPiPStartRefusal.showsRecordingMessage(
-            reason: refusal,
-            contentID: activeMeta?.id,
-            glassSwitchOn: LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
-        ) {
-            showPlayerToast(L10n.string(
-                "player_pip_unavailable_recording",
-                fallback: "Picture in Picture isn't available for this recording"
-            ))
-        }
+        PictureInPictureManager.shared.startPictureInPicture()
     }
 
     func stopPictureInPicture() {
@@ -13157,7 +11713,15 @@ class PlayerViewModel: ObservableObject {
 
     @objc private func handleAudioRouteChange(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            self?.currentAudioRouteDescription = PlaybackSystemMonitor.currentAudioOutputTitle()
+            guard let self else { return }
+            self.currentAudioRouteDescription = PlaybackSystemMonitor.currentAudioOutputTitle()
+            self.audioDelayRouteChangeTask?.cancel()
+            guard self.isAudioDelayPerDeviceEnabled else { return }
+            self.audioDelayRouteChangeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(AudioDelayRouteStore.routeChangeDebounceSeconds * 1_000_000_000))
+                guard !Task.isCancelled, let self, !self.didShutdown else { return }
+                self.applyStoredAudioDelayForCurrentRouteIfEnabled()
+            }
         }
     }
 }
@@ -13186,8 +11750,17 @@ private struct PlayerTrackSelection: Codable {
         var externalURL: String?
     }
 
+    struct AudioSync: Codable, Equatable {
+        var fileKey: String
+        var subtitleURL: String
+        var copyFilename: String?
+        var delayMs: Int
+        var originalDelayMs: Int
+    }
+
     var audio: Audio?
     var subtitle: Subtitle?
+    var audioSync: AudioSync?
     var updatedAt: Date = Date()
 }
 
@@ -13223,6 +11796,15 @@ private enum PlayerTrackSelectionStore {
         persist(all)
     }
 
+    static func saveAudioSync(_ audioSync: PlayerTrackSelection.AudioSync?, for key: String) {
+        var all = selections()
+        var selection = all[key] ?? PlayerTrackSelection()
+        selection.audioSync = audioSync
+        selection.updatedAt = Date()
+        all[key] = selection
+        persist(all)
+    }
+
     private static func selections() -> [String: PlayerTrackSelection] {
         guard let json = ProfileSettings.current.string(forKey: SettingsKey.playbackTrackSelections),
               let data = json.data(using: .utf8),
@@ -13244,35 +11826,5 @@ private enum PlayerTrackSelectionStore {
             return
         }
         ProfileSettings.current.set(json, forKey: SettingsKey.playbackTrackSelections)
-    }
-}
-
-// MARK: - Test Mode (2.4 T99, docs/reviews/test-mode-plan.md)
-
-/// What the TV check's state line reads, only while Test Mode is on (`status` attaches the player then).
-extension PlayerViewModel: TestModePlayer {
-    var testModeStatus: TestModeState.Player {
-        guard !didShutdown else { return .none }
-        switch status {
-        case .idle: return .idle
-        case .buffering: return .buffering
-        case .playing: return .playing
-        case .paused: return .paused
-        case .error: return .error
-        case .ended: return .ended
-        }
-    }
-
-    /// A live stream moves only `clock.livePosition`; 0 there means the engine gave none.
-    var testModePosition: Double? {
-        guard !didShutdown else { return nil }
-        guard isLiveStream else { return clock.position }
-        return clock.livePosition > 0 ? clock.livePosition : nil
-    }
-
-    var testModeLength: Double? {
-        guard !didShutdown else { return nil }
-        let length = isLiveStream ? clock.liveDuration : clock.duration
-        return length > 0 ? length : nil
     }
 }

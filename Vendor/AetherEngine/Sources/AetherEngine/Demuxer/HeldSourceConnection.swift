@@ -95,8 +95,6 @@ final class HeldSourceConnection: @unchecked Sendable {
     let generation: Int
     /// The origin slot this connection occupies, released once by whoever gets there first.
     private var ticket: OriginRequestBudget.Ticket?
-    /// 2.4 T36 (R8-1): one `PersistentRead` trace per connection (`started`, `redirect`, `response`, one terminal).
-    private let sourceTrace: SourceNetworkDiagnostics.Trace
 
     private let stateLock = NSLock()
     private var _cancelled = false
@@ -115,10 +113,8 @@ final class HeldSourceConnection: @unchecked Sendable {
          label: String,
          generation: Int = 0,
          ticket: OriginRequestBudget.Ticket? = nil,
-         diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context,
          delegate: HeldSourceConnectionDelegate) {
         self.respondedBy = url
-        self.sourceTrace = .init(role: .persistentRead, context: diagnosticContext)
         self.offset = offset
         self.extraHeaders = extraHeaders
         self.userAgent = userAgent
@@ -170,10 +166,6 @@ final class HeldSourceConnection: @unchecked Sendable {
     // MARK: - The loop
 
     private func run() {
-        // 2.4 T36 (R8-1): traced like a URLSession read; `originalURL` is always the source URL.
-        let source = respondedBy
-        let traced = !isCancelled
-        if traced { sourceTrace.started(url: source) }
         var failure: Error?
         do {
             try openAndPump()
@@ -182,14 +174,6 @@ final class HeldSourceConnection: @unchecked Sendable {
             // than the origin's. Reporting it would put a transport fault in the log for every
             // deliberate end.
             failure = isCancelled ? nil : error
-        }
-        // 2.4 T36 (R8-1): exactly one terminal event, read before our own `cancel()` below sets the flag.
-        if traced {
-            if isCancelled {
-                sourceTrace.record(.abandoned, originalURL: source, url: respondedBy)
-            } else {
-                sourceTrace.record(.completed, originalURL: source, url: respondedBy, error: failure)
-            }
         }
         cancel()
         delegate?.heldConnection(self, didEndWith: failure)
@@ -212,17 +196,12 @@ final class HeldSourceConnection: @unchecked Sendable {
                     throw ConnectionError.malformedResponse("unresolvable Location: \(location)")
                 }
                 let next = RedirectHeaderPolicy.upgradedDowngrade(resolved, from: target) ?? resolved
-                sourceTrace.record(.redirect, originalURL: source, url: next, status: head.status) // 2.4 T36 (R8-1)
                 hops += 1
                 closeSocket()
                 OriginRequestBudget.shared.noteRedirect(from: source, to: next)
                 target = next
                 continue
             }
-            // 2.4 T36 (R8-1): the final head (a refusal included); header keys are lowercased.
-            sourceTrace.record(.response, originalURL: source, url: target, status: head.status,
-                               retryAfter: head.headers["retry-after"],
-                               transferEncoding: head.headers["transfer-encoding"]) // 2.4 T61
             if Self.redirectLocation(head) != nil { throw ConnectionError.tooManyRedirects }
             respondedBy = target
             guard let response = Self.makeResponse(head, url: target) else {
@@ -583,10 +562,6 @@ final class ChunkedBodyDecoder {
         buffer.append(data)
     }
 
-    /// 2.4 T64, read by tests only: the bytes `buffer`'s storage spans, a consumed prefix included.
-    /// `count` hides that prefix (a slice starts past it); `endIndex` counts it.
-    var retainedBytes: Int { buffer.endIndex }
-
     /// Up to `limit` decoded body bytes, or nil when the buffer holds no complete body bytes yet.
     /// nil with `isComplete` set is the end of the body.
     func take(upTo limit: Int) throws -> Data? {
@@ -620,20 +595,7 @@ final class ChunkedBodyDecoder {
                 if line.isEmpty { state = .done }
             }
         }
-        rebase()
         return out.isEmpty ? nil : out
-    }
-
-    /// 2.4 T61: Data.removeFirst is the stdlib slice (Data has no own removeFirst), so append grew
-    /// one storage by every byte fed; a held live chunked body kept ~1 byte per byte fetched until
-    /// the connection ended (device check 4 G4, jetsam at ~2 GB). Re-basing drops the consumed
-    /// bytes; the copy is small because a feed is at most one read's `limit` bytes.
-    private func rebase() {
-        if buffer.isEmpty {
-            buffer = Data()
-        } else if buffer.startIndex != 0 {
-            buffer = buffer.withUnsafeBytes { Data($0) }
-        }
     }
 
     /// The next CRLF-terminated line, nil while there is not one yet. Only the first

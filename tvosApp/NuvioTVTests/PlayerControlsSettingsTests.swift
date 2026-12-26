@@ -33,6 +33,7 @@ private final class PlayerControlsTestEngine: PlaybackEngineControlling {
     var isPlayerEnded = false
     var isAtEndOfFile = false
     var hasCoherentTimeSample = false
+    var isConfirmedVODPlaylist = false
     var hasFirstFrameReadyForDisplay = false
     var durationMs: Int64 = 0
     var positionMs: Int64 = 0
@@ -170,6 +171,13 @@ final class PlayerAudioProcessingTests: XCTestCase {
         model.pollForTesting(using: controller)
         XCTAssertFalse(model.supportsAudioProcessing)
         XCTAssertEqual(controller.audioProcessingCalls.count, 1)
+    }
+
+    @MainActor
+    func testTransientAudioShapingCapabilityIsNarrowAndExcludesRemoteBypass() {
+        XCTAssertTrue(AetherPlaybackController.supportsAudioProcessing(route: .none, backendAvailable: false, shapingRebuildInFlight: true))
+        XCTAssertFalse(AetherPlaybackController.supportsAudioProcessing(route: .none, backendAvailable: false, shapingRebuildInFlight: false))
+        XCTAssertFalse(AetherPlaybackController.supportsAudioProcessing(route: .remoteBypass, backendAvailable: false, shapingRebuildInFlight: true))
     }
 }
 
@@ -365,6 +373,28 @@ final class ActionPlaybackSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testConfirmedVODPlaylistClearsHeuristicLiveSportModeButNotExplicitChannel() throws {
+        let recapURL = try XCTUnwrap(URL(string: "https://cdn.example.test/recap/playlist.m3u8"))
+        let sportRecap = NuvioMeta(id: "sf:finished-match", name: "Full Match Replay", type: "sport")
+        let sportModel = makeModel(playbackMeta: sportRecap, playbackURL: recapURL, resumeFrom: nil)
+        defer { sportModel.shutdown() }
+        XCTAssertTrue(sportModel.isLiveStream)
+
+        let vodEngine = sample(duration: 5_400_000, position: 0)
+        vodEngine.hasCoherentTimeSample = true
+        vodEngine.isConfirmedVODPlaylist = true
+        sportModel.pollForTesting(using: vodEngine)
+        XCTAssertFalse(sportModel.isLiveStream, "A finished VOD HLS playlist must leave live mode for sports replays")
+
+        let channel = NuvioMeta(id: "channel:sports", name: "Sports TV", type: "channel")
+        let channelModel = makeModel(playbackMeta: channel, playbackURL: recapURL, resumeFrom: nil)
+        defer { channelModel.shutdown() }
+        XCTAssertTrue(channelModel.isLiveStream)
+        channelModel.pollForTesting(using: vodEngine)
+        XCTAssertTrue(channelModel.isLiveStream, "An explicit live channel must stay in live mode")
+    }
+
+    @MainActor
     func testShortActionPlaysAndEndsWithoutReplacementRecovery() async {
         let model = makeModel()
         defer { model.shutdown() }
@@ -444,6 +474,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(SettingsKey.playerShowSubtitles, "nuvio.tv.settings.playback.showSubtitles")
         XCTAssertEqual(SettingsKey.playerShowAudio, "nuvio.tv.settings.playback.showAudio")
         XCTAssertEqual(SettingsKey.playerShowSpeed, "nuvio.tv.settings.playback.showSpeed")
+        XCTAssertEqual(SettingsKey.playerShowEngineSwitch, "nuvio.tv.settings.playback.showEngineSwitch")
         XCTAssertEqual(SettingsKey.seekPreviewEnabled, "nuvio.tv.settings.playback.seekPreviewEnabled")
         XCTAssertEqual(SettingsKey.showLoadingStatus, "nuvio.tv.settings.playback.showLoadingStatus")
         XCTAssertEqual(SettingsKey.sceneFeatureEnabled, "nuvio.tv.settings.playback.sceneFeatureEnabled")
@@ -456,6 +487,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowSubtitles))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowAudio))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowSpeed))
+        XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowEngineSwitch))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.seekPreviewEnabled))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.showLoadingStatus))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.sceneFeatureEnabled))
@@ -958,6 +990,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(localMappings[SettingsKey.playerShowSubtitles], "player_show_subtitles")
         XCTAssertEqual(localMappings[SettingsKey.playerShowAudio], "player_show_audio")
         XCTAssertEqual(localMappings[SettingsKey.playerShowSpeed], "player_show_speed")
+        XCTAssertEqual(localMappings[SettingsKey.playerShowEngineSwitch], "player_show_engine_switch")
         XCTAssertEqual(localMappings[SettingsKey.seekPreviewEnabled], "seek_preview_enabled")
         XCTAssertEqual(localMappings[SettingsKey.showLoadingStatus], "show_player_loading_status")
 
@@ -968,6 +1001,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(remoteMappings["player_show_subtitles"], SettingsKey.playerShowSubtitles)
         XCTAssertEqual(remoteMappings["player_show_audio"], SettingsKey.playerShowAudio)
         XCTAssertEqual(remoteMappings["player_show_speed"], SettingsKey.playerShowSpeed)
+        XCTAssertEqual(remoteMappings["player_show_engine_switch"], SettingsKey.playerShowEngineSwitch)
         XCTAssertEqual(remoteMappings["seek_preview_enabled"], SettingsKey.seekPreviewEnabled)
         XCTAssertEqual(remoteMappings["show_player_loading_status"], SettingsKey.showLoadingStatus)
         XCTAssertEqual(remoteMappings["player_show_loading_status"], SettingsKey.showLoadingStatus)
@@ -984,6 +1018,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         let subtitlesEnabled = defaults.object(forKey: SettingsKey.playerShowSubtitles) as? Bool ?? true
         let audioEnabled = defaults.object(forKey: SettingsKey.playerShowAudio) as? Bool ?? true
         let speedEnabled = defaults.object(forKey: SettingsKey.playerShowSpeed) as? Bool ?? true
+        let engineSwitchEnabled = defaults.object(forKey: SettingsKey.playerShowEngineSwitch) as? Bool ?? false
         let seekPreviewEnabled = defaults.object(forKey: SettingsKey.seekPreviewEnabled) as? Bool ?? true
         let showLoadingStatus = defaults.object(forKey: SettingsKey.showLoadingStatus) as? Bool ?? true
         let sceneEnabled = defaults.object(forKey: SettingsKey.sceneFeatureEnabled) as? Bool ?? true
@@ -994,6 +1029,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertTrue(subtitlesEnabled)
         XCTAssertTrue(audioEnabled)
         XCTAssertTrue(speedEnabled)
+        XCTAssertFalse(engineSwitchEnabled)
         XCTAssertTrue(seekPreviewEnabled)
         XCTAssertTrue(showLoadingStatus)
         XCTAssertTrue(sceneEnabled)
@@ -1182,6 +1218,32 @@ final class PlayerControlsSettingsTests: XCTestCase {
         controller.destroyPlayer()
     }
 
+    /// #859: the software route has no AVPlayer, so only the engine can publish its Now Playing card.
+    @MainActor
+    func testAetherLoadPublishesSoftwareNowPlayingExceptForLive() throws {
+        let controller = try XCTUnwrap(AetherPlaybackController())
+        defer { controller.destroyPlayer() }
+        let url = URL(fileURLWithPath: "/nonexistent/now-playing.mkv")
+        controller.load(PlaybackLoadRequest(videoURL: url), generation: 1)
+        XCTAssertTrue(controller.engine.ownsSoftwareNowPlaying)
+        controller.load(PlaybackLoadRequest(videoURL: url, isLiveStream: true), generation: 2)
+        XCTAssertFalse(controller.engine.ownsSoftwareNowPlaying)
+    }
+
+    /// The engine binds the shared remote commands with that card; this controller already answers them.
+    @MainActor
+    func testAetherLeavesRemoteCommandsToTheController() throws {
+        let controller = try XCTUnwrap(AetherPlaybackController())
+        defer { controller.destroyPlayer() }
+        let interceptor = try XCTUnwrap(controller.engine.nowPlayingCommandInterceptor)
+        let commands: [NowPlayingRemoteCommand] = [
+            .play, .pause, .togglePlayPause, .skip(seconds: 10), .skip(seconds: -10), .changePosition(to: 42)
+        ]
+        for command in commands {
+            XCTAssertTrue(interceptor(command), "\(command) would be performed twice")
+        }
+    }
+
     func testSiriSkipIntervalKeepsRequestedMagnitudeAndDirection() {
         guard case .skip(let forward)? = PlayerRemoteIntent.skipInterval(37.5, isForward: true),
               case .skip(let backward)? = PlayerRemoteIntent.skipInterval(37.5, isForward: false) else {
@@ -1189,6 +1251,14 @@ final class PlayerControlsSettingsTests: XCTestCase {
         }
         XCTAssertEqual(forward, 37.5)
         XCTAssertEqual(backward, -37.5)
+    }
+
+    func testSiriPauseIntentResolvesOnlyWhenHeldAtmosPauseMeansResume() {
+        XCTAssertEqual(PlayerRemoteIntent.pause.resolvingPauseAsPlay(true), .play)
+        XCTAssertEqual(PlayerRemoteIntent.pause.resolvingPauseAsPlay(false), .pause)
+        for intent: PlayerRemoteIntent in [.play, .toggle, .position(12), .skip(-10)] {
+            XCTAssertEqual(intent.resolvingPauseAsPlay(true), intent)
+        }
     }
 
     func testSiriSkipIntervalRejectsNegativeAndNonFiniteValues() {
@@ -2857,6 +2927,63 @@ extension PlayerControlsSettingsTests {
     }
 
     @MainActor
+    func testUpButtonClickWhilePausedDoesNotOpenSeekPreview() async {
+        let provider = ControlledScrubThumbnailProvider()
+        let model = PlayerViewModel(
+            sessionCoordinator: PlaybackSessionCoordinator(aetherControllerFactory: { nil }),
+            scrubThumbnailProvider: provider
+        )
+        model.time = PlayerTime(current: 120, duration: 3600)
+        model.status = .paused
+        model.showControls = true
+        model.isTimelineFocused = true
+
+        // 1. Pre-click horizontal wobble before the mechanical upArrow click closes the switch.
+        model.remoteTouchBegan()
+        model.remoteTouchMoved(dx: 50, dy: -10)
+        model.remotePressBegan(.upArrow)
+        XCTAssertFalse(model.isScrubbing, "Clicking Up while paused must cancel nascent same-touch scrub")
+        XCTAssertFalse(model.moveSuppressed, "Clicking Up while paused must not leave move suppressed")
+        XCTAssertTrue(model.showControls)
+        XCTAssertTrue(model.isTimelineFocused)
+        model.remotePressEnded(.upArrow)
+        model.remoteTouchMoved(dx: 60, dy: -5)
+        model.remoteTouchEnded(dx: 60, dy: -5)
+        XCTAssertFalse(model.isScrubbing)
+
+        // 2. Up press already active before thumb lifts laterally across the pad.
+        model.remoteTouchBegan()
+        model.remotePressBegan(.upArrow)
+        model.remoteTouchMoved(dx: 55, dy: -5)
+        XCTAssertFalse(model.isScrubbing, "Thumb release motion after an Up click must not open seek preview")
+        XCTAssertFalse(model.moveSuppressed)
+        model.remotePressEnded(.upArrow)
+        model.remoteTouchEnded(dx: 55, dy: -5)
+
+        // 3. Touch landing on the top edge of the D-pad ring with tap-sized lateral wobble.
+        model.dpadSample(x: 0.0, y: 0.8)
+        model.remoteTouchBegan()
+        model.remoteTouchMoved(dx: 55, dy: -15)
+        XCTAssertFalse(model.isScrubbing, "Tap wobble on the top edge of the pad must not open seek preview")
+        model.remoteTouchEnded(dx: 55, dy: -15)
+        model.dpadSample(x: 0.0, y: 0.0)
+
+        // 4. After the click guard clears, an intentional horizontal swipe enters scrub
+        //    and a subsequent touch + Up press does not tear down that active scrub session.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        model.remoteTouchBegan()
+        model.remoteTouchMoved(dx: 60, dy: 0)
+        XCTAssertTrue(model.isScrubbing)
+        model.remoteTouchEnded(dx: 60, dy: 0)
+
+        model.remoteTouchBegan()
+        model.remotePressBegan(.upArrow)
+        XCTAssertTrue(model.isScrubbing, "An intentional scrub session from a prior stroke must remain active")
+        model.remotePressEnded(.upArrow)
+        model.remoteTouchEnded(dx: 0, dy: 0)
+    }
+
+    @MainActor
     func testUndispatchedCachedLoadRejectsOldReadyPlaybackSample() {
         let defaults = ProfileSettings.current
         let previousCacheSetting = defaults.object(forKey: SettingsKey.hybridDiskCacheEnabled)
@@ -3682,6 +3809,10 @@ extension PlayerControlsSettingsTests {
         TVPlayerButtonOrder.saveOrder([.speed, .pip], in: defaults)
         let custom = TVPlayerButtonOrder.currentOrder(in: defaults)
         XCTAssertEqual(custom.first, .speed)
+
+        XCTAssertEqual(TVPlayerButton(caseInsensitive: "engine"), .engine)
+        XCTAssertEqual(TVPlayerButton.engine.title, "Engine Switch Button")
+        XCTAssertTrue(TVPlayerButtonOrder.defaultOrder.contains(.engine))
     }
 
     @MainActor
@@ -3908,12 +4039,24 @@ final class ExternalPlayerTests: XCTestCase {
         XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened, defaults: defaults))
     }
 
-    /// With Nuvio Branding on, the built-in player shows the chosen Nuvio icon.
+    /// The built-in player shows the icon chosen under App Icon, whatever Nuvio Branding is.
     func testEveryNuvioAppIconHasABuiltInPlayerTile() {
         for icon in NuvioAppIcon.allCases {
             let name = ExternalPlayer.builtInIconAssetName(for: icon)
             XCTAssertNotNil(UIImage(named: name), name)
         }
+        XCTAssertEqual(ExternalPlayer.builtInIconAssetName(for: .classic), "player_nuvio")
+        XCTAssertEqual(ExternalPlayer.builtInIconAssetName(for: .liquidGlass), "player_nuvio_liquidglass")
+
+        let defaults = UserDefaults.standard
+        let saved = (defaults.object(forKey: NuvioBranding.key), defaults.object(forKey: NuvioBranding.appIconKey))
+        defer {
+            defaults.set(saved.0, forKey: NuvioBranding.key)
+            defaults.set(saved.1, forKey: NuvioBranding.appIconKey)
+        }
+        defaults.set(false, forKey: NuvioBranding.key)
+        defaults.set(NuvioAppIcon.emerald.rawValue, forKey: NuvioBranding.appIconKey)
+        XCTAssertEqual(ExternalPlayer.builtIn.iconAssetName, "player_nuvio_emerald")
     }
 
     func testSubtitleMenuFormatterExternalLabels() {
@@ -4764,10 +4907,101 @@ final class PlayerQuickMenuPanelTests: XCTestCase {
         let subtitles = controls.buildQuickMenuSnapshot(for: .subtitles)
         let audio = controls.buildQuickMenuSnapshot(for: .audio)
         let speed = controls.buildQuickMenuSnapshot(for: .speed)
+        let engine = controls.buildQuickMenuSnapshot(for: .engine)
 
         XCTAssertFalse(subtitles.content.items.isEmpty)
         XCTAssertFalse(audio.content.items.isEmpty)
         XCTAssertEqual(speed.content.items.count, PlaybackSpeed.allCases.count)
+        XCTAssertEqual(engine.content.items.count, 2)
+    }
+
+    func testDialogueRowsStayOpenAndUpdateSelectionAcrossModes() throws {
+        var selected: EnhanceDialogueMode = .off
+        var dismissed = false
+        var backed = false
+        func snapshot() -> PlayerQuickMenuSnapshot {
+            let dialogue = PlayerControls.dialogueMenuItems(selectedMode: selected) { selected = $0 }
+            return PlayerQuickMenuSnapshot(
+                content: PlayerQuickMenuContent(pageID: "audio.dialogue", header: "Enhance Dialogue",
+                                                items: dialogue.items, canPopBack: true,
+                                                initialFocusID: "audio.dialogue.\(selected.rawValue)"),
+                actions: dialogue.actions
+            )
+        }
+        let list = PlayerQuickMenuListView(snapshot: snapshot())
+        list.onRequestDismiss = { dismissed = true }
+        list.onMenuBack = { backed = true }
+        for mode in [EnhanceDialogueMode.boost, .enhance, .off] {
+            let button = try XCTUnwrap(list.rowButtons.first { $0.row.id == "audio.dialogue.\(mode.rawValue)" })
+            let row = button.row
+            XCTAssertFalse(row.closesMenu)
+            button.onTap?()
+            XCTAssertEqual(selected, mode)
+            XCTAssertFalse(dismissed)
+            list.update(with: snapshot())
+            let refreshed = try XCTUnwrap(list.rowButtons.first { $0.row.id == "audio.dialogue.\(mode.rawValue)" })
+            XCTAssertTrue(refreshed.row.isSelected)
+            XCTAssertTrue(list.preferredFocusEnvironments.first === refreshed)
+        }
+        XCTAssertTrue(list.handleMenuPress())
+        XCTAssertTrue(backed)
+    }
+
+    @MainActor
+    func testSwitchPlaybackEngineSupportsBidirectionalSwitchAndGuardsUnsupportedStreams() {
+        var dispatched: [(PlayerBackendKind, Double?)] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { AetherPlaybackController() },
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { request, backend, _ in
+                dispatched.append((backend, request.resumePositionSeconds))
+            }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { model.shutdown() }
+
+        model.load(
+            url: URL(string: "https://example.test/movie.mkv")!,
+            meta: NuvioMeta(id: "tt1234567", name: "Test Movie", type: "movie"),
+            subtitle: "",
+            resumeFrom: nil
+        )
+        XCTAssertEqual(model.activeEngineKind, .aether)
+        XCTAssertEqual(dispatched.count, 1)
+        XCTAssertEqual(dispatched[0].0, .aether)
+
+        model.time = PlayerTime(current: 120, duration: 3600)
+        XCTAssertTrue(model.switchPlaybackEngine(to: .mpv))
+        XCTAssertEqual(model.activeEngineKind, .mpv)
+        XCTAssertEqual(dispatched.count, 2)
+        XCTAssertEqual(dispatched[1].0, .mpv)
+        XCTAssertEqual(dispatched[1].1 ?? 0, 120, accuracy: 0.1)
+
+        model.time = PlayerTime(current: 245, duration: 3600)
+        XCTAssertTrue(model.switchPlaybackEngine(to: .aether))
+        XCTAssertEqual(model.activeEngineKind, .aether)
+        XCTAssertEqual(dispatched.count, 3)
+        XCTAssertEqual(dispatched[2].0, .aether)
+        XCTAssertEqual(dispatched[2].1 ?? 0, 245, accuracy: 0.1)
+
+        // Disc image (.iso) cannot switch to MPVKit
+        let discCoordinator = PlaybackSessionCoordinator(
+            aetherControllerFactory: { AetherPlaybackController() },
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let discModel = PlayerViewModel(sessionCoordinator: discCoordinator)
+        defer { discModel.shutdown() }
+        discModel.load(
+            url: URL(string: "https://example.test/bluray.iso")!,
+            meta: NuvioMeta(id: "tt7654321", name: "Disc Movie", type: "movie"),
+            subtitle: "",
+            resumeFrom: nil
+        )
+        XCTAssertEqual(discModel.activeEngineKind, .aether)
+        XCTAssertNotNil(discModel.engineSwitchUnavailabilityReason(for: .mpv))
+        XCTAssertFalse(discModel.switchPlaybackEngine(to: .mpv))
+        XCTAssertEqual(discModel.activeEngineKind, .aether)
     }
 }
 
@@ -5047,5 +5281,85 @@ final class LiveChannelSurfingTests: XCTestCase {
         model.handleGCButtonA(isPressed: false, touchX: 0.0)
         model.handleSelectTap()
         XCTAssertEqual(model.liveZapBannerChannel?.id, "c2")
+    }
+}
+
+final class PlayerParentalGuideTests: XCTestCase {
+    @MainActor
+    private func makePlayingEngine() -> PlayerControlsTestEngine {
+        let engine = PlayerControlsTestEngine()
+        engine.isPlayerPlaying = true
+        engine.isTransportPlaying = true
+        engine.hasCoherentTimeSample = true
+        engine.hasFirstFrameReadyForDisplay = true
+        engine.videoFrameSize = CGSize(width: 1920, height: 1080)
+        engine.durationMs = 120_000
+        engine.positionMs = 1_000
+        return engine
+    }
+
+    @MainActor
+    func testPlaybackContentWarningsSkippedWhenSettingDisabled() async {
+        var loaderCalls = 0
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(
+            sessionCoordinator: coordinator,
+            isPlayerParentalGuideEnabled: { false },
+            contentWarningsLoader: { _ in
+                loaderCalls += 1
+                return [PlayerContentWarning(category: .violence, severity: "moderate")]
+            }
+        )
+        defer { model.shutdown() }
+
+        let meta = NuvioMeta(id: "tt0468569", name: "The Dark Knight", imdbId: "tt0468569", type: "movie")
+        model.load(url: URL(fileURLWithPath: "/tmp/movie.mp4"), meta: meta, subtitle: "", resumeFrom: nil)
+        model.pollForTesting(using: makePlayingEngine())
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(loaderCalls, 0)
+        XCTAssertTrue(model.contentWarnings.isEmpty)
+        XCTAssertFalse(model.showContentWarnings)
+    }
+
+    @MainActor
+    func testPlaybackContentWarningsPresentWhenEnabledAndHideWhenDisabled() async {
+        var enabled = true
+        var loaderCalls = 0
+        let expected = [PlayerContentWarning(category: .violence, severity: "moderate")]
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(
+            sessionCoordinator: coordinator,
+            isPlayerParentalGuideEnabled: { enabled },
+            contentWarningsLoader: { _ in
+                loaderCalls += 1
+                return expected
+            }
+        )
+        defer { model.shutdown() }
+
+        let meta = NuvioMeta(id: "tt0468569", name: "The Dark Knight", imdbId: "tt0468569", type: "movie")
+        model.load(url: URL(fileURLWithPath: "/tmp/movie.mp4"), meta: meta, subtitle: "", resumeFrom: nil)
+        let engine = makePlayingEngine()
+        for _ in 0..<40 {
+            model.pollForTesting(using: engine)
+            if model.showContentWarnings { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertEqual(loaderCalls, 1)
+        XCTAssertEqual(model.contentWarnings, expected)
+        XCTAssertTrue(model.showContentWarnings)
+
+        enabled = false
+        model.reconcileContentWarningsForCurrentItem()
+        XCTAssertTrue(model.contentWarnings.isEmpty)
+        XCTAssertFalse(model.showContentWarnings)
     }
 }

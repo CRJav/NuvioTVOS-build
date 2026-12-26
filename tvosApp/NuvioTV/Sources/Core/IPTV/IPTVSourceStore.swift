@@ -1,12 +1,6 @@
 import Foundation
 import Security
 
-extension Notification.Name {
-    /// Posted on the main queue after a profile's saved Live TV sources change (a save, or a profile's removal).
-    /// Read by the "Nuvio Home Live TV" provider gate (2.1 T9); nothing observes it with that switch off.
-    static let iptvSourcesDidChange = Notification.Name("nuvio.tv.iptv.sourcesDidChange")
-}
-
 struct IPTVSource: Codable, Identifiable, Equatable, Sendable {
     enum Kind: String, Codable, CaseIterable, Sendable { case m3u, xtream, stalker, addon }
     let id: UUID
@@ -190,8 +184,7 @@ struct IPTVSourceStore {
         IPTVCategoryPreferencesStore.removeAll(defaults: settings)
         IPTVChannelPreferencesStore.removeAll(defaults: settings, profileID: profileID)
         IPTVSportsPreferencesStore.removeAll(defaults: settings, profileID: profileID)
-        LiveTVGlassStores.removeAll(defaults: settings)
-        Task { @MainActor in LiveTVGlassLockSession.shared.hide(profileID: profileID) }
+        IPTVPDCDartsAPIKeyStore.remove(profileID: profileID)
         IPTVHomeLiveSnapshotStore.shared.removeProfile(profileID, defaults: settings)
         IPTVVODLibraryIndex.shared.removeProfile(profileID)
         IPTVLineupDiskCache.shared.removeProfile(profileID)
@@ -220,7 +213,6 @@ struct IPTVSourceStore {
         }
         IPTVLineupDiskCache.shared.removeAll()
         IPTVVODLibraryIndex.shared.clearAll()
-        postSourcesDidChange()
     }
 
     private static func retryRemoval(_ profileID: String, storage: any IPTVSourceStorage) {
@@ -236,8 +228,6 @@ struct IPTVSourceStore {
         do {
             try storage.remove(profileID: profileID)
             pendingRemovals.remove(profileID)
-            // Only on success: a refused deletion posting would re-load, retry and post again.
-            postSourcesDidChange()
         } catch {
             print("IPTV sources of a deleted profile couldn't be removed yet; retrying later")
         }
@@ -262,12 +252,6 @@ struct IPTVSourceStore {
             try storage.remove(profileID: profileID)
         }
         Self.pendingRemovals.remove(profileID)
-        Self.postSourcesDidChange()
-    }
-
-    /// Async on main, so it never runs under the generations lock (an observer may call `load`).
-    private static func postSourcesDidChange() {
-        DispatchQueue.main.async { NotificationCenter.default.post(name: .iptvSourcesDidChange, object: nil) }
     }
 
     /// The encoded sources, or nil when there are none; throws for invalid input.

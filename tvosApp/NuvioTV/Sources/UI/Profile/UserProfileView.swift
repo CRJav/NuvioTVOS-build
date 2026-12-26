@@ -7,9 +7,6 @@ public struct UserProfileView: View {
     private let accountSyncError: String?
     private let onRetryAccountSync: (() -> Void)?
     private let onProfileCreated: (() -> Void)?
-    /// Back on the chooser (2.4 T56, device check 4 fault 2): back to the profile it was opened from; nil leaves
-    /// Back to the root's handler.
-    private let onBack: (() -> Void)?
     @State private var showingAddProfile = false
     @State private var newProfileName = ""
     @State private var newProfilePin = ""
@@ -26,14 +23,12 @@ public struct UserProfileView: View {
         viewModel: ProfileViewModel,
         accountSyncError: String? = nil,
         onRetryAccountSync: (() -> Void)? = nil,
-        onProfileCreated: (() -> Void)? = nil,
-        onBack: (() -> Void)? = nil
+        onProfileCreated: (() -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.accountSyncError = accountSyncError
         self.onRetryAccountSync = onRetryAccountSync
         self.onProfileCreated = onProfileCreated
-        self.onBack = onBack
     }
 
     public var body: some View {
@@ -124,7 +119,6 @@ public struct UserProfileView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .disabled(viewModel.isPinEntryVisible || showingAddProfile)
-            .onExitCommand(perform: viewModel.isPinEntryVisible || showingAddProfile ? nil : onBack)
 
             if viewModel.isPinEntryVisible {
                 ProfilePinView(viewModel: viewModel)
@@ -1284,10 +1278,17 @@ struct ProfileAvatarPickerSheet: View {
     }
 
     private var avatarToSave: String? {
+        Self.avatarToSave(selectedAvatarId: selectedAvatarId, customAvatarURL: customAvatarURL)
+    }
+
+    static func avatarToSave(selectedAvatarId: String, customAvatarURL: String) -> String? {
         let customURL = customAvatarURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !customURL.isEmpty {
             return Self.validCustomAvatarURL(customURL)
         }
+        // Emptying the field leaves its link in `selectedAvatarId`; a link is
+        // only saved while it is still in the field.
+        guard Self.validCustomAvatarURL(selectedAvatarId) == nil else { return nil }
         return selectedAvatarId.isEmpty ? nil : selectedAvatarId
     }
 

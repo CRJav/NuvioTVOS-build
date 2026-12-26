@@ -220,9 +220,7 @@ struct CollectionFolderBrowseView: View {
     private func requestLoadingFocusIfNeeded() {
         guard isLoading else { return }
         DispatchQueue.main.async {
-            // 2.4 T54 (review 11 C11-8): a browsing tab reached along the Streaming Home top bar keeps the
-            // highlight in the bar; Down or Select enters (always false with the switch off).
-            guard isLoading, !TVTopBarAlongBarHold.isHeld else { return }
+            guard isLoading else { return }
             isLoadingFocusActive = true
         }
     }
@@ -245,7 +243,9 @@ struct CollectionFolderBrowseView: View {
 
     private var subtitleLine: String {
         let count = folder.sources.count
-        let catalogs = count == 1 ? "1 catalog" : "\(count) catalogs"
+        let catalogs = count == 1
+            ? L10n.string("collection_catalog_count_one", fallback: "1 catalog")
+            : L10n.format("collection_catalog_count_other", fallback: "%d catalogs", count)
         return catalogs
     }
 
@@ -371,7 +371,7 @@ struct CollectionFolderBrowseView: View {
                 if !didPublishFirstContent && !combinedItems.isEmpty {
                     didPublishFirstContent = true
                     isLoading = false
-                    if focusedItemID == nil, !TVTopBarAlongBarHold.isHeld {
+                    if focusedItemID == nil {
                         focusedItemID = firstFocusID
                     }
                 }
@@ -383,12 +383,6 @@ struct CollectionFolderBrowseView: View {
                 }
             }
         )
-
-        if !Task.isCancelled { // 2.4 T63: Streaming Home on only, nothing shown.
-            CollectionFolderFailureLog.note(
-                at: "grid", sources: sources, errorKinds: batch.errorKinds, settings: ProfileSettings.current
-            )
-        }
 
         // Finalize rows once all tasks complete
         let finalRows = sourceRows.compactMap { $0 }
@@ -403,16 +397,13 @@ struct CollectionFolderBrowseView: View {
         items = combinedItems
 
         if items.isEmpty,
-           let failureMessage = CollectionFolderFailureWords.gridMessage( // 2.4 T79: switch off, the first message
-               sources: sources, messages: batch.errorMessages, errorKinds: batch.errorKinds,
-               streamingHomeActive: CollectionFolderFailureLog.isActive(settings: ProfileSettings.current)
-           ) {
-            errorMessage = failureMessage
+           let firstFailureMessage = sources.indices.compactMap({ batch.errorMessages[$0] }).first {
+            errorMessage = firstFailureMessage
         }
         isLoading = false
 
         // Re-arm focus once the catalog has been inserted into the view hierarchy
-        if focusedItemID == nil, !TVTopBarAlongBarHold.isHeld {
+        if focusedItemID == nil {
             await Task.yield()
             focusedItemID = firstFocusID
         }

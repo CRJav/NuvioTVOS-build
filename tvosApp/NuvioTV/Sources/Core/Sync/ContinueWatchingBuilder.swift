@@ -39,6 +39,37 @@ enum ContinueWatchingBuilder {
     private static let lock = NSLock()
     private static var rebuildTask: Task<Void, Never>?
     private static var generation: UInt = 0
+    private static var attemptedArtworkRepairKeys: Set<String> = []
+
+    static func needsArtwork(_ meta: NuvioMeta?) -> Bool {
+        guard let meta else { return false }
+        return meta.posterUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+    }
+
+    private static func artworkRepairKey(for contentId: String, profileId: String?) -> String {
+        "\(profileId ?? "default")|\(contentId)"
+    }
+
+    private static func hasAttemptedArtworkRepair(for contentId: String, profileId: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return attemptedArtworkRepairKeys.contains(artworkRepairKey(for: contentId, profileId: profileId))
+    }
+
+    private static func recordArtworkRepairAttempt(for contentId: String, profileId: String?) {
+        lock.lock()
+        if attemptedArtworkRepairKeys.count >= 500 {
+            attemptedArtworkRepairKeys.removeAll()
+        }
+        attemptedArtworkRepairKeys.insert(artworkRepairKey(for: contentId, profileId: profileId))
+        lock.unlock()
+    }
+
+    static func resetArtworkRepairAttempts() {
+        lock.lock()
+        attemptedArtworkRepairKeys.removeAll()
+        lock.unlock()
+    }
 
     private static func nextGeneration() -> UInt {
         lock.lock()
@@ -505,19 +536,24 @@ enum ContinueWatchingBuilder {
             existingById[item.meta.id] = item
         }
 
-        var needsFetch: [(id: String, type: String, needsVideos: Bool)] = []
+        var needsFetch: [(id: String, type: String, needsVideos: Bool, fallbackMeta: NuvioMeta?)] = []
         var requested: Set<String> = []
         for entry in slice {
             let record = entry.record
             guard !requested.contains(record.contentId) else { continue }
             let cached = metaById[record.contentId]
             // A seed needs a real episode guide to find the next episode, so a
-            // cached entry without videos still has to be refetched.
+            // cached entry without videos still has to be refetched. An entry
+            // without a poster (e.g. a Cloud or unscraped Library file) also
+            // triggers one repair lookup per session.
             let needsVideos = record.isSeries
-            let hasUsableCache = cached != nil && (!needsVideos || cached?.videos?.isEmpty == false)
+            let needsArtwork = !CinemetaCatalogRepository.isLiveContentType(record.contentType)
+                && Self.needsArtwork(cached)
+                && !Self.hasAttemptedArtworkRepair(for: record.contentId, profileId: profileId)
+            let hasUsableCache = cached != nil && (!needsVideos || cached?.videos?.isEmpty == false) && !needsArtwork
             guard !hasUsableCache else { continue }
             requested.insert(record.contentId)
-            needsFetch.append((record.contentId, record.contentType, needsVideos))
+            needsFetch.append((record.contentId, record.contentType, needsVideos, cached))
         }
 
         let fetched = await fetchMetadata(
@@ -545,8 +581,10 @@ enum ContinueWatchingBuilder {
             let season: Int?
             let episode: Int?
             let video: NuvioVideo?
+            let seedCandidates: [NuvioVideo]
             let isSeed: Bool
             let currentSeedSeason: Int?
+            let currentSeedEpisode: Int?
         }
 
         var specs: [ItemSpec] = []
@@ -572,8 +610,10 @@ enum ContinueWatchingBuilder {
                     season: nil,
                     episode: nil,
                     video: nil,
+                    seedCandidates: [],
                     isSeed: entry.isSeed,
-                    currentSeedSeason: nil
+                    currentSeedSeason: nil,
+                    currentSeedEpisode: nil
                 ))
                 continue
             }
@@ -589,12 +629,13 @@ enum ContinueWatchingBuilder {
                         watchedAt: record.lastWatchedAt
                     )
                 }
-                let next: NuvioVideo?
+                let candidates: [NuvioVideo]
                 if let current {
-                    next = nextEpisode(after: current, in: meta, seedWatchedAt: record.lastWatchedAt)
+                    candidates = nextEpisodes(after: current, in: meta, seedWatchedAt: record.lastWatchedAt)
                 } else {
-                    next = firstReleasedEpisode(in: meta, seedWatchedAt: record.lastWatchedAt)
+                    candidates = firstEpisodeCandidates(in: meta, seedWatchedAt: record.lastWatchedAt)
                 }
+                let next = candidates.first
                 guard let next else {
                     specs.append(ItemSpec(
                         entry: entry,
@@ -603,8 +644,10 @@ enum ContinueWatchingBuilder {
                         season: nil,
                         episode: nil,
                         video: nil,
+                        seedCandidates: [],
                         isSeed: true,
-                        currentSeedSeason: nil
+                        currentSeedSeason: current?.season,
+                        currentSeedEpisode: current?.episode
                     ))
                     continue
                 }
@@ -616,9 +659,11 @@ enum ContinueWatchingBuilder {
                     existing: existing,
                     season: next.season,
                     episode: next.episode,
-                    video: next,
+                    video: nil,
+                    seedCandidates: candidates,
                     isSeed: true,
-                    currentSeedSeason: current?.season ?? next.season
+                    currentSeedSeason: current?.season ?? next.season,
+                    currentSeedEpisode: current?.episode
                 ))
                 enrichmentRequests.append(EnrichmentRequest(
                     specIndex: specIndex,
@@ -638,8 +683,10 @@ enum ContinueWatchingBuilder {
                 season: record.season,
                 episode: record.episode,
                 video: video,
+                seedCandidates: [],
                 isSeed: false,
-                currentSeedSeason: nil
+                currentSeedSeason: nil,
+                currentSeedEpisode: nil
             ))
             if let season = record.season, let ep = record.episode {
                 enrichmentRequests.append(EnrichmentRequest(
@@ -705,40 +752,75 @@ enum ContinueWatchingBuilder {
             let record = spec.entry.record
 
             if spec.isSeed {
-                guard let season = spec.season, let ep = spec.episode, let next = spec.video else {
+                guard let season = spec.season, let ep = spec.episode, !spec.seedCandidates.isEmpty else {
                     if let existing, existing.isUpNextEntry { page.append(existing) }
                     continue
                 }
+                let selectedVideo = nextSurfacingEpisode(
+                    in: spec.seedCandidates,
+                    metadata: meta,
+                    watchedSeason: spec.currentSeedSeason,
+                    hasCurrentSeedEpisode: spec.currentSeedEpisode != nil,
+                    enrichedSeason: season,
+                    enrichedEpisode: ep,
+                    enrichedReleased: tmdbEpisode?.released
+                )
+                guard let selectedVideo else { continue }
+
+                let selectedEnrichment = selectedVideo.season == season && selectedVideo.episode == ep
+                    ? tmdbEpisode
+                    : nil
+                let effectiveReleased = EpisodeReleasePolicy.firstValidRelease(
+                    selectedEnrichment?.released,
+                    selectedVideo.released
+                )
+                let resolvedMeta = meta.updatingEpisodeReleaseDate(
+                    season: selectedVideo.season,
+                    episode: selectedVideo.episode,
+                    released: effectiveReleased
+                )
                 page.append(
                     ContinueWatchingItem(
-                        meta: meta,
+                        meta: resolvedMeta,
                         streamUrl: "",
                         position: 1,
                         duration: max(record.duration, 120),
                         lastWatchedAt: record.lastWatchedAt,
-                        season: season,
-                        episode: ep,
-                        released: tmdbEpisode?.released ?? next.released,
-                        episodeTitleOverride: tmdbEpisode?.title ?? nonPlaceholder(next.title),
-                        episodeOverviewOverride: tmdbEpisode?.overview ?? nonEmpty(next.overview),
-                        episodeThumbnailOverride: tmdbEpisode?.thumbnail ?? next.thumbnail,
+                        season: selectedVideo.season,
+                        episode: selectedVideo.episode,
+                        released: effectiveReleased,
+                        episodeTitleOverride: selectedEnrichment?.title ?? nonPlaceholder(selectedVideo.title),
+                        episodeOverviewOverride: selectedEnrichment?.overview ?? nonEmpty(selectedVideo.overview),
+                        episodeThumbnailOverride: selectedEnrichment?.thumbnail ?? selectedVideo.thumbnail,
                         isUpNext: true,
-                        upNextSeedSeason: spec.currentSeedSeason ?? season
+                        upNextSeedSeason: spec.currentSeedEpisode != nil
+                            ? spec.currentSeedSeason
+                            : selectedVideo.season
                     )
                 )
             } else {
                 let sameEpisode = existing?.season == record.season && existing?.episode == record.episode
                 let video = spec.video
+                let effectiveReleased = EpisodeReleasePolicy.firstValidRelease(
+                    tmdbEpisode?.released,
+                    video?.released,
+                    sameEpisode ? existing?.released : nil
+                )
+                let resolvedMeta = meta.updatingEpisodeReleaseDate(
+                    season: record.season,
+                    episode: record.episode,
+                    released: effectiveReleased
+                )
                 page.append(
                     ContinueWatchingItem(
-                        meta: meta,
+                        meta: resolvedMeta,
                         streamUrl: sameEpisode ? (existing?.streamUrl ?? "") : "",
                         position: record.position,
                         duration: record.duration,
                         lastWatchedAt: record.lastWatchedAt,
                         season: record.season,
                         episode: record.episode,
-                        released: tmdbEpisode?.released ?? video?.released ?? (sameEpisode ? existing?.released : nil),
+                        released: effectiveReleased,
                         episodeTitleOverride: tmdbEpisode?.title
                             ?? nonPlaceholder(video?.title)
                             ?? (sameEpisode ? existing?.episodeTitleOverride : nil),
@@ -764,14 +846,14 @@ enum ContinueWatchingBuilder {
     // MARK: - Metadata
 
     private static func fetchMetadata(
-        _ requests: [(id: String, type: String, needsVideos: Bool)],
+        _ requests: [(id: String, type: String, needsVideos: Bool, fallbackMeta: NuvioMeta?)],
         generation currentGeneration: UInt,
         profileId: String?
     ) async -> [String: NuvioMeta] {
         guard !requests.isEmpty else { return [:] }
         var resolved: [String: NuvioMeta] = [:]
 
-        await withTaskGroup(of: (String, String, NuvioMeta?, String?, Bool).self) { group in
+        await withTaskGroup(of: (String, String, Bool, NuvioMeta?, String?, Bool).self) { group in
             var index = 0
             var inFlight = 0
 
@@ -796,17 +878,26 @@ enum ContinueWatchingBuilder {
                         id: request.id,
                         type: request.type,
                         needsVideos: request.needsVideos,
-                        repository: repository
+                        repository: repository,
+                        fallbackMeta: request.fallbackMeta
                     )
-                    return (request.id, request.type, result.meta, result.failureReason, result.wasCancelled)
+                    let hadFallbackNeedingArtwork = Self.needsArtwork(request.fallbackMeta)
+                    return (request.id, request.type, hadFallbackNeedingArtwork, result.meta, result.failureReason, result.wasCancelled)
                 }
             }
 
             for _ in 0..<min(metadataConcurrency, requests.count) { addNext() }
             while inFlight > 0 {
-                guard let (id, type, meta, failure, wasCancelled) = await group.next() else { break }
+                guard let (id, type, hadFallbackNeedingArtwork, meta, failure, wasCancelled) = await group.next() else { break }
                 inFlight -= 1
-                if let meta { resolved[id] = meta }
+                if let meta {
+                    resolved[id] = meta
+                } else if hadFallbackNeedingArtwork && !wasCancelled {
+                    Self.recordArtworkRepairAttempt(for: id, profileId: profileId)
+                }
+                if hadFallbackNeedingArtwork, let meta, Self.needsArtwork(meta) {
+                    Self.recordArtworkRepairAttempt(for: id, profileId: profileId)
+                }
                 if let failure {
                     let outcome = wasCancelled ? "cancelled" : "failed"
                     cwLog("[ContinueWatchingBuilder] metadata lookup \(outcome): id=\(id), type=\(type), reason=\(failure)")
@@ -833,7 +924,18 @@ enum ContinueWatchingBuilder {
         id: String,
         type: String,
         needsVideos: Bool,
-        repository: any CatalogRepository
+        repository: any CatalogRepository,
+        fallbackMeta: NuvioMeta? = nil,
+        resolveTmdbToImdb: @escaping @Sendable (Int, String) async -> String? = { tmdbId, metaType in
+            await CinemetaCatalogRepository.resolveImdbFromTmdb(tmdbId: tmdbId, type: metaType)
+        },
+        resolveTitleToImdb: @escaping @Sendable (String, Int?, Bool) async -> String? = { title, year, isSeries in
+            await CinemetaCatalogRepository.resolveBestImdbFromCinemetaSearch(
+                title: title,
+                year: year,
+                isSeries: isSeries
+            )
+        }
     ) async -> MetadataLookupResult {
         guard !Task.isCancelled else {
             return MetadataLookupResult(meta: nil, failureReason: "cancelled before lookup", wasCancelled: true)
@@ -841,11 +943,40 @@ enum ContinueWatchingBuilder {
 
         // A seed needs a real episode guide, so bypass the cache for those; a
         // plain resume row is happy with whatever metadata is cached.
-        let rawMeta: NuvioMeta
         do {
-            rawMeta = needsVideos
+            let rawMeta = needsVideos
                 ? try await repository.refreshMetadata(id: id, type: type)
                 : try await repository.getMetadata(id: id, type: type)
+            guard !Task.isCancelled else {
+                return MetadataLookupResult(meta: nil, failureReason: "cancelled after lookup", wasCancelled: true)
+            }
+            let localized = await TmdbDetailsService.localizedMetadata(for: rawMeta)
+            guard !Task.isCancelled else {
+                return MetadataLookupResult(meta: nil, failureReason: "cancelled during localization", wasCancelled: true)
+            }
+            let shouldTryFallback = fallbackMeta != nil
+                || localized.imdbId != nil
+                || localized.tmdbId != nil
+                || NuvioMeta.canonicalImdbID(from: id) != nil
+                || id.lowercased().hasPrefix("tmdb:")
+                || SubtitleLookupResolver.isSyntheticPlaybackID(id)
+            if !needsArtwork(localized) || CinemetaCatalogRepository.isLiveContentType(type) || !shouldTryFallback {
+                return MetadataLookupResult(meta: localized, failureReason: nil, wasCancelled: false)
+            }
+            if let fallbackResolved = await MetadataFallbackResolver.resolve(
+                id: id,
+                type: type,
+                baseMeta: localized,
+                resolveTmdbToImdb: resolveTmdbToImdb,
+                resolveTitleToImdb: resolveTitleToImdb,
+                fetchMetadata: { lookupID, lookupType in
+                    try? await repository.getMetadata(id: lookupID, type: lookupType)
+                }
+            ) {
+                let enriched = localized.enrichingMissingMetadata(from: fallbackResolved, preservingID: true)
+                return MetadataLookupResult(meta: enriched, failureReason: nil, wasCancelled: false)
+            }
+            return MetadataLookupResult(meta: localized, failureReason: nil, wasCancelled: false)
         } catch is CancellationError {
             return MetadataLookupResult(meta: nil, failureReason: "cancelled during lookup", wasCancelled: true)
         } catch {
@@ -853,17 +984,25 @@ enum ContinueWatchingBuilder {
             let wasCancelled = nsError.domain == NSURLErrorDomain
                 && nsError.code == URLError.cancelled.rawValue
             let reason = "error domain=\(nsError.domain) code=\(nsError.code)"
+            if !wasCancelled,
+               let fallbackMeta,
+               !CinemetaCatalogRepository.isLiveContentType(type),
+               !Task.isCancelled,
+               let resolvedFallback = await MetadataFallbackResolver.resolve(
+                   id: id,
+                   type: type,
+                   baseMeta: fallbackMeta,
+                   resolveTmdbToImdb: resolveTmdbToImdb,
+                   resolveTitleToImdb: resolveTitleToImdb,
+                   fetchMetadata: { lookupID, lookupType in
+                       try? await repository.getMetadata(id: lookupID, type: lookupType)
+                   }
+               ) {
+                let enriched = fallbackMeta.enrichingMissingMetadata(from: resolvedFallback, preservingID: true)
+                return MetadataLookupResult(meta: enriched, failureReason: nil, wasCancelled: false)
+            }
             return MetadataLookupResult(meta: nil, failureReason: reason, wasCancelled: wasCancelled)
         }
-
-        guard !Task.isCancelled else {
-            return MetadataLookupResult(meta: nil, failureReason: "cancelled after lookup", wasCancelled: true)
-        }
-        let localized = await TmdbDetailsService.localizedMetadata(for: rawMeta)
-        guard !Task.isCancelled else {
-            return MetadataLookupResult(meta: nil, failureReason: "cancelled during localization", wasCancelled: true)
-        }
-        return MetadataLookupResult(meta: localized, failureReason: nil, wasCancelled: false)
     }
 
     // MARK: - Watched retirement
@@ -898,22 +1037,23 @@ enum ContinueWatchingBuilder {
 
     // MARK: - Helpers
 
-    /// The next episode worth surfacing, honouring the same release policy the
-    /// rest of the app uses. Without this check the row filled with Next Up cards
-    /// for episodes that have not aired, which then consumed slots in the capped
-    /// list and — with "hide unreleased" on — were dropped again before display,
-    /// leaving far fewer visible entries than the account actually had.
-    private static func nextEpisode(
+    /// Future guide candidates that have not already been watched since the
+    /// seed. Release eligibility is evaluated after the first candidate's
+    /// enrichment so stale guide dates cannot discard it prematurely.
+    private static func nextEpisodes(
         after current: (season: Int, episode: Int),
         in meta: NuvioMeta,
         seedWatchedAt: Date
-    ) -> NuvioVideo? {
+    ) -> [NuvioVideo] {
         let allVideos = (meta.videos ?? []).sorted { ($0.season, $0.episode) < ($1.season, $1.episode) }
         let mainSeasonVideos = allVideos.filter { $0.season > 0 }
         let videos = mainSeasonVideos.isEmpty ? allVideos : mainSeasonVideos
 
         return videos
             .filter { candidate in
+                guard (candidate.season, candidate.episode) > (current.season, current.episode) else {
+                    return false
+                }
                 guard let watchedAt = WatchedStore.watchedAt(
                     meta: meta,
                     season: candidate.season,
@@ -921,18 +1061,43 @@ enum ContinueWatchingBuilder {
                 ) else { return true }
                 return watchedAt < seedWatchedAt
             }
-            .first { candidate in
-                guard (candidate.season, candidate.episode) > (current.season, current.episode) else {
-                    return false
-                }
-                let seriesHasDatedEpisodes = EpisodeReleasePolicy.hasDatedEpisodes(in: meta.videos)
+    }
+
+    /// Applies release eligibility only after the selected episode has had its
+    /// one enrichment request. If that episode remains unavailable, later guide
+    /// candidates are checked without additional TMDB requests.
+    static func nextSurfacingEpisode(
+        in candidates: [NuvioVideo],
+        metadata: NuvioMeta,
+        watchedSeason: Int?,
+        hasCurrentSeedEpisode: Bool,
+        enrichedSeason: Int?,
+        enrichedEpisode: Int?,
+        enrichedReleased: String?
+    ) -> NuvioVideo? {
+        let seriesHasDatedEpisodes = EpisodeReleasePolicy.hasDatedEpisodes(in: metadata.videos)
+            || EpisodeReleasePolicy.releaseDate(for: enrichedReleased) != nil
+        return candidates.first { candidate in
+            let isEnrichedCandidate = candidate.season == enrichedSeason && candidate.episode == enrichedEpisode
+            let released = isEnrichedCandidate
+                ? EpisodeReleasePolicy.firstValidRelease(enrichedReleased, candidate.released)
+                : EpisodeReleasePolicy.firstValidRelease(candidate.released)
+
+            if hasCurrentSeedEpisode {
                 return EpisodeReleasePolicy.shouldSurfaceNextEpisode(
-                    watchedSeason: current.season,
+                    watchedSeason: watchedSeason,
                     candidateSeason: candidate.season,
-                    released: candidate.released,
+                    released: released,
                     seriesHasDatedEpisodes: seriesHasDatedEpisodes
                 )
             }
+            return EpisodeReleasePolicy.hasAired(
+                released,
+                seriesHasDatedEpisodes: seriesHasDatedEpisodes
+            )
+                || EpisodeReleasePolicy.isAiringToday(released)
+                || EpisodeReleasePolicy.showUnairedNextUp
+        }
     }
 
     /// A manually watched episode has no playback row to seed Next Up. Keep the
@@ -1120,9 +1285,9 @@ enum ContinueWatchingBuilder {
         return meta.videos?.first { $0.season == season && $0.episode == episode }
     }
 
-    private static func firstReleasedEpisode(in meta: NuvioMeta, seedWatchedAt: Date) -> NuvioVideo? {
+    private static func firstEpisodeCandidates(in meta: NuvioMeta, seedWatchedAt: Date) -> [NuvioVideo] {
         if let titleWatchedAt = WatchedStore.watchedAt(meta: meta), titleWatchedAt >= seedWatchedAt {
-            return nil
+            return []
         }
         let allVideos = (meta.videos ?? []).sorted { ($0.season, $0.episode) < ($1.season, $1.episode) }
         let mainSeasonVideos = allVideos.filter { $0.season > 0 }
@@ -1136,11 +1301,6 @@ enum ContinueWatchingBuilder {
                     episode: candidate.episode
                 ) else { return true }
                 return watchedAt < seedWatchedAt
-            }
-            .first { video in
-                EpisodeReleasePolicy.hasAired(video.released, in: meta.videos)
-                    || EpisodeReleasePolicy.isAiringToday(video.released)
-                    || EpisodeReleasePolicy.showUnairedNextUp
             }
     }
 

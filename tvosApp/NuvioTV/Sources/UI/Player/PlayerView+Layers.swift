@@ -119,8 +119,7 @@ extension PlayerView {
                 .zIndex(11)
             playerToastLayer
                 .zIndex(22)
-            // 2.3 T1: the glass player's overlay replaces the zap banner (Android P/LiveOverlayState.kt:67-75).
-            if !viewModel.isLiveTVGlassPlayer, let zapChannel = viewModel.liveZapBannerChannel {
+            if let zapChannel = viewModel.liveZapBannerChannel {
                 PlayerLiveZapBanner(
                     channel: zapChannel,
                     badgeText: viewModel.liveZapBannerSubtitle,
@@ -128,23 +127,14 @@ extension PlayerView {
                 )
                 .zIndex(23)
             }
-            if viewModel.isLiveTVGlassPlayer {
-                // 2.3 T6: Android's name banner after a channel change, under the error screen (Android zIndex 2.1 < 3).
-                LiveTVGlassChannelBanner(name: viewModel.liveTVGlassBannerName)
-                    .zIndex(9)
-                liveTVGlassZapKeyLayer
-                // 2.3 T11: Show FPS Counter (Android P/PlayerScreen.kt:2947-2955), only while no error shows.
-                if viewModel.currentErrorDiagnostic == nil {
-                    LiveTVGlassPlayerFpsCounter(viewModel: viewModel)
-                        .zIndex(24)
-                }
-            }
             focusSinkLayer
             gestureCaptureLayer
             gestureObserverLayer
             pauseOverlayLayer
+            pausedDownloadsLayer
             skipSegmentLayer
             nextEpisodeLayer
+            stillWatchingLayer
             playerControlsLayer
             scenePanelLayer
             sceneDetailLayer
@@ -225,6 +215,7 @@ extension PlayerView {
                     videoNaturalSize: viewModel.videoNaturalSize,
                     aspectMode: viewModel.aspectMode,
                     style: viewModel.subtitleStyle,
+                    secondaryPosition: viewModel.secondarySubtitlePosition,
                     controlsVisible: arePlaybackControlsVisible
                 )
                 .offset(y: viewModel.showScenePanel ? -430 : 0)
@@ -374,13 +365,16 @@ extension PlayerView {
             onBegan: { viewModel.remoteTouchBegan() },
             onMoved: { dx, dy in viewModel.remoteTouchMoved(dx: dx, dy: dy) },
             onEnded: { dx, dy in
-                if viewModel.showControls && viewModel.isTimelineFocused && !viewModel.isScrubbing && dy < -15 && abs(dy) > abs(dx) {
+                if viewModel.shouldPromoteUpFromTimelineOnTouchEnd(dx: dx, dy: dy) {
                     viewModel.suppressTransportUpBriefly()
                     skipSegmentFocused = false
                     requestedControlFocus = .firstTransportButton
                 }
                 viewModel.remoteTouchEnded(dx: dx, dy: dy)
-            }
+            },
+            onPressBegan: { pressType in viewModel.remotePressBegan(pressType) },
+            onPressEnded: { pressType in viewModel.remotePressEnded(pressType) },
+            onResetPresses: { viewModel.resetRemotePressTracking() }
         )
         .allowsHitTesting(false)
         .frame(width: 0, height: 0)
@@ -409,11 +403,6 @@ extension PlayerView {
             ),
             onTapBackward: {
                 screensaverDebugLog("[ScreensaverDebug][Input] RemoteSeekPressCatcher onTapBackward: isWaking=\(isWakingFromBackground)")
-                // 2.3 T6: Left while the glass live overlay is hidden opens the mini guide (Android P/PlayerScreen.kt:1566-1582).
-                if viewModel.isLiveTVGlassPlayer {
-                    if !viewModel.showControls { viewModel.toggleLiveTVGlassMiniGuide() }
-                    return
-                }
                 viewModel.handleMoveSeek(direction: .left)
             },
             onTapForward: {
@@ -422,11 +411,6 @@ extension PlayerView {
             },
             onBeginBackward: {
                 screensaverDebugLog("[ScreensaverDebug][Input] RemoteSeekPressCatcher onBeginBackward: isWaking=\(isWakingFromBackground)")
-                // 2.3 T6: a held Left is Left's first key-down on Android (the guide then has focus and takes the repeats).
-                if viewModel.isLiveTVGlassPlayer {
-                    if !viewModel.showControls { viewModel.toggleLiveTVGlassMiniGuide() }
-                    return
-                }
                 viewModel.beginRepeatingSkipBackward()
             },
             onBeginForward: {
@@ -438,18 +422,11 @@ extension PlayerView {
                 viewModel.stopRepeatingSkip()
             },
             canRevealControls: { canRevealControlsFromRemotePress },
+            onWillReceiveUpPress: { viewModel.remotePressBegan(.upArrow) },
             canHandleUp: {
-                // 2.3 T3: the glass live player takes Up while its info bar shows, to hide it.
-                (viewModel.isLiveTVGlassPlayer && viewModel.showControls)
-                    || canRevealControlsFromRemotePress || canFocusTransportFromTimeline
+                canRevealControlsFromRemotePress || canFocusTransportFromTimeline
             },
             onTapUp: {
-                // 2.3 T1: Up does not reveal the controls on the glass live player.
-                // 2.3 T3: Up while the info bar shows hides it (Android P/PlayerScreen.kt:1626-1645 on live).
-                if viewModel.isLiveTVGlassPlayer {
-                    if viewModel.showControls { viewModel.hideControls() }
-                    return
-                }
                 if canRevealControlsFromRemotePress {
                     viewModel.revealControls()
                 } else if canFocusTransportFromTimeline {
@@ -459,8 +436,7 @@ extension PlayerView {
                 }
             },
             canHandleDown: {
-                // 2.3 T3: Down is left to focus on the glass live player (no scene, no reveal).
-                !viewModel.isLiveTVGlassPlayer && (canOpenSceneFromTimeline || canOpenSceneWhenControlsHidden)
+                canOpenSceneFromTimeline || canOpenSceneWhenControlsHidden
             },
             onTapDown: {
                 if canOpenSceneFromTimeline {
@@ -472,31 +448,6 @@ extension PlayerView {
                         viewModel.revealControls()
                     }
                 }
-            }
-        )
-        .allowsHitTesting(false)
-        .frame(width: 0, height: 0)
-        .accessibilityHidden(true)
-    }
-
-    /// 2.3 T6: Up/Down zap on the glass live player (C0015 recogniser): overlay hidden with nothing over the picture,
-    /// or the error screen (Android P/PlayerScreen.kt:1613-1660, :2233-2242). Up while the overlay shows stays with
-    /// the press catcher (T3's hide); Down while shown stays with focus.
-    @ViewBuilder
-    var liveTVGlassZapKeyLayer: some View {
-        LiveTVGlassZapKeyInstaller(
-            gate: {
-                guard viewModel.isLiveTVGlassPlayer,
-                      viewModel.sidePanel == nil,
-                      !viewModel.showSettingsPanel else { return false }
-                if viewModel.currentErrorDiagnostic != nil { return true }
-                return !viewModel.showControls
-                    && !viewModel.showScenePanel
-                    && !viewModel.isSceneDetailVisible
-                    && !viewModel.showPauseOverlay
-            },
-            onStep: { delta, isRepeat in
-                viewModel.zapLiveTVGlassChannel(delta: delta, isRepeat: isRepeat)
             }
         )
         .allowsHitTesting(false)
@@ -684,8 +635,6 @@ extension PlayerView {
                     screensaverDebugLog("[ScreensaverDebug][Input] onTapGesture suppressed by isWakingFromBackground")
                     return
                 }
-                // 2.3 T6 (C0009): the release of a held Select that toggled the glass mini guide does not reveal.
-                if viewModel.isLiveTVGlassPlayer, viewModel.liveTVGlassSelectHoldDown { return }
                 guard didReportPlaybackStarted else {
                     revealControlsAndFocusSettings()
                     return
@@ -714,16 +663,12 @@ extension PlayerView {
                     // Discrete seeking is exclusively triggered by physical button / D-pad taps via RemoteSeekPressCatcher.
                     break
                 case .down:
-                    // 2.3 T3: Down does nothing on the glass live player.
-                    if viewModel.isLiveTVGlassPlayer { return }
                     if viewModel.isSceneEnabled {
                         viewModel.openScene()
                     } else {
                         viewModel.revealControls()
                     }
                 default:
-                    // 2.3 T1: Up does not reveal the controls on the glass live player.
-                    if direction == .up, viewModel.isLiveTVGlassPlayer { return }
                     viewModel.revealControls()
                 }
             }
@@ -749,7 +694,7 @@ extension PlayerView {
                         viewModel.playNextEpisode()
                     }
                 },
-                watchPartyContent: WatchPartyConfiguration.isEnabled && watchPartyOwner?.service != nil && !isStandalonePlaybackSession && !isUntrackedPlayback && playbackOrigin != .liveTV && !meta.id.lowercased().hasPrefix("iptv:")
+                watchPartyContent: WatchPartyConfiguration.isEnabled && watchPartyOwner?.service != nil && !isStandalonePlaybackSession && playbackOrigin != .liveTV && !meta.id.lowercased().hasPrefix("iptv:")
                     ? { focus, focusContext in
                         guard let owner = watchPartyOwner, let service = owner.service else {
                             return AnyView(EmptyView())
@@ -846,6 +791,17 @@ extension PlayerView {
         }
     }
 
+    var pausedDownloadsLayer: some View {
+        PausedDownloads(isPaused: viewModel.status == .paused
+            && !viewModel.postPlayState.isVisible
+            && !viewModel.showSettingsPanel
+            && !viewModel.showScenePanel
+            && !viewModel.isSceneDetailVisible
+            && viewModel.sidePanel == nil
+            && !isLoadingOverlayVisible)
+            .zIndex(3)
+    }
+
     @ViewBuilder
     var skipSegmentLayer: some View {
         if viewModel.showSkipSegmentCard
@@ -871,6 +827,17 @@ extension PlayerView {
             .buttonStyle(PosterCardButtonStyle())
             .focusEffectDisabledIfAvailable()
             .focused($skipSegmentFocused)
+            .onExitCommand(perform: handleRemoteBack)
+            .onAppear {
+                guard !viewModel.showControls,
+                      !viewModel.showNextEpisodeCard,
+                      !viewModel.postPlayState.isVisible,
+                      !viewModel.showSettingsPanel,
+                      !viewModel.showScenePanel,
+                      !viewModel.isSceneDetailVisible,
+                      viewModel.sidePanel == nil else { return }
+                focusSkipSegment()
+            }
             .disabled(
                 PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
                     isQuickMenuPresented: isPlayerQuickMenuPresented,
@@ -883,8 +850,7 @@ extension PlayerView {
                 guard !isWakingFromBackground else { return }
                 switch direction {
                 case .up:
-                    // 2.3 T1: Up does not reveal the controls on the glass live player.
-                    if !viewModel.showControls, !viewModel.isLiveTVGlassPlayer {
+                    if !viewModel.showControls {
                         withAnimation(.playerControls) {
                             viewModel.revealControls()
                         }
@@ -925,6 +891,62 @@ extension PlayerView {
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(3)
         }
+    }
+
+    @ViewBuilder
+    var stillWatchingLayer: some View {
+        Group {
+            if let remaining = viewModel.stillWatchingCountdown,
+               let next = viewModel.nextEpisode {
+                ZStack {
+                    Color.black.opacity(0.72)
+                        .ignoresSafeArea()
+                    VStack(spacing: 24) {
+                        Text(L10n.string("player_still_watching_title", fallback: "Are you still watching?"))
+                            .font(.system(size: 40, weight: .bold))
+                            .foregroundStyle(.white)
+                        Text(next.title.isEmpty ? "S\(next.season) E\(next.episode)" : next.title)
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                        Text(String(format: L10n.string("player_still_watching_countdown", fallback: "Closing in %ds"), remaining))
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.6))
+                        HStack(spacing: 24) {
+                            Button(action: {
+                                viewModel.continueFromStillWatchingPrompt()
+                            }) {
+                                Text(L10n.string("player_still_watching_continue", fallback: "Continue Watching"))
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .padding(.horizontal, 36)
+                                    .padding(.vertical, 16)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button(action: {
+                                viewModel.stopFromStillWatchingPrompt()
+                            }) {
+                                Text(L10n.string("player_still_watching_stop", fallback: "Stop"))
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .padding(.horizontal, 36)
+                                    .padding(.vertical, 16)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                }
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: viewModel.didRequestStillWatchingExit) { _, shouldExit in
+            if shouldExit { onBack() }
+        }
+        .zIndex(24)
     }
 
     @ViewBuilder
@@ -1074,45 +1096,30 @@ extension PlayerView {
                 && !isLoadingOverlayVisible
                 && !viewModel.showSettingsPanel
                 && !viewModel.showPauseOverlay
-            if viewModel.isLiveTVGlassPlayer {
-                // 2.3 T1 (Android P/LiveOverlayState.kt:67-75): the glass live player's overlay replaces PlayerControls.
-                // 2.3 T4: Multiview as the non-glass branch below; no bridge channel (a Home start) does nothing.
-                LiveTVGlassPlayerOverlayHost(viewModel: viewModel, isVisible: shouldShowControls) {
+            PlayerControls(
+                viewModel: viewModel,
+                didReportPlaybackStarted: didReportPlaybackStarted,
+                isSkipSegmentFocused: skipSegmentFocused,
+                isNextEpisodeFocused: nextEpisodeFocused || cancelAutoPlayFocused,
+                isQuickMenuPresented: $isPlayerQuickMenuPresented,
+                isControlsLayerVisible: shouldShowControls,
+                requestedFocus: $requestedControlFocus,
+                onFocusSkipSegment: { focusSkipSegment() },
+                onFocusNextEpisode: { focusNextEpisode(allowWhenControlsVisible: true) },
+                onRemoteBackAction: { handleRemoteBack() },
+                onOpenLiveMultiview: {
                     if let context = viewModel.prepareLiveMultiviewLaunch() {
                         onOpenLiveMultiview?(context)
                     }
                 }
-                .offset(y: viewModel.showScenePanel ? -160 : 0)
-                .opacity(shouldShowControls ? 1 : 0)
-                .allowsHitTesting(shouldShowControls)
-                .animation(.easeInOut(duration: 0.2), value: shouldShowControls)
-                .zIndex(20)
-            } else {
-                PlayerControls(
-                    viewModel: viewModel,
-                    didReportPlaybackStarted: didReportPlaybackStarted,
-                    isSkipSegmentFocused: skipSegmentFocused,
-                    isNextEpisodeFocused: nextEpisodeFocused || cancelAutoPlayFocused,
-                    isQuickMenuPresented: $isPlayerQuickMenuPresented,
-                    isControlsLayerVisible: shouldShowControls,
-                    requestedFocus: $requestedControlFocus,
-                    onFocusSkipSegment: { focusSkipSegment() },
-                    onFocusNextEpisode: { focusNextEpisode(allowWhenControlsVisible: true) },
-                    onRemoteBackAction: { handleRemoteBack() },
-                    onOpenLiveMultiview: {
-                        if let context = viewModel.prepareLiveMultiviewLaunch() {
-                            onOpenLiveMultiview?(context)
-                        }
-                    }
-                )
-                .offset(y: viewModel.showScenePanel ? -160 : 0)
-                .opacity(shouldShowControls ? 1 : 0)
-                .allowsHitTesting(shouldShowControls)
-                .disabled(!shouldShowControls)
-                .animation(.easeInOut(duration: 0.2), value: shouldShowControls)
-                .animation(.easeInOut(duration: 0.2), value: viewModel.showScenePanel)
-                .zIndex(20)
-            }
+            )
+            .offset(y: viewModel.showScenePanel ? -160 : 0)
+            .opacity(shouldShowControls ? 1 : 0)
+            .allowsHitTesting(shouldShowControls)
+            .disabled(!shouldShowControls)
+            .animation(.easeInOut(duration: 0.2), value: shouldShowControls)
+            .animation(.easeInOut(duration: 0.2), value: viewModel.showScenePanel)
+            .zIndex(20)
         }
     }
 
@@ -1142,18 +1149,6 @@ extension PlayerView {
                 .zIndex(25)
         } else if viewModel.sidePanel == .liveChannels {
             PlayerLiveChannelsPanel(viewModel: viewModel)
-                .zIndex(25)
-        } else if viewModel.sidePanel == .liveTVGlassSources {
-            // 2.3 T5: only the glass live player's Sources button opens it (switch on).
-            LiveTVGlassSourcesPanel(viewModel: viewModel)
-                .zIndex(25)
-        } else if viewModel.sidePanel == .liveTVGlassMiniGuide {
-            // 2.3 T6: only the glass live player opens it (Left or a held Select).
-            LiveTVGlassMiniGuidePanel(viewModel: viewModel)
-                .zIndex(25)
-        } else if viewModel.sidePanel == .liveTVGlassRecord {
-            // 2.4 T9: only the glass live player's Record button opens it (switch on, a recording login).
-            LiveTVGlassPlayerRecordPanel(viewModel: viewModel)
                 .zIndex(25)
         }
     }

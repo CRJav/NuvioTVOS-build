@@ -140,8 +140,7 @@ extension PlayerView {
                     sourceID: sourceID,
                     currentEpisode: currentEpisode,
                     isActionPlaybackSession: isActionPlaybackSession,
-                    liveProgrammes: liveProgrammes,
-                    isUntrackedPlayback: isUntrackedPlayback
+                    liveProgrammes: liveProgrammes
                 )
                 reportPlaybackStartedIfReady(focusOrRevealControls: isWatchPartyControlledSession)
                 // load() may adopt the retained PiP coordinator. Acquire for
@@ -220,9 +219,6 @@ extension PlayerView {
                         await TorrentEngineManager.shared.stopActiveStream(for: sourceURL)
                         await UsenetEngineManager.shared.stopActiveStream(for: sourceURL)
                     }
-                } else {
-                    // 2.4 T22 (R4-1): a recording's header renewal outlives this view through PiP (no-op otherwise).
-                    viewModel.parkRecordingAuthRenewalForPictureInPicture()
                 }
             }
     }
@@ -270,24 +266,8 @@ extension PlayerView {
             .onChange(of: viewModel.hasRenderedFirstFrame) { _, _ in
                 reportPlaybackStartedIfReady()
             }
-            // 2.4 T12 (D192): Android `closeBecauseLocked` -> `exitPlayer()`; only the glass player sets it.
-            .onChange(of: viewModel.liveTVGlassCloseBecauseLocked) { _, close in
-                if close { onRemoteBack() }
-            }
             .onChange(of: viewModel.isAwaitingStreamStart) { _, _ in
                 reportPlaybackStartedIfReady()
-                // 2.4 T28 (F1, T25/T27; both players, operator's yes R354): a live in-place replace (zap) shows the
-                // loading card, which takes focus; `didReportPlaybackStarted` is already true, so the report above
-                // returns without refocusing and Menu is lost. Refocus the remote sink once the live stream runs.
-                // Live only: VOD is untouched. Listed in docs/live-tv-switch.md and docs/streaming-home-switch.md.
-                if viewModel.isLiveStream,
-                   !viewModel.isAwaitingStreamStart,
-                   didReportPlaybackStarted,
-                   !viewModel.showControls,
-                   viewModel.sidePanel == nil,
-                   !isLoadingOverlayVisible {
-                    focusRemoteInput()
-                }
             }
             .onChange(of: viewModel.isSwitchingSource) { _, isSwitching in
                 syncPlaybackWakeLock()
@@ -324,10 +304,12 @@ extension PlayerView {
                 case .background:
                     if !PictureInPictureManager.shared.isPictureInPictureActive {
                         viewModel.saveProgress(force: true, eventAction: .pause)
+                        viewModel.setTrackingAddonForegroundActive(false)
                     }
                 case .active:
                     lastBecameActiveAt = Date()
                     syncPlaybackWakeLock()
+                    viewModel.setTrackingAddonForegroundActive(true)
                     if !viewModel.showControls {
                         focusRemoteInput()
                     }

@@ -1,6 +1,158 @@
 import Foundation
+import AVFoundation
 import OSLog
 import AetherEngine
+
+/// Local-only A/B overrides for AetherEngine's bitstream options and dynamic `AETHER_BITSTREAM_*` switches
+/// so remote IPA testers can isolate receiver/soundbar behavior without Xcode environment variables.
+/// Every mapped flag is re-read on playback start (`mediaClockDisabled` controls `LoadOptions.audioBitstreamMediaClock`).
+enum BitstreamDiagnosticOverrides {
+    private static let keyPrefix = "nuvio.tv.diagnostics.bitstream."
+    static let mediaClockDisabledKey = keyPrefix + "mediaClockDisabled"
+    static let keepMovieModeKey = keyPrefix + "keepMovieMode"
+    static let rendererCopyModeKey = keyPrefix + "rendererCopyMode"
+    static let useLegacyRendererKey = keyPrefix + "useLegacyRenderer"
+    static let idlePauseBurstsKey = keyPrefix + "idlePauseBursts"
+
+    static let envKeepMode = "AETHER_BITSTREAM_REMOTEIO_KEEP_MODE"
+    static let envRendererCopy = "AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY"
+    static let envSilentRenderer = "AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER"
+    static let envLegacyRenderer = "AETHER_BITSTREAM_RENDERER"
+    static let envIdle = "AETHER_BITSTREAM_IDLE"
+
+    static let allEnvKeys = [
+        envKeepMode,
+        envRendererCopy,
+        envSilentRenderer,
+        envLegacyRenderer,
+        envIdle
+    ]
+
+    enum RendererCopyMode: String, CaseIterable, Sendable {
+        case none
+        case mutedCopy
+        case silentZeros
+
+        var label: String {
+            switch self {
+            case .none: return "None (Default)"
+            case .mutedCopy: return "Muted Copy"
+            case .silentZeros: return "Silent Zeros"
+            }
+        }
+    }
+
+    private static let applyLock = NSLock()
+    nonisolated(unsafe) private static var didApply = false
+
+    static func mediaClockDisabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: mediaClockDisabledKey)
+    }
+
+    static func keepMovieMode(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: keepMovieModeKey)
+    }
+
+    static func rendererCopyMode(defaults: UserDefaults = .standard) -> RendererCopyMode {
+        RendererCopyMode(rawValue: defaults.string(forKey: rendererCopyModeKey) ?? "") ?? .none
+    }
+
+    static func useLegacyRenderer(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: useLegacyRendererKey)
+    }
+
+    static func idlePauseBursts(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: idlePauseBurstsKey)
+    }
+
+    static func setMediaClockDisabled(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: mediaClockDisabledKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func setKeepMovieMode(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: keepMovieModeKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func setRendererCopyMode(_ mode: RendererCopyMode, defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: rendererCopyModeKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func setUseLegacyRenderer(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: useLegacyRendererKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func setIdlePauseBursts(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: idlePauseBurstsKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func resetAll(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: mediaClockDisabledKey)
+        defaults.removeObject(forKey: keepMovieModeKey)
+        defaults.removeObject(forKey: rendererCopyModeKey)
+        defaults.removeObject(forKey: useLegacyRendererKey)
+        defaults.removeObject(forKey: idlePauseBurstsKey)
+        applyStored(defaults: defaults)
+    }
+
+    static func applyStoredIfNeeded(defaults: UserDefaults = .standard) {
+        applyLock.lock()
+        let shouldApply = !didApply
+        didApply = true
+        applyLock.unlock()
+        guard shouldApply else { return }
+        applyStored(defaults: defaults)
+    }
+
+    static func applyStored(defaults: UserDefaults = .standard) {
+        applyLock.lock()
+        defer { applyLock.unlock() }
+        didApply = true
+        setFlag(envKeepMode, value: keepMovieMode(defaults: defaults) ? "1" : nil)
+        switch rendererCopyMode(defaults: defaults) {
+        case .none:
+            setFlag(envRendererCopy, value: nil)
+            setFlag(envSilentRenderer, value: nil)
+        case .mutedCopy:
+            setFlag(envRendererCopy, value: "1")
+            setFlag(envSilentRenderer, value: nil)
+        case .silentZeros:
+            setFlag(envRendererCopy, value: "1")
+            setFlag(envSilentRenderer, value: "1")
+        }
+        setFlag(envLegacyRenderer, value: useLegacyRenderer(defaults: defaults) ? "1" : nil)
+        setFlag(envIdle, value: idlePauseBursts(defaults: defaults) ? "pause" : nil)
+    }
+
+    static func hasActiveOverride(defaults: UserDefaults = .standard) -> Bool {
+        mediaClockDisabled(defaults: defaults)
+            || keepMovieMode(defaults: defaults)
+            || rendererCopyMode(defaults: defaults) != .none
+            || useLegacyRenderer(defaults: defaults)
+            || idlePauseBursts(defaults: defaults)
+    }
+
+    static func activeEnvOverrides() -> [String: String] {
+        let env = ProcessInfo.processInfo.environment
+        var result: [String: String] = [:]
+        for (key, value) in env where key.hasPrefix("AETHER_BITSTREAM_") {
+            result[key] = value
+        }
+        return result
+    }
+
+    private static func setFlag(_ key: String, value: String?) {
+        if let value {
+            setenv(key, value, 1)
+        } else {
+            unsetenv(key)
+        }
+    }
+}
 
 enum PlaybackDiagnosticSystemLogLevel: Sendable {
     case notice
@@ -25,19 +177,17 @@ final class PlaybackDiagnosticLogStore: @unchecked Sendable {
     private let maxEntries: Int
     private let maxStoredBytes: Int
     private let maxMessageBytes: Int
+    private let maxBitstreamEntries: Int
+    private let maxBitstreamBytes: Int
     private var entries: [PlaybackDiagnosticLogEntry] = []
+    private var bitstreamEntries: [PlaybackDiagnosticLogEntry] = []
     private var storedBytes = 0
+    private var bitstreamStoredBytes = 0
     private var nextID: UInt64 = 1
 
     private static let aetherHandlerInstallation: Void = {
         EngineLog.handler = { line in
             PlaybackDiagnosticLogStore.shared.append(source: "AetherEngine", message: line)
-            // 2.4 T48 (M1): the engine's memprobe line also reaches the glass trace (gated there by `log()`).
-            if line.contains("] memprobe ") {
-                LiveTVGlassLiveTrace.noteEngineMemprobe(line)
-            }
-            // 2.4 T95: what the engine says about a picture that stands still (gated there: an open glass stream only).
-            LiveTVGlassLiveTrace.noteEngineLine(line)
         }
     }()
     private static let sensitiveHeaderExpression = try! NSRegularExpression(
@@ -56,10 +206,18 @@ final class PlaybackDiagnosticLogStore: @unchecked Sendable {
         pattern: #"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"']+"#
     )
 
-    init(maxEntries: Int = 500, maxStoredBytes: Int = 256 * 1024, maxMessageBytes: Int = 4 * 1024) {
+    init(
+        maxEntries: Int = 500,
+        maxStoredBytes: Int = 256 * 1024,
+        maxMessageBytes: Int = 4 * 1024,
+        maxBitstreamEntries: Int = 80,
+        maxBitstreamBytes: Int = 64 * 1024
+    ) {
         self.maxEntries = max(1, maxEntries)
         self.maxStoredBytes = max(1, maxStoredBytes)
         self.maxMessageBytes = max(1, min(maxMessageBytes, maxStoredBytes))
+        self.maxBitstreamEntries = max(1, maxBitstreamEntries)
+        self.maxBitstreamBytes = max(1, maxBitstreamBytes)
     }
 
     /// Installs the engine's single host handler once, before its first load.
@@ -86,14 +244,25 @@ final class PlaybackDiagnosticLogStore: @unchecked Sendable {
             storedBytes -= removed.source.utf8.count + removed.message.utf8.count
         }
 
-        entries.append(PlaybackDiagnosticLogEntry(
+        let entry = PlaybackDiagnosticLogEntry(
             id: nextID,
             timestamp: timestamp,
             source: safeSource,
             message: safeMessage
-        ))
+        )
+        entries.append(entry)
         nextID &+= 1
         storedBytes += byteCount
+
+        if Self.isBitstreamDiagnosticLine(safeMessage), byteCount <= maxBitstreamBytes {
+            while !bitstreamEntries.isEmpty,
+                  bitstreamEntries.count >= maxBitstreamEntries || bitstreamStoredBytes + byteCount > maxBitstreamBytes {
+                let removed = bitstreamEntries.removeFirst()
+                bitstreamStoredBytes -= removed.source.utf8.count + removed.message.utf8.count
+            }
+            bitstreamEntries.append(entry)
+            bitstreamStoredBytes += byteCount
+        }
         lock.unlock()
 
         if self === Self.shared,
@@ -125,11 +294,35 @@ final class PlaybackDiagnosticLogStore: @unchecked Sendable {
         return entries
     }
 
+    func bitstreamSnapshot() -> [PlaybackDiagnosticLogEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bitstreamEntries
+    }
+
     func clear() {
         lock.lock()
         entries.removeAll(keepingCapacity: true)
+        bitstreamEntries.removeAll(keepingCapacity: true)
         storedBytes = 0
+        bitstreamStoredBytes = 0
         lock.unlock()
+    }
+
+    static func isBitstreamDiagnosticLine(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("[passthrough]")
+            || lower.contains("[remoteioburst]")
+            || lower.contains("audioroute")
+            || lower.contains("ae#1302")
+            || lower.contains("iec 61937")
+            || lower.contains("media clock")
+            || lower.contains("session mode")
+            || lower.contains("enhance dialogue")
+            || lower.contains("bitstream")
+            || lower.contains("output not ready")
+            || lower.contains("output ready")
+            || lower.contains("8-channel check")
     }
 
     static func sanitize(_ message: String) -> String {
@@ -309,6 +502,83 @@ struct PlaybackDiagnosticSessionSnapshot: Codable, Sendable, Equatable {
     let lastErrorSummary: String?
 }
 
+/// Live `AVAudioSession` and audio/bitstream settings state captured at export time (off main actor).
+struct PlaybackDiagnosticAudioSessionSnapshot: Codable, Sendable, Equatable {
+    let category: String
+    let mode: String
+    let routeSharingPolicy: String
+    let sampleRate: Double
+    let preferredSampleRate: Double
+    let outputNumberOfChannels: Int
+    let preferredOutputNumberOfChannels: Int
+    let maximumOutputNumberOfChannels: Int
+    let outputLatencyMs: Double
+    let outputs: [String]
+    let hdmiBitstreamPassthrough: String
+    let hdmiBitstreamDTSHDHighBitRate: Bool
+    let losslessAudioBridge: Bool
+    let trueHDSpatialAudio: Bool
+    let trueHDSpatialAudioLayout: String
+    let binauralAudio: String
+    let loudnessNormalizer: Bool
+    let preserveSubwooferBassInStereo: Bool
+    let envOverrides: [String: String]
+
+    static func captureCurrent(settings: UserDefaults = ProfileSettings.current) -> PlaybackDiagnosticAudioSessionSnapshot {
+        #if os(iOS) || os(tvOS)
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map { output in
+            if output.portType == .HDMI {
+                let name = PlaybackDiagnosticLogStore.sanitize(output.portName)
+                return "\(output.portType.rawValue):\(String(name.prefix(64)))"
+            }
+            return output.portType.rawValue
+        }
+        let category = session.category.rawValue
+        let mode = session.mode.rawValue
+        let policy = String(describing: session.routeSharingPolicy.rawValue)
+        let sampleRate = session.sampleRate.isFinite ? session.sampleRate : 0
+        let preferredSampleRate = session.preferredSampleRate.isFinite ? session.preferredSampleRate : 0
+        let outputChannels = session.outputNumberOfChannels
+        let preferredChannels = session.preferredOutputNumberOfChannels
+        let maxChannels = session.maximumOutputNumberOfChannels
+        let latencyMs = session.outputLatency.isFinite ? session.outputLatency * 1000.0 : 0
+        #else
+        let outputs: [String] = []
+        let category = "unknown"
+        let mode = "unknown"
+        let policy = "unknown"
+        let sampleRate = 0.0
+        let preferredSampleRate = 0.0
+        let outputChannels = 0
+        let preferredChannels = 0
+        let maxChannels = 0
+        let latencyMs = 0.0
+        #endif
+        return PlaybackDiagnosticAudioSessionSnapshot(
+            category: category,
+            mode: mode,
+            routeSharingPolicy: policy,
+            sampleRate: sampleRate,
+            preferredSampleRate: preferredSampleRate,
+            outputNumberOfChannels: outputChannels,
+            preferredOutputNumberOfChannels: preferredChannels,
+            maximumOutputNumberOfChannels: maxChannels,
+            outputLatencyMs: latencyMs,
+            outputs: outputs,
+            hdmiBitstreamPassthrough: settings.string(forKey: SettingsKey.hdmiBitstreamPassthrough) ?? "off",
+            hdmiBitstreamDTSHDHighBitRate: settings.bool(forKey: SettingsKey.hdmiBitstreamDTSHDHighBitRate),
+            losslessAudioBridge: settings.bool(forKey: SettingsKey.losslessAudioBridge),
+            trueHDSpatialAudio: settings.object(forKey: SettingsKey.trueHDSpatialAudio) as? Bool ?? SpatialAudioSettings.defaultEnabled,
+            trueHDSpatialAudioLayout: settings.string(forKey: SettingsKey.trueHDSpatialAudioLayout) ?? SpatialAudioSettings.defaultLayout.rawValue,
+            binauralAudio: settings.string(forKey: SettingsKey.binauralAudio) ?? AetherPlaybackController.defaultBinauralMode,
+            loudnessNormalizer: settings.bool(forKey: SettingsKey.loudnessNormalizer),
+            preserveSubwooferBassInStereo: settings.bool(forKey: SettingsKey.preserveSubwooferBassInStereo),
+            envOverrides: BitstreamDiagnosticOverrides.activeEnvOverrides()
+        )
+    }
+}
+
 /// Exportable redacted playback diagnostics bundle (served locally via PlaybackDiagnosticExportServer).
 struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
     struct LogLine: Codable, Sendable, Equatable {
@@ -317,24 +587,17 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
         let message: String
     }
 
-    var schemaVersion: Int = 2
+    var schemaVersion: Int = 3
     let exportedAt: Date
     let appVersion: String
     let build: String
     let osVersion: String
     let playback: PlaybackDiagnosticSessionSnapshot?
+    let audioSession: PlaybackDiagnosticAudioSessionSnapshot?
     var httpErrors: [PlaybackDiagnosticHTTPError]
+    var bitstreamLogs: [LogLine]?
     var recentLogs: [LogLine]
     let timeline: PlaybackDiagnosticTimeline?
-    /// 2.4 T29 (F2): the glass live trace (`LiveTVGlassLiveTrace`); nil (omitted from the JSON) when it is empty.
-    var liveTrace: [LogLine]? = nil
-    /// 2.4 T90: one line per profile number (`ProfileRowIdCheck`); nil (omitted from the JSON) before the first reading.
-    var profileRowIds: [LogLine]? = nil
-    /// 2.4 T93: the last Rejoin decision (`LiveTVGlassRejoinLast`, at most three lines); nil when Rejoin never ran.
-    var lastRejoin: [LogLine]? = nil
-
-    /// 2.4 T95: lines dropped at a time while the live trace is over its share; a third cost up to 133 lines for one too many.
-    static let traceTrimStep = 25
 
     func encoded(maxBytes: Int = PlaybackDiagnosticTimeline.maximumBytes) -> Data? {
         let encoder = JSONEncoder()
@@ -345,28 +608,9 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
         if let data = try? encoder.encode(candidate), data.count <= maxBytes {
             return data
         }
-        // 2.4 T32 (R6-6): the glass live trace is trimmed first (was last), oldest first; nil with the switch off.
-        // 2.4 T35 (R7-4): first only down to half of `maxBytes` (its share), then recentLogs, then the rest of it.
-        let traceShare = maxBytes / 2
-        while var trace = candidate.liveTrace, !trace.isEmpty,
-              let traceData = try? encoder.encode(trace), traceData.count > traceShare {
-            // 2.4 T95: was a third (600, 400, 267 lines). 2.4 T109: the item ends and catch-up readings go last.
-            trace = LiveTVGlassTraceDetail.newest(trace, maximum: max(0, trace.count - Self.traceTrimStep)) { $0.message }
-            candidate.liveTrace = trace
-            if let data = try? encoder.encode(candidate), data.count <= maxBytes {
-                return data
-            }
-        }
         while !candidate.recentLogs.isEmpty {
             let dropCount = max(1, candidate.recentLogs.count / 3)
             candidate.recentLogs.removeFirst(min(dropCount, candidate.recentLogs.count))
-            if let data = try? encoder.encode(candidate), data.count <= maxBytes {
-                return data
-            }
-        }
-        while var trace = candidate.liveTrace, !trace.isEmpty {
-            trace = LiveTVGlassTraceDetail.newest(trace, maximum: trace.count - max(1, trace.count / 3)) { $0.message }
-            candidate.liveTrace = trace
             if let data = try? encoder.encode(candidate), data.count <= maxBytes {
                 return data
             }
@@ -377,17 +621,10 @@ struct PlaybackDiagnosticsExportReport: Codable, Sendable, Equatable {
                 return data
             }
         }
-        // 2.4 T29: the glass live trace is trimmed last, oldest first. 2.4 T32 (R6-6): moved before recentLogs (above).
-        // 2.4 T90: these few lines never cost an export that fits without them.
-        if candidate.profileRowIds != nil {
-            candidate.profileRowIds = nil
-            if let data = try? encoder.encode(candidate), data.count <= maxBytes {
-                return data
-            }
-        }
-        // 2.4 T93: the same for the last Rejoin decision.
-        if candidate.lastRejoin != nil {
-            candidate.lastRejoin = nil
+        while var logs = candidate.bitstreamLogs, !logs.isEmpty {
+            let dropCount = max(1, logs.count / 3)
+            logs.removeFirst(min(dropCount, logs.count))
+            candidate.bitstreamLogs = logs
             if let data = try? encoder.encode(candidate), data.count <= maxBytes {
                 return data
             }
@@ -483,13 +720,19 @@ final class PlaybackDiagnosticsSnapshotStore: @unchecked Sendable {
     func makeExportReport(
         timeline: PlaybackDiagnosticTimeline? = nil,
         logStore: PlaybackDiagnosticLogStore = .shared,
-        profileRowIdDefaults: UserDefaults = .standard,
-        rejoinLast: LiveTVGlassRejoinLast = .shared,
+        audioSession: PlaybackDiagnosticAudioSessionSnapshot? = .captureCurrent(),
         exportedAt: Date = Date()
     ) -> PlaybackDiagnosticsExportReport {
         let (session, storedErrors) = lock.withLock { (latestSession, recordedHTTPErrors) }
         let entries = logStore.snapshot()
         let logLines = entries.suffix(Self.maximumExportedLogs).map {
+            PlaybackDiagnosticsExportReport.LogLine(
+                timestamp: $0.timestamp,
+                source: $0.source,
+                message: PlaybackDiagnosticLogStore.sanitize($0.message)
+            )
+        }
+        let bitstreamLines = logStore.bitstreamSnapshot().map {
             PlaybackDiagnosticsExportReport.LogLine(
                 timestamp: $0.timestamp,
                 source: $0.source,
@@ -508,23 +751,17 @@ final class PlaybackDiagnosticsSnapshotStore: @unchecked Sendable {
         let appVersion = String((bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown").prefix(32))
         let build = String((bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown").prefix(32))
         let osVersion = String(ProcessInfo.processInfo.operatingSystemVersionString.prefix(128))
-        let liveTrace = LiveTVGlassLiveTrace.exportLines() // 2.4 T29
-        let profileRowIds = ProfileRowIdCheck.exportLines(from: profileRowIdDefaults) // 2.4 T90
-        let lastRejoin = rejoinLast.exportLines().map { // 2.4 T93
-            PlaybackDiagnosticsExportReport.LogLine(timestamp: $0.at, source: "LiveTVGlassRejoin", message: $0.text)
-        }
         return PlaybackDiagnosticsExportReport(
             exportedAt: exportedAt,
             appVersion: appVersion,
             build: build,
             osVersion: osVersion,
             playback: session,
+            audioSession: audioSession,
             httpErrors: errors,
+            bitstreamLogs: bitstreamLines.isEmpty ? nil : bitstreamLines,
             recentLogs: logLines,
-            timeline: timeline,
-            liveTrace: liveTrace.isEmpty ? nil : liveTrace,
-            profileRowIds: profileRowIds.isEmpty ? nil : profileRowIds,
-            lastRejoin: lastRejoin.isEmpty ? nil : lastRejoin
+            timeline: timeline
         )
     }
 }

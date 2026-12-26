@@ -181,40 +181,6 @@ final class IPTVLineupDiskCache: @unchecked Sendable {
         }
     }
 
-    /// The stored lineup alone (2.2.1 T6, Settings > Live TV "Clear Channel Cache").
-    func removeLineup(profileID: String, sourceID: UUID) {
-        guard !profileID.isEmpty else { return }
-        lock.withLock {
-            try? fileManager.removeItem(at: lineupFileURL(profileID: profileID, sourceID: sourceID))
-        }
-    }
-
-    /// The stored guide alone (2.2.1 T6, Settings > Live TV "Clear Guide Cache").
-    func removeGuide(profileID: String, sourceID: UUID) {
-        guard !profileID.isEmpty else { return }
-        lock.withLock {
-            try? fileManager.removeItem(at: guideFileURL(profileID: profileID, sourceID: sourceID))
-        }
-    }
-
-    /// Bytes of the profile's regular files here (lineups and guides; 2.2.1 T8, Advanced > Cache "Live TV" line).
-    func byteCount(profileID: String) -> Int64 {
-        guard !profileID.isEmpty else { return 0 }
-        return lock.withLock {
-            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-            guard let urls = try? fileManager.contentsOfDirectory(
-                at: profileDirectory(for: profileID),
-                includingPropertiesForKeys: keys
-            ) else { return 0 }
-            var total: Int64 = 0
-            for url in urls {
-                guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
-                total += Int64(values.fileSize ?? 0)
-            }
-            return total
-        }
-    }
-
     func removeProfile(_ profileID: String) {
         guard !profileID.isEmpty else { return }
         lock.withLock {

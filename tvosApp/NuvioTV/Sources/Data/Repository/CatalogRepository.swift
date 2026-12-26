@@ -259,6 +259,15 @@ protocol CatalogRepository {
         genre: String?
     ) async throws -> CatalogPage
 
+    /// Same, starting after the `skip` items already received: an add-on
+    /// chooses its own page size, so `page` alone does not say where a page starts.
+    func browseDiscover(
+        option: DiscoverCatalogOption,
+        page: Int,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage
+
     /// Resolve a synced collection folder's add-on catalog sources into items.
     /// Unresolvable sources (unknown add-on ids, TMDB/Trakt) are skipped.
     func getCollectionFolderItems(sources: [NuvioCollectionCatalogSource], limit: Int) async -> [NuvioMeta]
@@ -335,6 +344,15 @@ extension CatalogRepository {
             year: nil,
             sort: nil
         )
+    }
+
+    func browseDiscover(
+        option: DiscoverCatalogOption,
+        page: Int,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
+        try await browseDiscover(option: option, page: page, genre: genre)
     }
 
     func homeCatalogsProgressively() -> AsyncThrowingStream<[NuvioCatalog], Error> {
@@ -777,21 +795,40 @@ final class CinemetaCatalogRepository: CatalogRepository {
     func isCachedFullMetadata(id: String) -> Bool {
         let context = Self.metadataCacheContext
         return Self.metadataCacheQueue.sync {
-            Self.cachedMetadataContext == context && Self.cachedFullMetaIds.contains(id) && Self.cachedMetaById[id] != nil
+            guard Self.cachedMetadataContext == context,
+                  Self.cachedFullMetaIds.contains(id),
+                  let cached = Self.cachedMetaById[id] else {
+                return false
+            }
+            return !(cached.isSeries && (cached.videos?.isEmpty ?? true))
         }
     }
 
-    func cacheMetadata(_ meta: NuvioMeta, requestedID: String? = nil, context: String? = nil) {
+    func cacheMetadata(
+        _ meta: NuvioMeta,
+        requestedID: String? = nil,
+        context: String? = nil,
+        markAsFull: Bool? = nil
+    ) {
         let context = context ?? Self.metadataCacheContext
         guard !Task.isCancelled else { return }
+        let shouldMarkFull = markAsFull ?? !(meta.isSeries && (meta.videos?.isEmpty ?? true))
         Self.metadataCacheQueue.sync(flags: .barrier) {
             guard Self.prepareMetadataCache(for: context) else { return }
             if let requestedID {
                 Self.cachedMetaById[requestedID] = meta
-                Self.cachedFullMetaIds.insert(requestedID)
+                if shouldMarkFull {
+                    Self.cachedFullMetaIds.insert(requestedID)
+                } else {
+                    Self.cachedFullMetaIds.remove(requestedID)
+                }
             }
             Self.cachedMetaById[meta.id] = meta
-            Self.cachedFullMetaIds.insert(meta.id)
+            if shouldMarkFull {
+                Self.cachedFullMetaIds.insert(meta.id)
+            } else {
+                Self.cachedFullMetaIds.remove(meta.id)
+            }
         }
     }
 
@@ -1969,6 +2006,8 @@ final class CinemetaCatalogRepository: CatalogRepository {
             typesToTry = [type]
         } else if type.lowercased() == metaType {
             typesToTry = [type]
+        } else if isSeries {
+            typesToTry = [metaType, type]
         } else {
             typesToTry = [type, metaType]
         }
@@ -1997,25 +2036,69 @@ final class CinemetaCatalogRepository: CatalogRepository {
                     }
                 }
 
-                // A faster fallback must wait until the add-ons ahead of it have failed.
+                // A faster fallback must wait until the add-ons ahead of it have failed,
+                // or—for series—until an add-on ahead of it returned no episodes.
                 var results = [NuvioMeta?](repeating: nil, count: addonURLs.count)
                 var finished = [Bool](repeating: false, count: addonURLs.count)
                 var next = 0
+                var partialSeriesMeta: NuvioMeta?
                 for await (index, meta) in group {
                     results[index] = meta
                     finished[index] = true
                     while next < finished.count && finished[next] {
                         if let result = results[next] {
-                            group.cancelAll()
-                            return result
+                            if Self.needsSeriesEpisodesFallback(result, isSeriesHint: isSeries) {
+                                partialSeriesMeta = partialSeriesMeta ?? result
+                            } else {
+                                group.cancelAll()
+                                if let partialSeriesMeta {
+                                    return Self.mergeSeriesMetadata(primary: partialSeriesMeta, fallback: result)
+                                }
+                                return result
+                            }
                         }
                         next += 1
                     }
                 }
-                return nil
+                return partialSeriesMeta
             }
             if let addonResult {
-                let localized = await TmdbDetailsService.localizedMetadata(for: addonResult)
+                var resolvedAddonResult = addonResult
+                if !isLive,
+                   Self.needsSeriesEpisodesFallback(resolvedAddonResult, isSeriesHint: isSeries),
+                   Self.isCinemetaMetadataEnabled {
+                    var fallbackImdbId = NuvioMeta.canonicalImdbID(from: resolvedAddonResult.imdbId ?? "")
+                        ?? NuvioMeta.canonicalImdbID(from: resolvedAddonResult.id)
+                        ?? resolvedCanonicalImdbID
+                    if fallbackImdbId == nil,
+                       id.hasPrefix("tmdb:"),
+                       !resolvedAddonResult.name.isEmpty {
+                        fallbackImdbId = await Self.resolveImdbFromCinemetaSearch(
+                            title: resolvedAddonResult.name,
+                            year: resolvedAddonResult.year,
+                            type: metaType
+                        )
+                        if let fallbackImdbId, let tmdbNum = Int(id.dropFirst(5)) {
+                            Self.cacheImdb(fallbackImdbId, forTmdbId: tmdbNum, type: metaType)
+                        }
+                    }
+                    if let fallbackImdbId {
+                        let seriesURL = baseURL
+                            .appendingPathComponent("meta")
+                            .appendingPathComponent("series")
+                            .appendingPathComponent("\(fallbackImdbId).json")
+                        if let seriesResponse: CinemetaMetaResponse = try? await fetch(seriesURL) {
+                            let seriesMeta = seriesResponse.meta.toMeta(fallbackType: "series")
+                            if seriesMeta.videos?.isEmpty == false {
+                                resolvedAddonResult = Self.mergeSeriesMetadata(
+                                    primary: resolvedAddonResult,
+                                    fallback: seriesMeta
+                                )
+                            }
+                        }
+                    }
+                }
+                let localized = await TmdbDetailsService.localizedMetadata(for: resolvedAddonResult)
                 cacheMetadata(localized, requestedID: id, context: metadataContext)
                 return localized
             }
@@ -2088,7 +2171,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
             if let imdb = localized.imdbId, imdb.hasPrefix("tt"), id.hasPrefix("tmdb:"), let tmdbNum = Int(id.dropFirst(5)) {
                 Self.cacheImdb(imdb, forTmdbId: tmdbNum, type: metaType)
             }
-            cacheMetadata(localized, requestedID: id, context: metadataContext)
+            cacheMetadata(localized, requestedID: id, context: metadataContext, markAsFull: false)
             return localized
         }
 
@@ -2123,11 +2206,23 @@ final class CinemetaCatalogRepository: CatalogRepository {
         )
         let enrichedFallback = await TmdbDetailsService.localizedMetadata(for: fallbackMeta)
         if enrichedFallback.name != Self.fallbackTitle(forId: id) || isLive || !resolvedId.hasPrefix("tt") {
-            cacheMetadata(enrichedFallback, requestedID: id, context: metadataContext)
+            cacheMetadata(enrichedFallback, requestedID: id, context: metadataContext, markAsFull: false)
             return enrichedFallback
         }
 
         throw lastError ?? URLError(.badServerResponse)
+    }
+
+    private static func needsSeriesEpisodesFallback(_ meta: NuvioMeta, isSeriesHint: Bool) -> Bool {
+        (isSeriesHint || meta.isSeries || isSeriesType(meta.type)) && (meta.videos?.isEmpty ?? true)
+    }
+
+    private static func mergeSeriesMetadata(primary: NuvioMeta, fallback: NuvioMeta) -> NuvioMeta {
+        let merged = primary.enrichingMissingMetadata(from: fallback)
+        if merged.videos?.isEmpty == false && !NuvioMeta.isSeriesType(merged.type) {
+            return merged.withVideos(merged.videos)
+        }
+        return merged
     }
 
     static func cinemetaMetadataTypesToTry(primaryType: String, canonicalImdbID: String?) -> [String] {
@@ -2184,8 +2279,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
             return cached
         }
         let apiKey: String = {
-            if let key = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: ProfileSettings.current)?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            if let key = TmdbDetailsService.resolvedApiKey(in: ProfileSettings.current), !key.isEmpty {
                 return key
             }
             if let key = TmdbDetailsService.currentApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
@@ -2434,6 +2528,9 @@ final class CinemetaCatalogRepository: CatalogRepository {
             previous: previous, current: normalized,
             knownManifestIDs: knownManifestIDs, in: defaults, isLocalEdit: isLocalEdit
         )
+        if previous != normalized {
+            NotificationCenter.default.post(name: TrackingAddonService.configurationDidChangeNotification, object: nil)
+        }
     }
 
     private static func legacyStreamAddonURLs(in defaults: UserDefaults) -> [URL] {
@@ -3771,8 +3868,16 @@ final class CinemetaCatalogRepository: CatalogRepository {
         page: Int,
         genre: String?
     ) async throws -> CatalogPage {
+        try await browseDiscover(option: option, page: page, skip: max(page - 1, 0) * 100, genre: genre)
+    }
+
+    func browseDiscover(
+        option: DiscoverCatalogOption,
+        page: Int,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
         let metadataContext = Self.metadataCacheContext
-        let skip = max(page - 1, 0) * 100
         let sourceBaseURL = option.manifestURL.lastPathComponent.lowercased() == "manifest.json"
             ? option.manifestURL.deletingLastPathComponent()
             : option.manifestURL
@@ -4635,7 +4740,19 @@ struct CinemetaMeta: Decodable {
         released = try? container.decodeIfPresent(String.self, forKey: .released)
         moviedbId = try? container.decodeIfPresent(Int.self, forKey: .moviedbId)
         status = try? container.decodeIfPresent(String.self, forKey: .status)
-        videos = try? container.decodeIfPresent([CinemetaVideo].self, forKey: .videos)
+        if var videosContainer = try? container.nestedUnkeyedContainer(forKey: .videos) {
+            var parsedVideos: [CinemetaVideo] = []
+            while !videosContainer.isAtEnd {
+                if let video = try? videosContainer.decode(CinemetaVideo.self) {
+                    parsedVideos.append(video)
+                } else {
+                    _ = try? videosContainer.decode(DiscardedJSONValue.self)
+                }
+            }
+            videos = parsedVideos
+        } else {
+            videos = nil
+        }
         trailers = try? container.decodeIfPresent([CinemetaTrailer].self, forKey: .trailers)
         trailerStreams = try? container.decodeIfPresent([CinemetaTrailerStream].self, forKey: .trailerStreams)
         imdbId = try? container.decodeIfPresent(String.self, forKey: .imdbId)
@@ -4828,6 +4945,27 @@ struct CinemetaVideo: Decodable {
     // catalog endpoint sends it as a number — decode either form.
     let rating: FlexibleString?
 
+    enum CodingKeys: String, CodingKey {
+        case id, name, title, season, episode, number, thumbnail, overview, description, released, firstAired, rating
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = (try? container.decodeIfPresent(FlexibleString.self, forKey: .id))?.value
+        id = (decodedId?.isEmpty == false) ? decodedId : nil
+        name = try? container.decodeIfPresent(String.self, forKey: .name)
+        title = try? container.decodeIfPresent(String.self, forKey: .title)
+        season = (try? container.decodeIfPresent(FlexibleInt.self, forKey: .season))?.value
+        episode = (try? container.decodeIfPresent(FlexibleInt.self, forKey: .episode))?.value
+        number = (try? container.decodeIfPresent(FlexibleInt.self, forKey: .number))?.value
+        thumbnail = try? container.decodeIfPresent(String.self, forKey: .thumbnail)
+        overview = try? container.decodeIfPresent(String.self, forKey: .overview)
+        description = try? container.decodeIfPresent(String.self, forKey: .description)
+        released = try? container.decodeIfPresent(String.self, forKey: .released)
+        firstAired = try? container.decodeIfPresent(String.self, forKey: .firstAired)
+        rating = try? container.decodeIfPresent(FlexibleString.self, forKey: .rating)
+    }
+
     func toVideo() -> NuvioVideo? {
         // Skip entries without a usable season/episode (e.g. malformed extras).
         guard let season, let episodeNumber = episode ?? number else { return nil }
@@ -4849,6 +4987,35 @@ struct CinemetaVideo: Decodable {
         guard let raw = rating?.value.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
         if let numeric = Double(raw), numeric <= 0 { return nil }
         return raw
+    }
+}
+
+private struct DiscardedJSONValue: Decodable {
+    init(from decoder: Decoder) throws {
+        _ = try? decoder.singleValueContainer()
+    }
+}
+
+/// Decodes an integer that may arrive as an Int, an integral Double, or a numeric String.
+struct FlexibleInt: Decodable {
+    let value: Int
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let int = try? container.decode(Int.self) {
+            value = int
+        } else if let double = try? container.decode(Double.self),
+                  double.isFinite,
+                  double == double.rounded(),
+                  double >= Double(Int.min),
+                  double <= Double(Int.max) {
+            value = Int(double)
+        } else if let string = try? container.decode(String.self),
+                  let parsed = Int(string.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            value = parsed
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected integer")
+        }
     }
 }
 
@@ -5547,5 +5714,212 @@ enum SubtitleLookupResolver {
             animeAlternatives: [],
             pluginVideoID: pluginID
         )
+    }
+}
+
+/// Shared metadata/artwork enrichment resolver for Cloud files, synthetic
+/// library titles missing server posters, and Continue Watching repair passes.
+enum MetadataFallbackResolver {
+    static let defaultTimeoutSeconds: TimeInterval = 1.5
+
+    static func metahubFallbackPosterURL(for imdbID: String) -> String {
+        "https://images.metahub.space/poster/small/\(imdbID)/img"
+    }
+
+    static func ensurePosterIfIMDbPresent(_ meta: NuvioMeta) -> NuvioMeta {
+        if let existing = meta.posterUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return meta
+        }
+        guard let imdb = (meta.imdbId.flatMap(NuvioMeta.canonicalImdbID(from:))
+            ?? NuvioMeta.canonicalImdbID(from: meta.id)) else {
+            return meta
+        }
+        return meta.withPosterUrl(metahubFallbackPosterURL(for: imdb))
+    }
+
+    static func searchTargets(
+        title: String?,
+        year: Int?,
+        filename: String?,
+        extraTitles: [String] = [],
+        isSeries: Bool,
+        excludingRawID rawID: String
+    ) -> [(title: String, year: Int?, isSeries: Bool)] {
+        var combined: [(title: String, year: Int?, isSeries: Bool)] = []
+        var seen = Set<String>()
+
+        func appendFrom(_ targets: [(title: String, year: Int?, isSeries: Bool)]) {
+            for target in targets {
+                let clean = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty,
+                      clean.caseInsensitiveCompare(rawID) != .orderedSame,
+                      !SubtitleLookupResolver.isSyntheticPlaybackID(clean) else { continue }
+                let key = "\(target.isSeries)|\(clean.lowercased())|\(target.year ?? -1)"
+                if seen.insert(key).inserted {
+                    combined.append((clean, target.year, target.isSeries))
+                }
+            }
+        }
+
+        appendFrom(SubtitleLookupResolver.cleanTitleSearchTarget(
+            title: title,
+            year: year,
+            filename: filename,
+            isSeries: isSeries
+        ))
+        for extra in extraTitles {
+            appendFrom(SubtitleLookupResolver.cleanTitleSearchTarget(
+                title: extra,
+                year: year,
+                filename: nil,
+                isSeries: isSeries
+            ))
+        }
+        return combined
+    }
+
+    static func resolve(
+        id: String,
+        type: String,
+        baseMeta: NuvioMeta? = nil,
+        filename: String? = nil,
+        extraTitles: [String] = [],
+        timeoutSeconds: TimeInterval? = nil,
+        resolveTmdbToImdb: @escaping @Sendable (Int, String) async -> String? = { tmdbId, metaType in
+            await CinemetaCatalogRepository.resolveImdbFromTmdb(tmdbId: tmdbId, type: metaType)
+        },
+        resolveTitleToImdb: @escaping @Sendable (String, Int?, Bool) async -> String? = { title, year, isSeries in
+            await CinemetaCatalogRepository.resolveBestImdbFromCinemetaSearch(
+                title: title,
+                year: year,
+                isSeries: isSeries
+            )
+        },
+        fetchMetadata: @escaping @Sendable (String, String) async -> NuvioMeta? = { lookupID, lookupType in
+            try? await CinemetaCatalogRepository().getMetadata(id: lookupID, type: lookupType)
+        }
+    ) async -> NuvioMeta? {
+        guard !Task.isCancelled else { return nil }
+        if let timeoutSeconds, timeoutSeconds > 0 {
+            enum Outcome {
+                case completed(NuvioMeta?)
+                case timedOut
+            }
+            return await withTaskGroup(of: Outcome.self) { group in
+                group.addTask {
+                    let result = await resolveCore(
+                        id: id,
+                        type: type,
+                        baseMeta: baseMeta,
+                        filename: filename,
+                        extraTitles: extraTitles,
+                        resolveTmdbToImdb: resolveTmdbToImdb,
+                        resolveTitleToImdb: resolveTitleToImdb,
+                        fetchMetadata: fetchMetadata
+                    )
+                    return .completed(result)
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    return .timedOut
+                }
+                defer { group.cancelAll() }
+                while let first = await group.next() {
+                    switch first {
+                    case .completed(let resolved):
+                        return resolved
+                    case .timedOut:
+                        return nil
+                    }
+                }
+                return nil
+            }
+        }
+        return await resolveCore(
+            id: id,
+            type: type,
+            baseMeta: baseMeta,
+            filename: filename,
+            extraTitles: extraTitles,
+            resolveTmdbToImdb: resolveTmdbToImdb,
+            resolveTitleToImdb: resolveTitleToImdb,
+            fetchMetadata: fetchMetadata
+        )
+    }
+
+    private static func resolveCore(
+        id: String,
+        type: String,
+        baseMeta: NuvioMeta?,
+        filename: String?,
+        extraTitles: [String],
+        resolveTmdbToImdb: @escaping @Sendable (Int, String) async -> String?,
+        resolveTitleToImdb: @escaping @Sendable (String, Int?, Bool) async -> String?,
+        fetchMetadata: @escaping @Sendable (String, String) async -> NuvioMeta?
+    ) async -> NuvioMeta? {
+        guard !Task.isCancelled else { return nil }
+        let baseId = StreamsRepository.baseContentId(from: id)
+        let isSeries = baseMeta?.isSeries == true || NuvioMeta.isSeriesType(type)
+        let metaType = isSeries ? "series" : "movie"
+
+        if let directImdb = baseMeta?.imdbId.flatMap(NuvioMeta.canonicalImdbID(from:))
+            ?? NuvioMeta.canonicalImdbID(from: baseId) {
+            if let fetched = await fetchMetadata(directImdb, metaType) {
+                return ensurePosterIfIMDbPresent(fetched)
+            }
+            return baseMeta.map { ensurePosterIfIMDbPresent($0.withImdbId(directImdb)) }
+        }
+
+        let lowerBase = baseId.lowercased()
+        let tmdbNum: Int? = lowerBase.hasPrefix("tmdb:")
+            ? Int(baseId.dropFirst(5))
+            : baseMeta?.tmdbId
+        if let tmdbNum, tmdbNum > 0 {
+            if let imdb = await resolveTmdbToImdb(tmdbNum, metaType),
+               let canonicalImdb = NuvioMeta.canonicalImdbID(from: imdb) {
+                if let fetched = await fetchMetadata(canonicalImdb, metaType) {
+                    return ensurePosterIfIMDbPresent(fetched.withTmdbId(fetched.tmdbId ?? tmdbNum))
+                }
+                return ensurePosterIfIMDbPresent(
+                    (baseMeta ?? NuvioMeta(id: canonicalImdb, name: baseMeta?.name ?? canonicalImdb, type: metaType))
+                        .withImdbId(canonicalImdb)
+                        .withTmdbId(tmdbNum)
+                )
+            }
+            if let tmdbFetched = await fetchMetadata("tmdb:\(tmdbNum)", metaType) {
+                return ensurePosterIfIMDbPresent(tmdbFetched)
+            }
+        }
+
+        let targets = searchTargets(
+            title: baseMeta?.name,
+            year: baseMeta?.year,
+            filename: filename,
+            extraTitles: extraTitles,
+            isSeries: isSeries,
+            excludingRawID: baseId
+        )
+        for target in targets {
+            guard !Task.isCancelled else { break }
+            let targetType = target.isSeries ? "series" : "movie"
+            if let imdb = await resolveTitleToImdb(target.title, target.year, target.isSeries),
+               let canonicalImdb = NuvioMeta.canonicalImdbID(from: imdb) {
+                if let fetched = await fetchMetadata(canonicalImdb, targetType) {
+                    return ensurePosterIfIMDbPresent(fetched)
+                }
+                return NuvioMeta(
+                    id: canonicalImdb,
+                    name: target.title,
+                    posterUrl: metahubFallbackPosterURL(for: canonicalImdb),
+                    imdbId: canonicalImdb,
+                    tmdbId: nil,
+                    type: targetType,
+                    year: target.year
+                )
+            }
+        }
+
+        return nil
     }
 }

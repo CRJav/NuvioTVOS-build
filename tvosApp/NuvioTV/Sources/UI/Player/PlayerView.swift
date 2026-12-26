@@ -32,8 +32,6 @@ struct PlayerView: View {
     let externalSubtitles: [NuvioSubtitle]
     let resumeFrom: Double?
     var isActionPlaybackSession: Bool = false
-    /// 2.4 T10: no progress, watched or Trakt for this session (a Dispatcharr recording); default false.
-    var isUntrackedPlayback: Bool = false
     var playbackOrigin: PlaybackOrigin = .main
     var bingeGroup: String? = nil
     var addonName: String? = nil
@@ -100,7 +98,6 @@ struct PlayerView: View {
         externalSubtitles: [NuvioSubtitle],
         resumeFrom: Double?,
         isActionPlaybackSession: Bool = false,
-        isUntrackedPlayback: Bool = false,
         playbackOrigin: PlaybackOrigin = .main,
         bingeGroup: String? = nil,
         addonName: String? = nil,
@@ -154,7 +151,6 @@ struct PlayerView: View {
         self.externalSubtitles = externalSubtitles
         self.resumeFrom = resumeFrom
         self.isActionPlaybackSession = isActionPlaybackSession
-        self.isUntrackedPlayback = isUntrackedPlayback
         self.playbackOrigin = playbackOrigin
         self.bingeGroup = bingeGroup
         self.addonName = addonName
@@ -303,7 +299,24 @@ struct PlayerView: View {
     func focusRemoteInput() {
         guard !viewModel.postPlayState.isVisible, viewModel.currentErrorDiagnostic == nil else { return }
         DispatchQueue.main.async {
-            guard viewModel.currentErrorDiagnostic == nil else { return }
+            guard !viewModel.postPlayState.isVisible, viewModel.currentErrorDiagnostic == nil else { return }
+            if !viewModel.showControls,
+               !viewModel.showSettingsPanel,
+               !viewModel.showScenePanel,
+               !viewModel.isSceneDetailVisible,
+               viewModel.sidePanel == nil,
+               !viewModel.showPauseOverlay,
+               !viewModel.isScrubbing,
+               !viewModel.isHoldingSeek {
+                if viewModel.showNextEpisodeCard {
+                    focusNextEpisode()
+                    return
+                }
+                if viewModel.showSkipSegmentCard {
+                    focusSkipSegment()
+                    return
+                }
+            }
             // The gesture layer holds the remote: the sink stays out of its way.
             guard !isGestureCaptureActive else { return }
             remoteInputFocused = true
@@ -351,8 +364,7 @@ struct PlayerView: View {
                   viewModel.sidePanel == nil,
                   !viewModel.isScrubbing,
                   !viewModel.isHoldingSeek,
-                  viewModel.currentErrorDiagnostic == nil,
-                  !isWakingFromBackground else { return }
+                  viewModel.currentErrorDiagnostic == nil else { return }
             skipSegmentFocused = true
         }
     }

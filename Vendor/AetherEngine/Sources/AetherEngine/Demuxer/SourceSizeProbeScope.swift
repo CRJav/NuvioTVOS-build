@@ -39,13 +39,11 @@ final class SourceSizeProbeScope: @unchecked Sendable {
         return !stopped && remaining > 0
     }
 
-    /// `beforeResume` runs under the scope's lock right before `task.resume()`, only when the task is accepted.
-    func resume(_ task: URLSessionTask, beforeResume: () -> Void = {}) -> Bool {
+    func resume(_ task: URLSessionTask) -> Bool {
         condition.lock()
         defer { condition.unlock() }
         guard !stopped, remaining > 0 else { return false }
         tasks[ObjectIdentifier(task)] = task
-        beforeResume() // 2.4 T36 (R8-3)
         task.resume()
         return true
     }

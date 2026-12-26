@@ -36,7 +36,6 @@ final class RemoteLibraryStoreTests: XCTestCase {
 
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(testProfileA)")
         UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(testProfileB)")
-        ProviderKeyTestProfile.removeTraktLogins(for: [testProfileA, testProfileB])
         super.tearDown()
     }
 

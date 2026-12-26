@@ -24,14 +24,13 @@ struct PlayerGestureCapture: UIViewRepresentable {
 
     func makeUIView(context: Context) -> GestureCaptureView {
         let view = GestureCaptureView()
-        // Stands down under the glass Live TV reminder prompt (2.2.1 T11).
-        view.configure(self, isActive: isActive && !context.environment.liveTVGlassReminderPromptUp)
+        view.configure(self)
         setPadObserver { [weak view] x, y in view?.padMoved(x: x, y: y) }
         return view
     }
 
     func updateUIView(_ uiView: GestureCaptureView, context: Context) {
-        uiView.configure(self, isActive: isActive && !context.environment.liveTVGlassReminderPromptUp)
+        uiView.configure(self)
     }
 
     static func dismantleUIView(_ uiView: GestureCaptureView, coordinator: ()) {
@@ -56,7 +55,7 @@ final class GestureCaptureView: UIView {
 
     override var canBecomeFocused: Bool { isActive }
 
-    fileprivate func configure(_ capture: PlayerGestureCapture, isActive active: Bool) {
+    fileprivate func configure(_ capture: PlayerGestureCapture) {
         recognizer.waitsForDouble = capture.waitsForDouble
         if recognizer.tuning != capture.tuning {
             recognizer.tuning = capture.tuning
@@ -70,7 +69,7 @@ final class GestureCaptureView: UIView {
         onInput = capture.onInput
         onTouchSummary = capture.onTouchSummary
         detachPadObserver = capture.setPadObserver
-        setActive(active)
+        setActive(capture.isActive)
     }
 
     private func setActive(_ active: Bool) {

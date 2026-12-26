@@ -134,6 +134,7 @@ struct RemoteSeekPressCatcher: UIViewRepresentable {
     let onBeginForward: () -> Void
     let onEnd: () -> Void
     var canRevealControls: () -> Bool = { false }
+    var onWillReceiveUpPress: () -> Void = {}
     var canHandleUp: () -> Bool = { false }
     var onTapUp: () -> Void = {}
     var canHandleDown: () -> Bool = { false }
@@ -141,39 +142,36 @@ struct RemoteSeekPressCatcher: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SeekPressHostView {
         let view = SeekPressHostView()
-        let promptUp = context.environment.liveTVGlassReminderPromptUp
         view.configure(
-            // Stands down under the glass Live TV reminder prompt (2.2.1 T11).
-            isActive: isActive && !promptUp,
+            isActive: isActive,
             onTapBackward: onTapBackward,
             onTapForward: onTapForward,
             onBeginBackward: onBeginBackward,
             onBeginForward: onBeginForward,
             onEnd: onEnd,
-            // Its window-level Up/Down taps ignore isActive: they also stand down under the prompt (2.2.1 T11).
-            canRevealControls: { !promptUp && canRevealControls() },
-            canHandleUp: { !promptUp && canHandleUp() },
+            canRevealControls: canRevealControls,
+            onWillReceiveUpPress: onWillReceiveUpPress,
+            canHandleUp: canHandleUp,
             onTapUp: onTapUp,
-            canHandleDown: { !promptUp && canHandleDown() },
+            canHandleDown: canHandleDown,
             onTapDown: onTapDown
         )
         return view
     }
 
     func updateUIView(_ uiView: SeekPressHostView, context: Context) {
-        let promptUp = context.environment.liveTVGlassReminderPromptUp
         uiView.configure(
-            isActive: isActive && !promptUp,
+            isActive: isActive,
             onTapBackward: onTapBackward,
             onTapForward: onTapForward,
             onBeginBackward: onBeginBackward,
             onBeginForward: onBeginForward,
             onEnd: onEnd,
-            // Its window-level Up/Down taps ignore isActive: they also stand down under the prompt (2.2.1 T11).
-            canRevealControls: { !promptUp && canRevealControls() },
-            canHandleUp: { !promptUp && canHandleUp() },
+            canRevealControls: canRevealControls,
+            onWillReceiveUpPress: onWillReceiveUpPress,
+            canHandleUp: canHandleUp,
             onTapUp: onTapUp,
-            canHandleDown: { !promptUp && canHandleDown() },
+            canHandleDown: canHandleDown,
             onTapDown: onTapDown
         )
     }
@@ -195,6 +193,7 @@ final class SeekPressHostView: UIView, UIGestureRecognizerDelegate {
     private var onBeginForward: () -> Void = {}
     private var onEnd: () -> Void = {}
     private var canRevealControls: () -> Bool = { false }
+    private var onWillReceiveUpPress: () -> Void = {}
     private var canHandleUp: () -> Bool = { false }
     private var onTapUp: () -> Void = {}
     private var canHandleDown: () -> Bool = { false }
@@ -218,6 +217,7 @@ final class SeekPressHostView: UIView, UIGestureRecognizerDelegate {
         onBeginForward: @escaping () -> Void,
         onEnd: @escaping () -> Void,
         canRevealControls: @escaping () -> Bool,
+        onWillReceiveUpPress: @escaping () -> Void = {},
         canHandleUp: @escaping () -> Bool = { false },
         onTapUp: @escaping () -> Void,
         canHandleDown: @escaping () -> Bool = { false },
@@ -230,6 +230,7 @@ final class SeekPressHostView: UIView, UIGestureRecognizerDelegate {
         self.onBeginForward = onBeginForward
         self.onEnd = onEnd
         self.canRevealControls = canRevealControls
+        self.onWillReceiveUpPress = onWillReceiveUpPress
         self.canHandleUp = canHandleUp
         self.onTapUp = onTapUp
         self.canHandleDown = canHandleDown
@@ -423,6 +424,7 @@ final class SeekPressHostView: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
         if gestureRecognizer === upTapRecognizer {
+            onWillReceiveUpPress()
             return shouldHandleUpPress()
         }
         if gestureRecognizer === downTapRecognizer {

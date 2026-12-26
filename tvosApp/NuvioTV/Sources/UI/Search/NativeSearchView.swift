@@ -243,6 +243,7 @@ private enum NativeSearchGridMetrics {
 struct NativeSearchView: View {
     @StateObject private var viewModel: SearchViewModel
     let showDiscover: Bool
+    let discoverInSidebar: Bool
     var forcedLayoutMode: TVOSKeyboardLayoutMode? = nil
     let isFullScreenOverlayPresented: Bool
     let detailsDidDisappearGeneration: UInt
@@ -251,16 +252,7 @@ struct NativeSearchView: View {
     var onLongPress: ((NuvioMeta) -> Void)? = nil
 
     @AppStorage("nuvio.keyboard.detectedLayout") private var detectedKeyboardMode: TVOSKeyboardLayoutMode = .linear
-    @AppStorage(SettingsKey.useTopNavigation) private var storedUseTopNavigation = false
-    @AppStorage(SettingsKey.streamingHome) private var streamingHome = false
-    @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
-    /// Streaming Home forces the top bar on; the stored value is never written.
-    private var useTopNavigation: Bool {
-        StreamingHome.effectiveTopNavigation(
-            stored: storedUseTopNavigation,
-            active: StreamingHome.isActive(enabled: streamingHome, homeLayout: homeLayout)
-        )
-    }
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
     @Environment(\.cardAppearance) private var cardAppearance
 
     @FocusState private var focusedResultID: String?
@@ -307,6 +299,7 @@ struct NativeSearchView: View {
     init(
         viewModel: SearchViewModel,
         showDiscover: Bool = true,
+        discoverInSidebar: Bool = false,
         forcedLayoutMode: TVOSKeyboardLayoutMode? = nil,
         isFullScreenOverlayPresented: Bool = false,
         detailsDidDisappearGeneration: UInt = 0,
@@ -316,6 +309,7 @@ struct NativeSearchView: View {
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.showDiscover = showDiscover
+        self.discoverInSidebar = discoverInSidebar
         self.forcedLayoutMode = forcedLayoutMode
         self.isFullScreenOverlayPresented = isFullScreenOverlayPresented
         self.detailsDidDisappearGeneration = detailsDidDisappearGeneration
@@ -409,6 +403,10 @@ struct NativeSearchView: View {
                 retryOverlayRestoreAfterReturn()
             } else if wasPresented {
                 clearOverlayRestoreLeftPressState()
+                if isActive {
+                    overlayRestoreReturnGeneration &+= 1
+                    retryOverlayRestoreAfterReturn()
+                }
             }
         }
         .onChange(of: detailsDidDisappearGeneration) { _, _ in
@@ -465,6 +463,13 @@ struct NativeSearchView: View {
                                       !discoverOverlayTransitionActive else { return }
                                 showKeyboard()
                             },
+                            isKeyboardCollapsed: !searchPresented,
+                            onOpenKeyboard: {
+                                showKeyboard()
+                            },
+                            isFullScreenOverlayPresented: isFullScreenOverlayPresented,
+                            detailsDidDisappearGeneration: detailsDidDisappearGeneration,
+                            isActive: isActive,
                             parentTransitionActive: $discoverOverlayTransitionActive
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -472,10 +477,15 @@ struct NativeSearchView: View {
                         centeredState {
                             messageState(
                                 icon: "rectangle.grid.2x2",
-                                title: L10n.string(
-                                    "search_start_subtitle_no_discover",
-                                    fallback: "Discover is disabled. Enter at least 2 characters"
-                                )
+                                title: discoverInSidebar
+                                    ? L10n.string(
+                                        "search_start_subtitle",
+                                        fallback: "Enter at least 2 characters"
+                                    )
+                                    : L10n.string(
+                                        "search_start_subtitle_no_discover",
+                                        fallback: "Discover is disabled. Enter at least 2 characters"
+                                    )
                             )
                         }
                     }
@@ -552,6 +562,9 @@ struct NativeSearchView: View {
                             onFocusExit: {
                                 transferFocusToGridKeyboard()
                             },
+                            isFullScreenOverlayPresented: isFullScreenOverlayPresented,
+                            detailsDidDisappearGeneration: detailsDidDisappearGeneration,
+                            isActive: isActive,
                             parentTransitionActive: $discoverOverlayTransitionActive
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -559,10 +572,15 @@ struct NativeSearchView: View {
                         centeredState {
                             messageState(
                                 icon: "rectangle.grid.2x2",
-                                title: L10n.string(
-                                    "search_start_subtitle_no_discover",
-                                    fallback: "Discover is disabled. Enter at least 2 characters"
-                                )
+                                title: discoverInSidebar
+                                    ? L10n.string(
+                                        "search_start_subtitle",
+                                        fallback: "Enter at least 2 characters"
+                                    )
+                                    : L10n.string(
+                                        "search_start_subtitle_no_discover",
+                                        fallback: "Discover is disabled. Enter at least 2 characters"
+                                    )
                             )
                         }
                     }
@@ -685,6 +703,13 @@ struct NativeSearchView: View {
             suppressOverlayDismissalExit = false
             return
         }
+        if effectiveLayoutMode == .linear,
+           !searchPresented,
+           visibleResults.isEmpty || focusedResultID == visibleResults.first?.id {
+            transferFirstRowFocusToKeyboard()
+            clearRecentFocused = false
+            return
+        }
         returnToResultsTop()
         clearRecentFocused = false
     }
@@ -697,7 +722,8 @@ struct NativeSearchView: View {
         if effectiveLayoutMode == .linear {
             searchPresented = false
         }
-        for delay in [0.12, 0.45] {
+        focusedResultID = target
+        for delay in [0.06, 0.18, 0.35] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if overlayRestoreGeneration == generation, overlayRestoreResultID == target {
                     focusedResultID = target
@@ -706,6 +732,9 @@ struct NativeSearchView: View {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             if overlayRestoreGeneration == generation, overlayRestoreResultID == target {
+                if focusedResultID != target {
+                    focusedResultID = target
+                }
                 overlayRestoreResultID = nil
             }
         }
@@ -997,7 +1026,7 @@ struct NativeSearchView: View {
                     .frame(height: 1)
                     .id("native-search-results-top")
 
-                LazyVGrid(columns: cols, alignment: .leading, spacing: NativeSearchGridMetrics.linearPosterGap) {
+                LazyVGrid(columns: cols, alignment: .center, spacing: NativeSearchGridMetrics.linearPosterGap) {
                     ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, item in
                         PosterGridCard(
                             meta: item,
@@ -1065,6 +1094,9 @@ struct NativeSearchView: View {
                             .onAppear { updateNativeGridColumnCount(for: geometry.size.width) }
                             .onChange(of: geometry.size.width) { _, width in
                                 updateNativeGridColumnCount(for: width)
+                            }
+                            .onChange(of: cardSizeScale) { _, _ in
+                                updateNativeGridColumnCount(for: geometry.size.width)
                             }
                     }
                 }
@@ -1273,46 +1305,85 @@ struct NativeSearchKeyboardHost: View {
     var topPadding: CGFloat = 56
     /// Defaults to a compact height until the detector measures the native key plane.
     var expandedHeight: CGFloat = 220
-    var collapsedHeight: CGFloat = 110
+    var collapsedHeight: CGFloat = 96
     var onSubmit: (() -> Void)? = nil
 
+    static func collapsedBarContent(text: String, prompt: String) -> (displayText: String, isPlaceholder: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed.isEmpty ? prompt : text, trimmed.isEmpty)
+    }
+
+    var bodyHeight: CGFloat {
+        isPresented ? (expandedHeight + topPadding) : (collapsedHeight + topPadding)
+    }
+
     var body: some View {
-        NavigationStack {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .searchable(text: $text, prompt: prompt)
-                .onSubmit(of: .search) {
-                    onSubmit?()
-                }
-                #if os(tvOS)
-                .toolbar(.hidden, for: .navigationBar)
-                #endif
+        ZStack(alignment: .topLeading) {
+            NavigationStack {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .searchable(text: $text, prompt: prompt)
+                    .onSubmit(of: .search) {
+                        onSubmit?()
+                    }
+                    #if os(tvOS)
+                    .toolbar(.hidden, for: .navigationBar)
+                    #endif
+            }
+            .padding(.top, topPadding)
+            .opacity(isPresented ? 1 : 0)
+            .allowsHitTesting(isPresented)
+            .accessibilityHidden(!isPresented)
+
+            if !isPresented {
+                collapsedSearchBar
+                    .padding(.top, topPadding)
+                    .padding(.horizontal, NativeSearchGridMetrics.pageInset)
+                    .transition(.opacity)
+            }
         }
-        .padding(.top, topPadding)
         .frame(maxWidth: .infinity, alignment: .top)
         .frame(
-            height: isPresented ? (expandedHeight + topPadding) : (collapsedHeight + topPadding),
+            height: bodyHeight,
             alignment: .top
         )
+        // Clip vertically to collapse the keyboard without slicing focused edge keys
+        // (globe / backspace) that scale slightly past the horizontal safe area.
+        .padding(.horizontal, 80)
         .clipped()
+        .padding(.horizontal, -80)
         .disabled(isDisabled)
         .animation(.easeInOut(duration: 0.22), value: isPresented)
+    }
+
+    private var collapsedSearchBar: some View {
+        let content = Self.collapsedBarContent(text: text, prompt: prompt)
+        return HStack(spacing: 18) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundColor(.white.opacity(0.7))
+
+            Text(content.displayText)
+                .font(.system(size: 30, weight: .regular))
+                .foregroundColor(content.isPlaceholder ? .white.opacity(0.45) : .white)
+                .lineLimit(1)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 34)
+        .frame(height: 72)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(GlassCapsule(focused: false))
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(content.displayText)
     }
 }
 
 /// Dedicated `.searchable` host for tvOS Grid keyboard (multi-row vertical layout).
 /// Fixed width on the left with full vertical height to show all rows (a-f, g-l, m-r, s-x, y-z, space/clear).
 struct NativeSearchGridKeyboardHost: View {
-    @AppStorage(SettingsKey.useTopNavigation) private var storedUseTopNavigation = false
-    @AppStorage(SettingsKey.streamingHome) private var streamingHome = false
-    @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
-    /// Streaming Home forces the top bar on; the stored value is never written.
-    private var useTopNavigation: Bool {
-        StreamingHome.effectiveTopNavigation(
-            stored: storedUseTopNavigation,
-            active: StreamingHome.isActive(enabled: streamingHome, homeLayout: homeLayout)
-        )
-    }
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
     @Binding var text: String
     let prompt: String
     let isDisabled: Bool

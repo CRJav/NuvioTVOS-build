@@ -527,6 +527,10 @@ COMMON_FLAGS=(
     # it explicitly. The .metal kernel compiles at build time via
     # --metalcc / --metallib, overridden per slice in build_one.
     --enable-filter=bwdif_videotoolbox --enable-filter=yadif_videotoolbox --enable-filter=hwupload
+    # bwdecomb_videotoolbox (patch_ffmpeg_bwdecomb_videotoolbox, AetherEngine #1230) is an opt-in
+    # replacement for bwdif_videotoolbox that weaves blocks whose fields belong to one picture.
+    # It links bwdif_videotoolbox's metallib, so it needs that filter's patches.
+    --enable-filter=bwdecomb_videotoolbox
     --enable-metal
     --enable-videotoolbox --enable-audiotoolbox
     --enable-libdav1d
@@ -716,6 +720,12 @@ COMMON_FLAGS=(
     --enable-parser=mpegaudio --enable-parser=mpeg4video
     --enable-parser=mpegvideo --enable-parser=opus --enable-parser=vorbis
     --enable-parser=vp8 --enable-parser=vp9 --enable-parser=av1
+    # rmdec requests timestamp parsing for RealVideo. Without rv34, B pictures
+    # can carry the following reference picture's time plus 1-3 ms. Matroska
+    # RV30/RV40 goes through it too (PARSE_HEADERS still takes parser->pts);
+    # the slice clock is in ms, so only the default 1 ms TimestampScale is exact,
+    # same as stock FFmpeg.
+    --enable-parser=rv34
     # dca parser coalesces a DTS core frame and the following DTS-HD extension
     # substream (EXSS) into one packet. Without it, the MPEG-TS demuxer hands the
     # decoder the core (0x7FFE8001) and the EXSS (0x64582025) as SEPARATE packets,
@@ -751,6 +761,10 @@ COMMON_FLAGS=(
     # libavformat's hlsenc.c verbatim, byte-identical to
     # `ffmpeg -f hls -hls_segment_type fmp4`.
     --enable-muxer=mp4 --enable-muxer=mov --enable-muxer=hls
+    # spdif wraps AC-3, E-AC-3, DTS (core and DTS-HD) and TrueHD (as Dolby MAT)
+    # into IEC 61937 bursts, so AetherEngine can hand an HDMI receiver the
+    # undecoded stream disguised as two-channel PCM (bitstream passthrough).
+    --enable-muxer=spdif
     # FLAC encoder kept for stereo / lossless paths and CLI tools.
     --enable-encoder=flac
     # EAC3 encoder for the multichannel bridge. AVPlayer decodes FLAC
@@ -1352,6 +1366,23 @@ patch_ffmpeg_eac3_dec3() {
     #    objects in the dependent frame it is 0 there, so the box lost the extension.
     #    It is now taken from every substream of the access unit and kept at its
     #    maximum, like data_rate. Proposed upstream as FFmpeg PR 24963.
+    # 3. With that, the parser's reading of the extension shows up in the box. A
+    #    one-byte addbsi (addbsil 0) with its low bit set made the parser read the
+    #    next eight bits as the index, although they belong to the following field,
+    #    so the box claimed objects that are not there. TS 103 420 needs a second
+    #    addbsi byte for the index, so the flag only counts when that byte exists.
+    #    Part of the same upstream PR. Parts 2 and 3 apply independently.
+    local P="${FFMPEG_SRC}/libavcodec/ac3_parser.c"
+    if ! grep -q "needs a second addbsi byte" "${P}"; then
+        echo "→ Patching FFmpeg: the JOC flag needs a second addbsi byte (FFmpeg PR 24963)"
+        perl -0777 -pi -e '
+s#\Q                hdr->eac3_extension_type_a = get_bits1(gbc);\E\n#                /* the complexity index needs a second addbsi byte */\n                hdr->eac3_extension_type_a = get_bits1(gbc) && addbsil >= 1;\n#;
+' "${P}"
+        if ! grep -q "get_bits1(gbc) && addbsil >= 1;" "${P}"; then
+            echo "ERROR: addbsi length guard did not apply (upstream source changed?)"
+            exit 1
+        fi
+    fi
     local F="${FFMPEG_SRC}/libavformat/movenc.c"
     if grep -q "carried by a dependent substream" "${F}"; then
         return
@@ -1549,6 +1580,63 @@ patch_ffmpeg_bwdif_videotoolbox() {
     }
 }
 
+patch_ffmpeg_bwdif_videotoolbox_speed() {
+    # AetherEngine #1193, on top of patch_ffmpeg_bwdif_videotoolbox. The kernel reads its sources
+    # through integer views (R8Uint to RG16Uint) instead of unorm ones, and luma runs a one-lane
+    # kernel instead of a two-lane one whose second lane was thrown away. The math is unchanged,
+    # so the output still equals CPU bwdif frame for frame. GPU time per 1080i NV12 field went
+    # from 0.38 to 0.17 ms on an M1 Max. Waits for FFmpeg PR 26276 before it goes upstream. It is a
+    # diff on top of bwdif-videotoolbox.patch: when that patch goes, rebase this one onto upstream.
+    local P="${SCRIPT_DIR}/patches/bwdif-videotoolbox-speed.patch"
+    if grep -q "deint_uv" "${FFMPEG_SRC}/libavfilter/metal/vf_bwdif_videotoolbox.metal"; then
+        return
+    fi
+    echo "→ Patching FFmpeg: bwdif_videotoolbox integer reads, one lane for luma (AetherEngine #1193)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: bwdif_videotoolbox speed patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
+patch_ffmpeg_bwdif_videotoolbox_luma_pairs() {
+    # AetherEngine #1193 round two, on top of patch_ffmpeg_bwdif_videotoolbox_speed. Every bwdif
+    # tap is in the sample's own column, so a one-channel plane of even width is read and written
+    # through two-channel views at half width and runs two samples per thread; luma was bound by
+    # its texture loads. deint_uv_8 and deint_uv_10 fix the NV12 and P010 layouts at compile time.
+    # Output unchanged; GPU time per 1080i NV12 field 0.189 to 0.131 ms on an M1 Max. Goes upstream
+    # together with the speed patch once FFmpeg PR 26276 is merged.
+    local P="${SCRIPT_DIR}/patches/bwdif-videotoolbox-luma-pairs.patch"
+    if grep -q "deint_uv_8" "${FFMPEG_SRC}/libavfilter/metal/vf_bwdif_videotoolbox.metal"; then
+        return
+    fi
+    echo "→ Patching FFmpeg: bwdif_videotoolbox two luma samples per thread (AetherEngine #1193)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: bwdif_videotoolbox luma pairs patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
+patch_ffmpeg_bwdecomb_videotoolbox() {
+    # AetherEngine #1230, on top of patch_ffmpeg_bwdif_videotoolbox_luma_pairs. Adds bwdecomb and
+    # bwdecomb_videotoolbox, which are bwdif plus a per-block check that weaves a block's own two
+    # fields back together where they come from one picture (30p shows and progressive series sent
+    # as fields, film with offset field pairs). Every other block keeps bwdif's output. The GPU
+    # filter includes bwdif_videotoolbox's shader for its interpolation, and with psf=0 looks up
+    # that filter's deint / deint_uv(_8/_10) kernels by name; it also carries a copy of bwdif's deintParams
+    # struct. A change to either in the bwdif patches has to be made here too, and only the
+    # equality check in Tests/bwdecomb-videotoolbox/ catches the host-side half.
+    # The kernels sum with simd_sum, so the filter runs only on Apple7 (A14+) and Mac2 GPUs.
+    local P="${SCRIPT_DIR}/patches/bwdecomb-videotoolbox.patch"
+    if [[ -f "${FFMPEG_SRC}/libavfilter/vf_bwdecomb_videotoolbox.m" ]]; then
+        return
+    fi
+    echo "→ Patching FFmpeg: bwdecomb_videotoolbox, bwdif that weaves fields from one picture (AetherEngine #1230)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: bwdecomb_videotoolbox patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
 patch_ffmpeg_vc1_frame_threads() {
     # AetherEngine #1107. Upstream decodes VC-1 and WMV3 on one thread whatever the caller asks
     # for, because neither decoder declares a threading capability, so the engine's software path
@@ -1591,6 +1679,57 @@ patch_ffmpeg_ivtc_videotoolbox() {
     }
 }
 
+patch_ffmpeg_ivtc_videotoolbox_speed() {
+    # AetherEngine #1243, on top of patch_ffmpeg_ivtc_videotoolbox. Same output from
+    # fieldmatch_videotoolbox and decimate_videotoolbox in less time. match_sums and decimate's
+    # block_diff add their sums per threadgroup instead of per thread, comb_count builds and counts
+    # the comb mask in threadgroup memory (comb_mask is gone), the other kernels run in whole 32x8
+    # groups, and the weave for the match made one cycle back is encoded with the measuring pass and
+    # used when the decision agrees. Every sum stays an integer, so every match, combed flag and drop
+    # is unchanged (Tests/ivtc-videotoolbox). It is a diff on top of ivtc-videotoolbox.patch.
+    local P="${SCRIPT_DIR}/patches/ivtc-videotoolbox-speed.patch"
+    if ! grep -q "comb_mask" "${FFMPEG_SRC}/libavfilter/metal/vf_fieldmatch_videotoolbox.metal"; then
+        return
+    fi
+    echo "→ Patching FFmpeg: fieldmatch/decimate_videotoolbox group sums, weave in the measuring pass (AetherEngine #1243)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: ivtc_videotoolbox speed patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
+patch_ffmpeg_ac3dsp_aarch64_lgpl() {
+    # FFmpegBuild #16. libavcodec/aarch64/ac3dsp_init_aarch64.c and ac3dsp_neon.S came with a
+    # GPL header by mistake, and upstream builds them into every aarch64 libavcodec with AC-3 in
+    # it. Their author relicensed both to LGPL-2.1-or-later on master (6fa44faf5d, 2026-12-11,
+    # FFmpeg issue 26797), after n9.1 was tagged. The patch is that commit, a header change only.
+    # 4.1.1 left both files out instead, which cost the AC-3 and E-AC-3 encoders their NEON code.
+    # Drop it once the pinned tag carries the change.
+    local F="${FFMPEG_SRC}/libavcodec/aarch64/ac3dsp_neon.S"
+    local P="${SCRIPT_DIR}/patches/ac3dsp-aarch64-lgpl-header.patch"
+    grep -q "GNU Lesser General Public" "${F}" && return
+    echo "→ Patching FFmpeg: aarch64 ac3dsp under its LGPL header, as upstream relicensed it (FFmpegBuild #16)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: ac3dsp aarch64 header patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
+patch_ffmpeg_crc_aarch64_lgpl() {
+    # FFmpegBuild #16. libavutil/aarch64/crc.S came with a GPL header by mistake; FFmpeg relicensed
+    # it to LGPL-2.1-or-later with both authors' consent on 2026-12-07 (master 2f2d6f21eb,
+    # release/9.1 f808c539ae, PR 26672 / 26683), after n9.1 was tagged. The patch is that commit,
+    # a header change only. Drop it once the pinned tag carries the change.
+    local F="${FFMPEG_SRC}/libavutil/aarch64/crc.S"
+    local P="${SCRIPT_DIR}/patches/crc-aarch64-lgpl-header.patch"
+    grep -q "GNU Lesser General Public" "${F}" && return
+    echo "→ Patching FFmpeg: crc.S under its LGPL header, as upstream relicensed it (FFmpegBuild #16)"
+    git -C "${FFMPEG_SRC}" apply "${P}" || {
+        echo "ERROR: crc.S header patch did not apply (upstream source changed?)"
+        exit 1
+    }
+}
+
 echo "╔══════════════════════════════════════╗"
 echo "║  FFmpegBuild: FFmpeg + dav1d (AV1)  ║"
 echo "║  VideoToolbox HW + Metal ready      ║"
@@ -1612,8 +1751,14 @@ patch_ffmpeg_matroska_byte_seek_done
 patch_ffmpeg_mpegts_dovi_descriptor
 patch_ffmpeg_mov_lazy_frag_index
 patch_ffmpeg_bwdif_videotoolbox
+patch_ffmpeg_bwdif_videotoolbox_speed
+patch_ffmpeg_bwdif_videotoolbox_luma_pairs
+patch_ffmpeg_bwdecomb_videotoolbox
 patch_ffmpeg_vc1_frame_threads
 patch_ffmpeg_ivtc_videotoolbox
+patch_ffmpeg_ivtc_videotoolbox_speed
+patch_ffmpeg_ac3dsp_aarch64_lgpl
+patch_ffmpeg_crc_aarch64_lgpl
 ffmpeg_patch_stamp > "${FFMPEG_PATCH_STAMP}"
 fetch_dav1d
 fetch_zimg

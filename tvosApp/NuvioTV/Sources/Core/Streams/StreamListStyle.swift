@@ -172,12 +172,14 @@ struct StreamListStyle: Equatable {
     var hideFileSize = false
     /// Remove add-on names from displayed stream names and cards.
     var hideAddonName = false
-    /// Remove the stream title from stream cards when details exist.
+    /// Remove the stream title from stream cards when details or badges exist.
     var hideTitle = false
     /// Remove file names and description details from stream cards.
     var hideDescription = false
     /// Draw SF Symbols in place of the emoji add-ons use as line markers.
     var symbolIcons = false
+    /// The add-on filters show how many streams each add-on returned, e.g. "Torrentio (393)".
+    var showFilterCounts = true
 
     init() {}
 
@@ -194,6 +196,7 @@ struct StreamListStyle: Equatable {
         hideTitle: Bool = false,
         hideDescription: Bool = false,
         symbolIcons: Bool = false,
+        showFilterCounts: Bool = true,
         titleSize: String = TitleSize.standard.rawValue,
         titleWeight: String = TitleWeight.standard.rawValue,
         detailSize: String = Step.standard.rawValue,
@@ -215,6 +218,7 @@ struct StreamListStyle: Equatable {
         self.hideTitle = hideTitle
         self.hideDescription = hideDescription
         self.symbolIcons = symbolIcons
+        self.showFilterCounts = showFilterCounts
         self.titleSize = TitleSize(rawValue: titleSize) ?? .standard
         self.titleWeight = TitleWeight(rawValue: titleWeight) ?? .standard
         self.detailSize = Step(rawValue: detailSize) ?? .standard
@@ -248,6 +252,7 @@ struct StreamListStyle: Equatable {
             hideTitle: bool(SettingsKey.streamListHideTitle, false),
             hideDescription: bool(SettingsKey.streamListHideDescription, false),
             symbolIcons: bool(SettingsKey.streamListSymbolIcons, false),
+            showFilterCounts: bool(SettingsKey.streamListFilterCounts, true),
             titleSize: string(SettingsKey.streamListTitleSize),
             titleWeight: string(SettingsKey.streamListTitleWeight),
             detailSize: string(SettingsKey.streamListDetailSize),
@@ -376,7 +381,10 @@ struct StreamListStyle: Equatable {
             }
     }
 
-    func resolvedCardText(for stream: NuvioStream) -> ResolvedCardText {
+    func resolvedCardText(
+        for stream: NuvioStream,
+        hasOtherContent: Bool = false
+    ) -> ResolvedCardText {
         let descriptionText: String?
         if hideDescription {
             descriptionText = nil
@@ -401,7 +409,7 @@ struct StreamListStyle: Equatable {
         let primaryName: String?
         if let first = lines.first {
             primaryName = first
-        } else if descriptionText == nil {
+        } else if descriptionText == nil && !hasOtherContent {
             primaryName = "Stream"
         } else {
             primaryName = nil
@@ -543,6 +551,18 @@ struct StreamListStyle: Equatable {
     var summary: String {
         var parts = ["Text \(Self.textScaleLabel(textScale))", "\(cardSize.label) cards", "\(width.label) width"]
         if height != .standard { parts.append("\(height.label) height") }
+        return parts.joined(separator: " · ")
+    }
+
+    var localizedSummary: String {
+        var parts = [
+            L10n.format("tvos_settings_stream_list_summary_text", fallback: "Text %@", Self.textScaleLabel(textScale)),
+            L10n.format("tvos_settings_stream_list_summary_cards", fallback: "%@ cards", L10n.optionLabel(cardSize.label)),
+            L10n.format("tvos_settings_stream_list_summary_width", fallback: "%@ width", L10n.optionLabel(width.label))
+        ]
+        if height != .standard {
+            parts.append(L10n.format("tvos_settings_stream_list_summary_height", fallback: "%@ height", L10n.optionLabel(height.label)))
+        }
         return parts.joined(separator: " · ")
     }
 }

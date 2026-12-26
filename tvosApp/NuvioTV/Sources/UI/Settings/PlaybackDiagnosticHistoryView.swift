@@ -2,29 +2,13 @@
 import SwiftUI
 import UIKit
 
-/// 2.4 T64: when Export is enabled (factored out of the private model's `hasExportableDiagnostics`, so tests reach it).
-enum PlaybackDiagnosticExportRule {
-    static func hasExportable(
-        hasTimelineSessions: Bool,
-        hasPlaybackSnapshot: Bool,
-        httpErrorCount: Int,
-        logCount: Int,
-        liveTraceCount: Int
-    ) -> Bool {
-        hasTimelineSessions || hasPlaybackSnapshot || httpErrorCount > 0 || logCount > 0 || liveTraceCount > 0
-    }
-}
-
 @MainActor
 private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     @Published private(set) var snapshot: PlaybackDiagnosticTimelineStore.Snapshot?
     @Published private(set) var playbackSnapshot: PlaybackDiagnosticSessionSnapshot?
     @Published private(set) var httpErrorCount = 0
     @Published private(set) var logCount = 0
-    /// 2.4 T62: the kept Live TV trace (`LiveTVGlassLiveTrace.exportLines()`, which the export already holds) counts,
-    /// so a fresh process can export the previous process's lines. Always 0 with the Live TV switch off and no glass
-    /// start this process (`exportLines()` returns `[]` before any file read), so switch-off behaviour is unchanged.
-    @Published private(set) var liveTraceCount = 0
+    @Published private(set) var bitstreamLogCount = 0
     @Published private(set) var exportURL: URL?
     @Published private(set) var qrImage: UIImage?
     @Published private(set) var message = ""
@@ -32,22 +16,16 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     private var requestID = UUID()
 
     var hasExportableDiagnostics: Bool {
-        PlaybackDiagnosticExportRule.hasExportable(
-            hasTimelineSessions: snapshot.map { !$0.timeline.sessions.isEmpty } ?? false,
-            hasPlaybackSnapshot: playbackSnapshot != nil,
-            httpErrorCount: httpErrorCount,
-            logCount: logCount,
-            liveTraceCount: liveTraceCount
-        )
+        if let snapshot, !snapshot.timeline.sessions.isEmpty { return true }
+        return playbackSnapshot != nil || httpErrorCount > 0 || logCount > 0 || bitstreamLogCount > 0
     }
 
     func refresh(preservingMessage: Bool = false) {
         let request = requestID
         playbackSnapshot = PlaybackDiagnosticsSnapshotStore.shared.latestPlayback()
         httpErrorCount = PlaybackDiagnosticsSnapshotStore.shared.httpErrors().count
-        // 2.4 T90: the kept profile row lines count too, so Export works right after a launch with nothing played.
-        logCount = PlaybackDiagnosticLogStore.shared.snapshot().count + ProfileRowIdCheck.exportLines().count
-        liveTraceCount = LiveTVGlassLiveTrace.exportLines().count // 2.4 T62
+        logCount = PlaybackDiagnosticLogStore.shared.snapshot().count
+        bitstreamLogCount = PlaybackDiagnosticLogStore.shared.bitstreamSnapshot().count
         PlaybackDiagnosticTimelineStore.shared.snapshot { [weak self] snapshot in
             Task { @MainActor in
                 guard let self, self.requestID == request else { return }
@@ -131,6 +109,11 @@ struct PlaybackDiagnosticHistoryView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = PlaybackDiagnosticHistoryModel()
     @State private var confirmDelete = false
+    @State private var mediaClockDisabled = BitstreamDiagnosticOverrides.mediaClockDisabled()
+    @State private var keepMovieMode = BitstreamDiagnosticOverrides.keepMovieMode()
+    @State private var rendererCopyMode = BitstreamDiagnosticOverrides.rendererCopyMode()
+    @State private var useLegacyRenderer = BitstreamDiagnosticOverrides.useLegacyRenderer()
+    @State private var idlePauseBursts = BitstreamDiagnosticOverrides.idlePauseBursts()
 
     var body: some View {
         ScrollView {
@@ -154,13 +137,61 @@ struct PlaybackDiagnosticHistoryView: View {
                             .font(.title3.bold())
                         Text(verbatim: "Engine: \(playback.engine)\(playback.route.map { " · route=\($0)" } ?? "") · live=\(playback.isLive ? "true" : "false")\(playback.transportPreference.map { " · transport=\($0)" } ?? "")")
                             .font(.system(size: 20, design: .monospaced))
-                        Text(verbatim: "Codec: \(playback.videoCodec ?? "unknown")\(playback.audioCodec.map { " / \($0)" } ?? "") · \(playback.resolution ?? "--") · buffer=\(playback.bufferedAheadSeconds.map { String(format: "%.1fs", $0) } ?? "--") · httpErrors=\(model.httpErrorCount)")
+                        Text(verbatim: "Codec: \(playback.videoCodec ?? "unknown")\(playback.audioCodec.map { " / \($0)" } ?? "") · \(playback.resolution ?? "--") · buffer=\(playback.bufferedAheadSeconds.map { String(format: "%.1fs", $0) } ?? "--") · httpErrors=\(model.httpErrorCount) · bitstreamLogs=\(model.bitstreamLogCount)")
                             .font(.system(size: 20, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     .padding(24).frame(maxWidth: .infinity, alignment: .leading)
                     .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
                 }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(verbatim: "Bitstream Diagnostics (A/B Test)")
+                        .font(.title3.bold())
+                    Text(verbatim: "Overrides apply to the next playback and are recorded automatically inside exported JSON reports.")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 16) {
+                        Button(mediaClockDisabled ? "Media Clock: Off" : "Media Clock: On") {
+                            mediaClockDisabled.toggle()
+                            BitstreamDiagnosticOverrides.setMediaClockDisabled(mediaClockDisabled)
+                        }
+                        Button(keepMovieMode ? "Mode: Movie" : "Mode: Default") {
+                            keepMovieMode.toggle()
+                            BitstreamDiagnosticOverrides.setKeepMovieMode(keepMovieMode)
+                        }
+                        Button("Renderer Copy: \(rendererCopyMode.label)") {
+                            let all = BitstreamDiagnosticOverrides.RendererCopyMode.allCases
+                            let next = all[((all.firstIndex(of: rendererCopyMode) ?? 0) + 1) % all.count]
+                            rendererCopyMode = next
+                            BitstreamDiagnosticOverrides.setRendererCopyMode(next)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accentColor)
+                    HStack(spacing: 16) {
+                        Button(useLegacyRenderer ? "Path: Legacy Renderer" : "Path: Remote IO") {
+                            useLegacyRenderer.toggle()
+                            BitstreamDiagnosticOverrides.setUseLegacyRenderer(useLegacyRenderer)
+                        }
+                        Button(idlePauseBursts ? "Idle: Pause Bursts" : "Idle: Zeros") {
+                            idlePauseBursts.toggle()
+                            BitstreamDiagnosticOverrides.setIdlePauseBursts(idlePauseBursts)
+                        }
+                        Button("Reset Overrides") {
+                            BitstreamDiagnosticOverrides.resetAll()
+                            mediaClockDisabled = false
+                            keepMovieMode = false
+                            rendererCopyMode = .none
+                            useLegacyRenderer = false
+                            idlePauseBursts = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(accentColor)
+                }
+                .padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
 
                 if !model.message.isEmpty {
                     Text(model.message).font(.system(size: 23))

@@ -54,6 +54,68 @@ struct MPVHTTPHeaderOptions: Equatable {
     }
 }
 
+/// Reads an external subtitle for mpv without the source's request headers. The session keeps
+/// nothing on disk and shares no cookie or credential with the rest of the app.
+enum MPVHeaderFreeSubtitle {
+    /// A text subtitle is kilobytes, a few megabytes with fonts embedded. The body is held in
+    /// memory, so a larger one is refused.
+    static let maxBytes = 16 * 1024 * 1024
+
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 60
+        return URLSession(configuration: configuration)
+    }()
+
+    /// nil when the subtitle is neither a local file nor an http(s) URL, cannot be read, or is
+    /// larger than `maxBytes`.
+    static func fetch(_ subtitleURL: String) async -> Data? {
+        guard let url = URL(string: subtitleURL), url.isFileURL || MPVHTTPOrigin(url) != nil,
+              let (bytes, response) = try? await session.bytes(from: url) else { return nil }
+        defer { bytes.task.cancel() }
+        // A local file has no status.
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        guard (200..<300).contains(status), response.expectedContentLength <= Int64(maxBytes) else { return nil }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                guard data.count < maxBytes else { return nil }
+                data.append(byte)
+            }
+        } catch {
+            return nil
+        }
+        return data
+    }
+
+    /// mpv picks its reader from what a file contains, and some readers (an mpv EDL, an HLS or DASH
+    /// playlist) make it request the URLs listed there, with the source's headers. A subtitle is
+    /// accepted only when it starts the way FFmpeg's SubRip, WebVTT or ASS probe requires for its
+    /// highest score, which no other reader can beat.
+    static func textFormat(of data: Data) -> SubtitleTextFormat? {
+        let head = data.prefix(512)
+        // FFmpeg's text reader converts UTF-16 that has a byte order mark; its WebVTT probe reads bytes.
+        let isUTF16 = head.starts(with: [0xFF, 0xFE]) || head.starts(with: [0xFE, 0xFF])
+        let text = isUTF16
+            ? String(data: head.prefix(head.count & ~1), encoding: .utf16) ?? ""
+            : String(decoding: head.starts(with: [0xEF, 0xBB, 0xBF]) ? head.dropFirst(3) : head, as: UTF8.self)
+        // NSRegularExpression, as String's own search can take CR LF for a single character.
+        func starts(_ pattern: String) -> Bool {
+            (try? NSRegularExpression(pattern: pattern))?
+                .firstMatch(in: text, options: .anchored, range: NSRange(text.startIndex..., in: text)) != nil
+        }
+        if !isUTF16, starts(#"WEBVTT([ \t\r\n]|\z)"#) { return .vtt }
+        if starts(#"[\r\n]*\[Script Info\]"#) { return .ass }
+        // A cue number, then its timing line. Lengths are bounded as the probe reads 63 bytes of a line.
+        let time = #"-?[0-9]{1,4}:[0-9]{1,2}:[0-9]{1,2}[,.][0-9]{1,3}"#
+        if starts(#"[\r\n]*[0-9]{1,9}[ \t]{0,8}(\r+\n?|\n)\#(time) --> \#(time)"#) { return .srt }
+        return nil
+    }
+}
+
 struct MPVPlaybackLifecycleRestorePlan: Equatable {
     let targetPositionMs: Int64?
     let seekTargetMs: Int64?
@@ -1125,6 +1187,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     private var pendingURL: String?
     private var pendingAudioURL: String?
     private var pendingHTTPHeaders: [String: String] = [:]
+    private var pendingHTTPHeaderSourceURL: URL?
     private var pendingIsLiveStream = false
     private var pendingLoadConfiguration: MPVLoadConfiguration?
     private var currentMediaTitle: String?
@@ -1161,7 +1224,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         let anchorPositionMs: Int64
         var receivedSeekEvent = false
     }
-    static let startupVideoResyncErrorMessage = "Video could not synchronize after the display change. Retry playback."
+    nonisolated static let startupVideoResyncErrorMessage = "Video could not synchronize after the display change. Retry playback."
     private static let startupVideoResyncTimeout: TimeInterval = 12
     private static let startupResyncPreparationRetryLimit = 40
     private static let startupResyncPreparationWindowSeconds: UInt64 = 8
@@ -1194,6 +1257,14 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     private var nextTrackCommandReplyID: UInt64 = 1
     private var subtitleSelectionGeneration: UInt64 = 0
     private var desiredSubtitleSelection: DesiredTrackSelection?
+    // mpv sends the source's request headers with every URL it opens, so a subtitle that is not on
+    // the source's origin is read by the player and loaded from a checked local copy.
+    private var sourceHasHTTPHeaders = false
+    private var sourceHTTPOrigin: MPVHTTPOrigin?
+    private let subtitleCopyDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("nuvio-mpv-subtitles-\(UUID().uuidString)", isDirectory: true)
+    /// Local copy handed to mpv -> the subtitle URL the rest of the player knows its track by.
+    private var subtitleCopySources: [String: String] = [:]
     private var audioSelectionGeneration: UInt64 = 0
     private var desiredAudioSelection: DesiredTrackSelection?
     let subtitleTranslationState = MPVSubtitleTranslationState()
@@ -1518,6 +1589,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         // moment a selection actually changes. See `refreshTracks`.
         mpv_observe_property(mpv, 0, "aid", MPV_FORMAT_STRING)
         mpv_observe_property(mpv, 0, "sid", MPV_FORMAT_STRING)
+        mpv_observe_property(mpv, 0, "secondary-sid", MPV_FORMAT_STRING)
         // Available for text tracks even when `sub-visibility` is off, which
         // lets the host overlay replace MPV's renderer without losing cues.
         mpv_observe_property(mpv, 0, "sub-text", MPV_FORMAT_STRING)
@@ -1857,9 +1929,16 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         if didConfigureMPVRemoteCommands { teardownMPVRemoteCommands(); setupMPVRemoteCommandsIfNeeded() }
         pendingLoadConfiguration = nil
         pendingHTTPHeaders = [:]
+        pendingHTTPHeaderSourceURL = nil
         pendingIsLiveStream = false
         pendingCacheProfile = .fromSettings(ProfileSettings.current.string(forKey: SettingsKey.networkCache))
         pendingURL = urlString
+        hasCoherentTimeSample = false
+        isAtEndOfFile = false
+        isPlayerLoading = true
+        isPlayerEnded = false
+        durationMs = 0
+        positionMs = 0
         resetScrubThumbnailSource(
             playbackURL: URL(string: urlString), headers: [:], isLive: false,
             streamKey: TrickplayDiskCache.streamKey(for: urlString), canonicalMediaKey: nil)
@@ -1886,9 +1965,17 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         pendingLoadConfiguration = MPVLoadConfiguration(request: request)
         pendingAudioURL = request.audioURL?.absoluteString
         pendingHTTPHeaders = request.httpHeaders
+        // The cache proxy replaces videoURL: the headers belong to the origin they were supplied for.
+        pendingHTTPHeaderSourceURL = request.httpHeaderSourceURL ?? request.videoURL
         pendingIsLiveStream = request.isLiveStream
         pendingCacheProfile = request.cacheProfile
         pendingURL = request.videoURL.absoluteString
+        hasCoherentTimeSample = false
+        isAtEndOfFile = false
+        isPlayerLoading = true
+        isPlayerEnded = false
+        durationMs = 0
+        positionMs = 0
         currentMediaTitle = request.nowPlayingTitle ?? request.streamName
         currentMediaArtist = request.nowPlayingTitle != nil ? request.nowPlayingSubtitle : request.streamDescription
         currentAspectMode = request.aspectMode
@@ -1927,10 +2014,16 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     }
 
     private func attemptStartPendingLoad() {
-        guard let url = pendingURL, mpv != nil else { return }
+        guard let url = pendingURL else { return }
         // The active display wait will start the latest queued load once safe.
         guard !isDisplaySwitchInFlight else { return }
         guard isViewLoaded, view.bounds.width > 1, view.bounds.height > 1 else { return }
+        if mpv == nil {
+            NotificationCenter.default.removeObserver(self)
+            setupMpv()
+            setupNotifications()
+        }
+        guard mpv != nil else { return }
 #if NUVIO_MPV_MEMORY_WATCHDOG && os(tvOS)
         memoryDiagnosticSessionID = UUID().uuidString
         memoryDiagnosticCacheMode = "pending"
@@ -1938,8 +2031,10 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         memoryWatchdog.record(event: "load_begin")
 #endif
         pendingURL = nil
-        applyHTTPHeaders(pendingHTTPHeaders, isLiveStream: pendingIsLiveStream)
+        applyHTTPHeaders(pendingHTTPHeaders, sourceURL: pendingHTTPHeaderSourceURL, isLiveStream: pendingIsLiveStream)
         pendingHTTPHeaders = [:]
+        // Only the files go: the outgoing source's tracks answer to their URLs until mpv drops them.
+        try? FileManager.default.removeItem(at: subtitleCopyDirectory)
         subtitleTranslationState.reset()
         isMPVSubtitleRendererHiddenForTranslation = false
         setFlag("sub-visibility", true)
@@ -2036,7 +2131,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         recordPlaybackSystemDiagnostic(
             "load_submit source=\(sourceKind) live=\(pendingIsLiveStream) cache=\(cachePolicy.source) drawable=\(metalLayer.drawableSize.width)x\(metalLayer.drawableSize.height) pixelFormat=\(metalLayer.pixelFormat.rawValue)"
         )
-        let loadfileStatus = command("loadfile", args: [url, "replace"])
+        let playerAddress = MPVStreamProtocolBridge.playerAddress(
+            for: url, isLiveStream: pendingIsLiveStream, hasHTTPHeaders: sourceHasHTTPHeaders)
+        let loadfileStatus = command("loadfile", args: [playerAddress, "replace"])
         // loadfile replace creates its playlist entry synchronously. Unlike
         // path/duration, the entry ID distinguishes reloading the same URL.
         let playlistEntryID = loadfileStatus.flatMap { $0 >= 0 ? readOptionalInt64Property("playlist/0/id") : nil }
@@ -2648,6 +2745,16 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         applySubtitleSelection(trackId)
     }
 
+    func selectSecondarySubtitle(_ trackId: Int) {
+        guard mpv != nil else { return }
+        if trackId < 0 {
+            setStringProperty("secondary-sid", "no")
+        } else {
+            var id = Int64(trackId)
+            mpv_set_property(mpv, "secondary-sid", MPV_FORMAT_INT64, &id)
+        }
+    }
+
     private func applySubtitleSelection(_ trackId: Int) {
         guard mpv != nil else { return }
         if trackId < 0 {
@@ -2664,12 +2771,71 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             subtitleSelectionGeneration &+= 1
             desiredSubtitleSelection = .externalURL(subtitle.url)
         }
-        commandAsyncTrack("sub-add", args: [
-            subtitle.url,
-            "auto",
-            subtitle.label ?? "",
-            subtitle.language
-        ], url: subtitle.url, selectionGeneration: subtitleSelectionGeneration, selectsWhenReady: select)
+        addExternalSubtitle(subtitle, selectsWhenReady: select)
+    }
+
+    func addSecondarySubtitle(_ subtitle: NuvioSubtitle, select: Bool) {
+        guard mpv != nil else { return }
+        if let existing = subtitleTracks.first(where: { $0.externalFilename == subtitle.url }) {
+            if select {
+                selectSecondarySubtitle(existing.id)
+            }
+            return
+        }
+        addExternalSubtitle(subtitle, selectsWhenReady: false)
+    }
+
+    /// mpv sends the source's request headers with every URL it opens, whatever the host. It opens
+    /// a subtitle itself only when no header is applied or on the source's own origin (a Plex
+    /// server's subtitle streams need its token).
+    private func mpvMayOpenSubtitle(_ url: String) -> Bool {
+        guard sourceHasHTTPHeaders else { return true }
+        // Not only another http(s) origin: mpv also sends the headers for webdav:// or
+        // ffmpeg://http://..., and a local file can list URLs for it to request.
+        guard let origin = MPVHTTPOrigin(URL(string: url)) else { return false }
+        return origin == sourceHTTPOrigin
+    }
+
+    private func addExternalSubtitle(_ subtitle: NuvioSubtitle, selectsWhenReady: Bool) {
+        let selectionGeneration = subtitleSelectionGeneration
+        guard !mpvMayOpenSubtitle(subtitle.url) else {
+            commandAsyncTrack("sub-add", args: [
+                subtitle.url,
+                "auto",
+                subtitle.label ?? "",
+                subtitle.language
+            ], url: subtitle.url, selectionGeneration: selectionGeneration, selectsWhenReady: selectsWhenReady)
+            return
+        }
+        // Any other subtitle is read without those headers, checked, and loaded from a local copy.
+        // When that fails it is reported like a failed sub-add: what was asked for never goes to mpv.
+        let generation = loadGeneration
+        Task { @MainActor [weak self] in
+            let data = await MPVHeaderFreeSubtitle.fetch(subtitle.url)
+            // The source changed or the player was destroyed meanwhile: this subtitle was not for it.
+            guard let self, self.loadGeneration == generation else { return }
+            // The copy is named after the format it was recognised as, never after its URL: mpv
+            // also goes by the extension (.m3u8).
+            guard let data, let format = MPVHeaderFreeSubtitle.textFormat(of: data),
+                  case let copy = self.subtitleCopyDirectory.appendingPathComponent(
+                      "\(UUID().uuidString).\(format.fileExtension)"),
+                  (try? FileManager.default.createDirectory(at: self.subtitleCopyDirectory, withIntermediateDirectories: true)) != nil,
+                  (try? data.write(to: copy)) != nil else {
+                self.appendPlaybackLog(prefix: "sub-add", level: "error",
+                                       text: "The subtitle could not be read as SubRip, WebVTT or ASS text")
+                self.onExternalSubtitleLoadFailed?(subtitle.url)
+                return
+            }
+            self.subtitleCopySources[copy.absoluteString] = subtitle.url
+            // Without a label mpv names a track after the file it opened: keep the URL's name.
+            let label = subtitle.label ?? ""
+            self.commandAsyncTrack("sub-add", args: [
+                copy.absoluteString,
+                "auto",
+                label.isEmpty ? (subtitle.url.components(separatedBy: "/").last ?? "") : label,
+                subtitle.language
+            ], url: subtitle.url, selectionGeneration: selectionGeneration, selectsWhenReady: selectsWhenReady)
+        }
     }
 
     func addAudioUrl(_ url: String) {
@@ -2807,6 +2973,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         thumbnailIndexResetTask = Task { await index.reset(generation: generation) }
         NotificationCenter.default.removeObserver(self)
         pendingURL = nil
+        subtitleCopySources = [:]
+        try? FileManager.default.removeItem(at: subtitleCopyDirectory)
         subtitleTranslationState.reset()
         isMPVSubtitleRendererHiddenForTranslation = false
         pendingLoadConfiguration = nil
@@ -2842,6 +3010,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 #endif
         activeThumbnailTask?.cancel()
         activeThumbnailCancellation?.cancel()
+        try? FileManager.default.removeItem(at: subtitleCopyDirectory)
         NotificationCenter.default.removeObserver(self)
         if let ctx = mpv {
             mpv = nil
@@ -2857,6 +3026,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     /// Lightweight state refresh — called by the view model poll (every 250ms).
     func refreshPlaybackState() {
         guard mpv != nil else { return }
+        if pendingURL != nil {
+            return
+        }
         if isApplicationBackgrounded || lifecycleRestorePending {
             publishLifecycleSnapshot()
             return
@@ -3062,6 +3234,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         var audio = [PlaybackTrackInfo]()
         var subs = [PlaybackTrackInfo]()
         let count = getInt("track-list/count")
+        let primarySid = Int(getString("sid") ?? "")
+        let secondarySid = Int(getString("secondary-sid") ?? "")
         var audioIdx = 0
         var subIdx = 0
 
@@ -3074,7 +3248,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             let channelCount = getInt("track-list/\(i)/demux-channel-count")
             let selected = getFlag("track-list/\(i)/selected")
             let isForced = getFlag("track-list/\(i)/forced")
-            let externalFilename = getTrackString(i, "external-filename")
+            let reportedFilename = getTrackString(i, "external-filename")
+            let externalFilename = subtitleCopySources[reportedFilename] ?? reportedFilename
 
             if type == "audio" {
                 let sampleRate = getInt("track-list/\(i)/demux-samplerate")
@@ -3090,8 +3265,11 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             } else if type == "sub" {
                 let display = trackTitle(title: title, lang: lang, codec: codec,
                                          channelCount: 0, fallback: "Subtitle \(subIdx + 1)")
+                let isPrimarySelected = primarySid.map { $0 == id } ?? selected
+                let isSecondarySelected = secondarySid == id
                 subs.append(PlaybackTrackInfo(index: subIdx, id: id, type: type, title: display, lang: lang,
-                                      selected: selected, externalFilename: externalFilename,
+                                      selected: isPrimarySelected, secondarySelected: isSecondarySelected,
+                                      externalFilename: externalFilename,
                                       isForced: isForced, detail: codec))
                 subIdx += 1
             }
@@ -4175,7 +4353,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                     let name = eventPtr.pointee.data.map {
                         String(cString: UnsafePointer<mpv_event_property>(OpaquePointer($0)).pointee.name)
                     } ?? ""
-                    let tracksChanged = name == "track-list/count" || name == "aid" || name == "sid" || name.isEmpty
+                    let tracksChanged = name == "track-list/count" || name == "aid" || name == "sid" || name == "secondary-sid" || name.isEmpty
                     DispatchQueue.main.async {
                         if tracksChanged {
                             self.updateState()
@@ -4607,8 +4785,10 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         checkError(mpv_set_property_string(mpv, name, value))
     }
 
-    private func applyHTTPHeaders(_ headers: [String: String], isLiveStream: Bool = false) {
-        MPVStreamProtocolBridge.shared.setHTTPHeaders(headers, isLiveStream: isLiveStream)
+    private func applyHTTPHeaders(_ headers: [String: String], sourceURL: URL?, isLiveStream: Bool = false) {
+        sourceHasHTTPHeaders = !headers.isEmpty
+        sourceHTTPOrigin = MPVHTTPOrigin(sourceURL)
+        MPVStreamProtocolBridge.shared.setHTTPHeaders(headers, sourceURL: sourceURL, isLiveStream: isLiveStream)
         let options = MPVHTTPHeaderOptions(headers: headers)
         setStringProperty("user-agent", options.userAgent)
         // This MPV instance is reused. Empty values clear the prior source's

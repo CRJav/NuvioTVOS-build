@@ -7,12 +7,6 @@ enum PlayerSidePanel: Equatable {
     case sources
     case secondaryAudioSources
     case liveChannels
-    /// 2.3 T5: the glass live player's Sources panel (`LiveTVGlassSourcesPanel`); opened only with the glass player.
-    case liveTVGlassSources
-    /// 2.3 T6: the glass live player's mini guide (`LiveTVGlassMiniGuidePanel`); opened only with the glass player.
-    case liveTVGlassMiniGuide
-    /// 2.4 T9: the glass live player's record menu (`LiveTVGlassPlayerRecordPanel`); opened only by its Record button.
-    case liveTVGlassRecord
 }
 
 // MARK: - Chrome
@@ -116,6 +110,7 @@ struct PlayerEpisodesPanel: View {
     @FocusState private var focusedID: String?
     @State private var revealableNextEpisodeKey: String?
     @State private var strictWatchedEpisodeKeys: Set<String> = []
+    @State private var watchedEpisodeKeys: Set<String> = []
     @State private var completedLedgerEpisodeKeysByContentID: [String: Set<String>] = [:]
     @State private var hasCachedCompletedLedgerEvidence = false
 
@@ -123,6 +118,8 @@ struct PlayerEpisodesPanel: View {
     @AppStorage(SettingsKey.blurUnwatchedEpisodes) private var blurUnwatchedEpisodes = false
     @AppStorage(SettingsKey.hideUnwatchedEpisodeTitles) private var hideUnwatchedEpisodeTitles = false
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
+    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = true
+    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = true
 
     private var rowCornerRadius: CGFloat {
         AppCardStyle.cornerRadius(for: cardCornerRadiusSetting, fallback: 18)
@@ -142,7 +139,7 @@ struct PlayerEpisodesPanel: View {
 
     var body: some View {
         let revealableKey = self.revealableNextEpisodeKey
-        PlayerSidePanelChrome(title: "Episodes", onExit: { viewModel.closeSidePanel() }) {
+        PlayerSidePanelChrome(title: L10n.string("settings_meta_episodes", fallback: "Episodes"), onExit: { viewModel.closeSidePanel() }) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 12) {
@@ -151,8 +148,8 @@ struct PlayerEpisodesPanel: View {
                         } else if episodes.isEmpty {
                             Button {} label: {
                                 PlayerPanelRow(
-                                    title: "Episodes unavailable",
-                                    subtitle: "No episode list for this session.",
+                                    title: L10n.string("player_episodes_unavailable", fallback: "Episodes unavailable"),
+                                    subtitle: L10n.string("player_episodes_unavailable_subtitle", fallback: "No episode list for this session."),
                                     isFocused: focusedID == "empty"
                                 )
                             }
@@ -186,6 +183,7 @@ struct PlayerEpisodesPanel: View {
                 }
                 .focusSection()
                 .onAppear {
+                    viewModel.refreshAnimeFillerEpisodesIfNeeded()
                     if viewModel.isShufflingEpisodes {
                         DispatchQueue.main.async { focusedID = Self.shuffleOffID }
                     } else {
@@ -205,6 +203,10 @@ struct PlayerEpisodesPanel: View {
             refreshSpoilerEvidence()
         }
         .onChange(of: viewModel.panelCurrentEpisodeId) { _, _ in
+            refreshSpoilerEvidence()
+        }
+        .onChange(of: viewModel.panelEpisodes.count) { _, _ in
+            // The guide can come after the panel opened.
             refreshSpoilerEvidence()
         }
         .onReceive(NotificationCenter.default.publisher(for: WatchedStore.changedNotification).receive(on: RunLoop.main)) { _ in
@@ -286,10 +288,12 @@ struct PlayerEpisodesPanel: View {
               meta.isSeries else {
             revealableNextEpisodeKey = nil
             strictWatchedEpisodeKeys = []
+            watchedEpisodeKeys = []
             return
         }
         let guide = viewModel.spoilerEpisodeGuide
         let snapshot = WatchedStore.currentSnapshot()
+        watchedEpisodeKeys = viewModel.watchedPanelEpisodeKeys(in: snapshot)
         let watchedKeys = EpisodeSpoilerPolicy.watchedEpisodeKeys(
             for: meta,
             in: guide,
@@ -325,7 +329,7 @@ struct PlayerEpisodesPanel: View {
         isFocused: Bool,
         isRevealableNextEpisode: Bool
     ) -> some View {
-        let isWatched = viewModel.isEpisodeWatched(episode)
+        let isWatched = watchedEpisodeKeys.contains("\(episode.season):\(episode.episode)")
             || strictWatchedEpisodeKeys.contains(EpisodeSpoilerPolicy.episodeKey(for: episode))
         let isSpoilerExempt = revealNextEpisodeSpoilers && isRevealableNextEpisode
         let shouldBlur = blurUnwatchedEpisodes && !isWatched && !isCurrent && !isSpoilerExempt
@@ -355,9 +359,35 @@ struct PlayerEpisodesPanel: View {
             .clipShape(RoundedRectangle(cornerRadius: thumbCornerRadius, style: .continuous))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("S\(episode.season) E\(episode.episode)")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.55))
+                HStack(spacing: 8) {
+                    Text("S\(episode.season) E\(episode.episode)")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.55))
+
+                    if showFillerTags && viewModel.isEpisodeFiller(episode) {
+                        Text(L10n.string("details_episode_filler", fallback: "FILLER"))
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background {
+                                Capsule()
+                                    .fill(Color(red: 0.85, green: 0.47, blue: 0.02).opacity(isFocused ? 0.92 : 0.36))
+                            }
+                    }
+
+                    if showRecapTags && viewModel.isEpisodeRecap(episode) {
+                        Text(L10n.string("details_episode_recap", fallback: "RECAP"))
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background {
+                                Capsule()
+                                    .fill(Color(red: 0.23, green: 0.51, blue: 0.96).opacity(isFocused ? 0.92 : 0.36))
+                            }
+                    }
+                }
                 Text(displayTitle)
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(isFocused ? .black : .white)
@@ -517,7 +547,7 @@ struct PlayerSourcesPanel: View {
                 return "No \(resolvedLanguage) tag found (quality order)"
             }
             if resolvedLanguage == nil {
-                return "Set Preferred Audio in Settings to rank by language"
+                return L10n.string("player_set_preferred_audio_hint", fallback: "Set Preferred Audio in Settings to rank by language")
             }
             return "Ranked by video quality"
         }()
@@ -582,7 +612,10 @@ struct PlayerSourcesPanel: View {
                 ScrollView {
                     LazyVStack(spacing: cards.style.metrics.cardSpacing) {
                         if mode == .secondaryAudio {
-                            Text("Choose another source to play its audio track automatically synced with the current video.")
+                            Text(L10n.string(
+                                "player_secondary_audio_panel_subtitle",
+                                fallback: "Choose another source to play its audio track automatically synced with the current video."
+                            ))
                                 .font(.system(size: 20, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.65))
                                 .frame(maxWidth: .infinity, alignment: .leading)

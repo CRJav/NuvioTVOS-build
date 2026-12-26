@@ -53,8 +53,6 @@ public enum SourceNetworkDiagnostics {
     public struct Phase: RawRepresentable, Sendable, Equatable, Hashable, Codable {
         public let rawValue: String
         public init(rawValue: String) { self.rawValue = rawValue }
-        /// The request is about to go out (right before `resume`, or the first send of a non-URLSession transport).
-        public static let started = Phase(rawValue: "started")
         public static let response = Phase(rawValue: "response")
         public static let redirect = Phase(rawValue: "redirect")
         public static let completed = Phase(rawValue: "completed")
@@ -80,17 +78,12 @@ public enum SourceNetworkDiagnostics {
         public let responseMilliseconds: Int?
         public let reusedConnection: Bool?
         public let context: Context?
-        /// The response's `Retry-After` header, verbatim (`.response` from a URLSession task or a held connection).
-        public let retryAfter: String?
-        /// 2.4 T61: the response's `Transfer-Encoding` header, verbatim (`.response` only).
-        public let transferEncoding: String?
 
         init(requestID: UUID, role: Role, phase: Phase, originalURL: URL?, url: URL?,
              status: Int?, urlErrorCode: Int?, bytes: Int64, elapsedMilliseconds: Int,
              dnsMilliseconds: Int? = nil, connectMilliseconds: Int? = nil,
              tlsMilliseconds: Int? = nil, responseMilliseconds: Int? = nil,
-             reusedConnection: Bool? = nil, context: Context? = nil, retryAfter: String? = nil,
-             transferEncoding: String? = nil) {
+             reusedConnection: Bool? = nil, context: Context? = nil) {
             self.requestID = requestID
             self.role = role
             self.phase = phase
@@ -106,8 +99,6 @@ public enum SourceNetworkDiagnostics {
             self.responseMilliseconds = responseMilliseconds
             self.reusedConnection = reusedConnection
             self.context = context
-            self.retryAfter = retryAfter
-            self.transferEncoding = transferEncoding
         }
     }
 
@@ -138,21 +129,18 @@ public enum SourceNetworkDiagnostics {
             self.context = context
         }
 
-        /// 2.4 T36 (R8-1): `retryAfter` carries a non-URLSession response head's `Retry-After`.
         func record(_ phase: Phase, originalURL: URL, url: URL, status: Int? = nil,
-                    bytes: Int64 = 0, error: Error? = nil, retryAfter: String? = nil,
-                    transferEncoding: String? = nil) {
+                    bytes: Int64 = 0, error: Error? = nil) {
             handler?(Event(requestID: id, role: role, phase: phase,
                            originalURL: originalURL, url: url, status: status,
                            urlErrorCode: urlErrorCode(error), bytes: bytes,
                            elapsedMilliseconds: Int(max(0, ProcessInfo.processInfo.systemUptime - start) * 1_000),
-                           context: context, retryAfter: retryAfter, transferEncoding: transferEncoding))
+                           context: context))
         }
 
         private func event(_ phase: Phase, task: URLSessionTask, url: URL? = nil,
                            status: Int? = nil, error: Error? = nil,
-                           transaction: URLSessionTaskTransactionMetrics? = nil,
-                           retryAfter: String? = nil, transferEncoding: String? = nil) -> Event {
+                           transaction: URLSessionTaskTransactionMetrics? = nil) -> Event {
             func milliseconds(_ start: Date?, _ end: Date?) -> Int? {
                 guard let start, let end else { return nil }
                 return Int(max(0, end.timeIntervalSince(start)) * 1_000)
@@ -167,20 +155,10 @@ public enum SourceNetworkDiagnostics {
                   tlsMilliseconds: milliseconds(transaction?.secureConnectionStartDate, transaction?.secureConnectionEndDate),
                   responseMilliseconds: milliseconds(transaction?.requestStartDate, transaction?.responseStartDate),
                   reusedConnection: transaction?.isReusedConnection,
-                  context: context, retryAfter: retryAfter, transferEncoding: transferEncoding)
-        }
-        /// `.started` for `task`; call right before `task.resume()`.
-        func started(task: URLSessionTask) {
-            handler?(event(.started, task: task))
-        }
-        /// `.started` for a request with no `URLSessionTask` to name it; call right before it is sent.
-        func started(url: URL) {
-            record(.started, originalURL: url, url: url)
+                  context: context)
         }
         func response(task: URLSessionTask, response: URLResponse) {
-            handler?(event(.response, task: task, url: response.url, status: (response as? HTTPURLResponse)?.statusCode,
-                           retryAfter: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"),
-                           transferEncoding: (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Transfer-Encoding")))
+            handler?(event(.response, task: task, url: response.url, status: (response as? HTTPURLResponse)?.statusCode))
         }
         func redirect(task: URLSessionTask, response: HTTPURLResponse, request: URLRequest) {
             handler?(event(.redirect, task: task, url: request.url, status: response.statusCode))
