@@ -7494,7 +7494,7 @@ private struct StreamListStyleEditor: View {
         hideTitle = false
         hideDescription = false
         symbolIcons = false
-        filterCounts = true
+        filterCounts = false // 2.4.1 T10: was true in the release
     }
 }
 

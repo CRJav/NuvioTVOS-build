@@ -179,7 +179,7 @@ struct StreamListStyle: Equatable {
     /// Draw SF Symbols in place of the emoji add-ons use as line markers.
     var symbolIcons = false
     /// The add-on filters show how many streams each add-on returned, e.g. "Torrentio (393)".
-    var showFilterCounts = true
+    var showFilterCounts = false // 2.4.1 T10: was true in the release
 
     init() {}
 
@@ -196,7 +196,7 @@ struct StreamListStyle: Equatable {
         hideTitle: Bool = false,
         hideDescription: Bool = false,
         symbolIcons: Bool = false,
-        showFilterCounts: Bool = true,
+        showFilterCounts: Bool = false, // 2.4.1 T10: was true in the release
         titleSize: String = TitleSize.standard.rawValue,
         titleWeight: String = TitleWeight.standard.rawValue,
         detailSize: String = Step.standard.rawValue,
