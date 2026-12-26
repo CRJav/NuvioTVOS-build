@@ -2879,7 +2879,7 @@ final class HomeLayoutSettingsTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
     }
 
-    func testPlayerParentalGuideSettingDefaultsOffAndPersists() {
+    func testPlayerParentalGuideSettingDefaultsOnAndPersists() {
         XCTAssertEqual(SettingsKey.playerShowParentalGuide, "nuvio.tv.settings.playback.showParentalGuide")
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowParentalGuide))
 
@@ -2887,7 +2887,7 @@ final class HomeLayoutSettingsTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
 
-        XCTAssertFalse(PlayerParentalGuideSettings.isEnabled(in: defaults))
+        XCTAssertTrue(PlayerParentalGuideSettings.isEnabled(in: defaults))
 
         defaults.set(false, forKey: SettingsKey.playerShowParentalGuide)
         XCTAssertFalse(PlayerParentalGuideSettings.isEnabled(in: defaults))

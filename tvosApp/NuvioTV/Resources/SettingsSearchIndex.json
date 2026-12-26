@@ -5697,7 +5697,7 @@
    "subtitleText": "Show content advisories (violence, profanity, nudity, alcohol & drugs) when playback starts.",
    "title": "player_show_parental_guide",
    "titleText": "Show parental guide",
-   "valueDefault": false,
+   "valueDefault": true,
    "valueKey": "nuvio.tv.settings.playback.showParentalGuide"
   },
   {

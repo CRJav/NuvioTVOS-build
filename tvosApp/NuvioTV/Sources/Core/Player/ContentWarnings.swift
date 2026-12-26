@@ -98,7 +98,7 @@ enum DetailsParentalGuideSettings {
 
 enum PlayerParentalGuideSettings {
     static func isEnabled(in settings: UserDefaults = ProfileSettings.current) -> Bool {
-        (settings.object(forKey: SettingsKey.playerShowParentalGuide) as? Bool) ?? false // 2.4.1 T6: was true in the release
+        (settings.object(forKey: SettingsKey.playerShowParentalGuide) as? Bool) ?? true
     }
 }
 

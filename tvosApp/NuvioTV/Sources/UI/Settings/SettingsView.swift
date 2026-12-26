@@ -17454,8 +17454,7 @@ private struct PlaybackSettingsView: View {
     @AppStorage(SettingsKey.playerShowFinishTime) private var playerShowFinishTime = true
     // 2.4.1 T6: was true in the release
     @AppStorage(SettingsKey.playerShowDownloads) private var playerShowDownloads = false
-    // 2.4.1 T6: was true in the release
-    @AppStorage(SettingsKey.playerShowParentalGuide) private var playerShowParentalGuide = false
+    @AppStorage(SettingsKey.playerShowParentalGuide) private var playerShowParentalGuide = true
     @AppStorage(SettingsKey.shuffleAllSeries) private var shuffleAllSeries = false
     @AppStorage(SettingsKey.sceneFeatureEnabled) private var sceneFeatureEnabled = true
 
