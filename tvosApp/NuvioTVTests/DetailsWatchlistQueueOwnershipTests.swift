@@ -126,6 +126,9 @@ private final class QueueOwnershipFixture {
                                                 store: store, tokenStorage: tokens)
             }
         case .mdbAPIKey:
+            // Activating a secondary profile marks its MDBList key as cleared, and the store
+            // ignores the legacy mirror seeded here for as long as the marker stays.
+            forgetClearedProviderCredentials(profileScope: profile)
             // As Settings saves it. Activating a new secondary profile marks this key as
             // cleared, and a value written straight to UserDefaults is then discarded on read.
             XCTAssertTrue(

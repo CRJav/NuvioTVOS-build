@@ -70,6 +70,9 @@ struct LiveStandstillStep {
         /// Seconds cut above the playhead, nil when the producer cannot say.
         var cutAheadSeconds: Double?
         var targetDuration: Double?
+        /// The cushion the served HOLD-BACK is built from, nil when nothing raises it above three target
+        /// durations (`HLSVideoEngine.servedLiveEdgeCushionSeconds`).
+        var edgeCushionSeconds: Double? = nil
     }
 
     enum Action: Equatable {
@@ -138,7 +141,8 @@ struct LiveStandstillStep {
         }
         let waitedLongEnough = resumedAt.map { now - max($0, since) >= Self.swapAfterResumeSeconds }
             ?? (stood >= Self.swapWithoutResumeSeconds)
-        guard waitedLongEnough, !swapped, cut >= Self.swapLeastAheadSeconds(targetDuration: targetDuration),
+        guard waitedLongEnough, !swapped, cut >= Self.swapLeastAheadSeconds(targetDuration: targetDuration,
+                                                edgeCushionSeconds: reading.edgeCushionSeconds),
               now - itemSince >= Self.itemSettleSeconds,
               now - lastSwapAt >= Self.secondsBetweenSwaps else { return .none }
         return .swap(stoodFor: stood)
@@ -154,8 +158,10 @@ struct LiveStandstillStep {
     /// What must be cut above the place held before this swaps. A fresh item first goes to its own live
     /// place, the holdback behind its newest segment, and is then put on the place held. With less than
     /// the holdback above it, that first place lies before the one held, and the viewer could see a moment
-    /// a second time (field export: 4.15 s cut ahead, picture from 5.9 s earlier).
-    static func swapLeastAheadSeconds(targetDuration: Double) -> Double {
-        3 * targetDuration + LiveEdgePolicy.outageResumeAheadMarginSeconds
+    /// a second time (field export: 4.15 s cut ahead, picture from 5.9 s earlier). A source that delivers in
+    /// bursts is served a deeper holdback than three target durations, and that one counts then.
+    static func swapLeastAheadSeconds(targetDuration: Double, edgeCushionSeconds: Double? = nil) -> Double {
+        max(3 * targetDuration, LiveEdgePolicy.edgeCushion(edgeCushionSeconds) ?? 0)
+            + LiveEdgePolicy.outageResumeAheadMarginSeconds
     }
 }

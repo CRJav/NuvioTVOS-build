@@ -143,8 +143,10 @@ extension PlayerView {
             gestureCaptureLayer
             gestureObserverLayer
             pauseOverlayLayer
+            pausedDownloadsLayer
             skipSegmentLayer
             nextEpisodeLayer
+            stillWatchingLayer
             playerControlsLayer
             scenePanelLayer
             sceneDetailLayer
@@ -225,6 +227,7 @@ extension PlayerView {
                     videoNaturalSize: viewModel.videoNaturalSize,
                     aspectMode: viewModel.aspectMode,
                     style: viewModel.subtitleStyle,
+                    secondaryPosition: viewModel.secondarySubtitlePosition,
                     controlsVisible: arePlaybackControlsVisible
                 )
                 .offset(y: viewModel.showScenePanel ? -430 : 0)
@@ -374,13 +377,16 @@ extension PlayerView {
             onBegan: { viewModel.remoteTouchBegan() },
             onMoved: { dx, dy in viewModel.remoteTouchMoved(dx: dx, dy: dy) },
             onEnded: { dx, dy in
-                if viewModel.showControls && viewModel.isTimelineFocused && !viewModel.isScrubbing && dy < -15 && abs(dy) > abs(dx) {
+                if viewModel.shouldPromoteUpFromTimelineOnTouchEnd(dx: dx, dy: dy) {
                     viewModel.suppressTransportUpBriefly()
                     skipSegmentFocused = false
                     requestedControlFocus = .firstTransportButton
                 }
                 viewModel.remoteTouchEnded(dx: dx, dy: dy)
-            }
+            },
+            onPressBegan: { pressType in viewModel.remotePressBegan(pressType) },
+            onPressEnded: { pressType in viewModel.remotePressEnded(pressType) },
+            onResetPresses: { viewModel.resetRemotePressTracking() }
         )
         .allowsHitTesting(false)
         .frame(width: 0, height: 0)
@@ -438,6 +444,7 @@ extension PlayerView {
                 viewModel.stopRepeatingSkip()
             },
             canRevealControls: { canRevealControlsFromRemotePress },
+            onWillReceiveUpPress: { viewModel.remotePressBegan(.upArrow) },
             canHandleUp: {
                 // 2.3 T3: the glass live player takes Up while its info bar shows, to hide it.
                 (viewModel.isLiveTVGlassPlayer && viewModel.showControls)
@@ -846,6 +853,17 @@ extension PlayerView {
         }
     }
 
+    var pausedDownloadsLayer: some View {
+        PausedDownloads(isPaused: viewModel.status == .paused
+            && !viewModel.postPlayState.isVisible
+            && !viewModel.showSettingsPanel
+            && !viewModel.showScenePanel
+            && !viewModel.isSceneDetailVisible
+            && viewModel.sidePanel == nil
+            && !isLoadingOverlayVisible)
+            .zIndex(3)
+    }
+
     @ViewBuilder
     var skipSegmentLayer: some View {
         if viewModel.showSkipSegmentCard
@@ -871,6 +889,17 @@ extension PlayerView {
             .buttonStyle(PosterCardButtonStyle())
             .focusEffectDisabledIfAvailable()
             .focused($skipSegmentFocused)
+            .onExitCommand(perform: handleRemoteBack)
+            .onAppear {
+                guard !viewModel.showControls,
+                      !viewModel.showNextEpisodeCard,
+                      !viewModel.postPlayState.isVisible,
+                      !viewModel.showSettingsPanel,
+                      !viewModel.showScenePanel,
+                      !viewModel.isSceneDetailVisible,
+                      viewModel.sidePanel == nil else { return }
+                focusSkipSegment()
+            }
             .disabled(
                 PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
                     isQuickMenuPresented: isPlayerQuickMenuPresented,
@@ -925,6 +954,62 @@ extension PlayerView {
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(3)
         }
+    }
+
+    @ViewBuilder
+    var stillWatchingLayer: some View {
+        Group {
+            if let remaining = viewModel.stillWatchingCountdown,
+               let next = viewModel.nextEpisode {
+                ZStack {
+                    Color.black.opacity(0.72)
+                        .ignoresSafeArea()
+                    VStack(spacing: 24) {
+                        Text(L10n.string("player_still_watching_title", fallback: "Are you still watching?"))
+                            .font(.system(size: 40, weight: .bold))
+                            .foregroundStyle(.white)
+                        Text(next.title.isEmpty ? "S\(next.season) E\(next.episode)" : next.title)
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                        Text(String(format: L10n.string("player_still_watching_countdown", fallback: "Closing in %ds"), remaining))
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.6))
+                        HStack(spacing: 24) {
+                            Button(action: {
+                                viewModel.continueFromStillWatchingPrompt()
+                            }) {
+                                Text(L10n.string("player_still_watching_continue", fallback: "Continue Watching"))
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .padding(.horizontal, 36)
+                                    .padding(.vertical, 16)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button(action: {
+                                viewModel.stopFromStillWatchingPrompt()
+                            }) {
+                                Text(L10n.string("player_still_watching_stop", fallback: "Stop"))
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .padding(.horizontal, 36)
+                                    .padding(.vertical, 16)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                }
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: viewModel.didRequestStillWatchingExit) { _, shouldExit in
+            if shouldExit { onBack() }
+        }
+        .zIndex(24)
     }
 
     @ViewBuilder

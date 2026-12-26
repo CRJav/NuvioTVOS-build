@@ -15,8 +15,9 @@ struct TvDetailsActionInputs {
     var onHostWatchParty: (() -> Void)? = nil
     let onWatchlistClick: () -> Void
     let onWatchedClick: () -> Void
-    var mdbListUserRating: Int? = nil
-    var showMdbListRating: Bool = false
+    var rateTitle: String = L10n.string("details_rate", fallback: "Rate")
+    var rateAccessibilityLabel: String = L10n.string("details_rate", fallback: "Rate")
+    var hasUserRating: Bool = false
     var onRateClick: (() -> Void)? = nil
     var aniListTitle: String? = nil
     var onAniListClick: (() -> Void)? = nil
@@ -109,7 +110,7 @@ struct TvDetailsActionList: View {
     }
 
     /// Order (developer decision 1): Play, Trailer, Watchlist, Watched, then Shuffle, Watch Party,
-    /// MDBList rate, AniList, MyAnimeList, Kitsu when present.
+    /// Rate (connected trackers), AniList, MyAnimeList, Kitsu when present.
     private var items: [TvDetailsActionItem] {
         var items: [TvDetailsActionItem] = []
 
@@ -189,15 +190,14 @@ struct TvDetailsActionList: View {
             ))
         }
 
-        if inputs.showMdbListRating {
-            let onRateClick = inputs.onRateClick
+        if let onRateClick = inputs.onRateClick {
             items.append(TvDetailsActionItem(
                 tag: .rate,
-                title: inputs.mdbListUserRating.map { "\($0)/10" } ?? "Rate on MDBList",
-                systemName: "star.fill",
-                accessibilityLabel: inputs.mdbListUserRating.map { "MDBList rating \($0) out of 10" } ?? "Rate on MDBList",
-                accessibilityHint: "Choose a personal rating on MDBList",
-                action: { onRateClick?() }
+                title: inputs.rateTitle,
+                systemName: inputs.hasUserRating ? "star.fill" : "star",
+                accessibilityLabel: inputs.rateAccessibilityLabel,
+                accessibilityHint: L10n.string("details_rate_hint", fallback: "Rate this title on your connected trackers"),
+                action: onRateClick
             ))
         }
 

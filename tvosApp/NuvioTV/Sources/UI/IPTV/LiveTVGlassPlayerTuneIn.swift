@@ -84,7 +84,8 @@ enum LiveTVGlassTuneInRules {
 
     /// The live playlist's hold-back in target durations: AetherEngine serves its live playlist with at least this
     /// (`LiveEdgePolicy.holdBackSeconds`; the app's 3 s cushion is never deeper), so the item's live edge sits this far
-    /// behind the newest downloaded segment.
+    /// behind the newest downloaded segment. 2.4.1 T3: since engine 7.86 a source that delivers in bursts is served about
+    /// 16 s instead; then this counts too little as downloaded. The rules measure from the live edge, so they decide the same.
     static let HOLD_BACK_TARGET_DURATIONS: Double = 3
 
     /// 2.4 T80 (device check 5 new fault 7): Android's `bufferedPosition - currentPosition` counts everything downloaded.

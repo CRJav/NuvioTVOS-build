@@ -274,6 +274,9 @@ public struct LibraryView: View {
     var profileID: String? = nil
     /// 2.4 T10: plays a recording (URL, meta, its Authorization header); nil keeps the Recordings chip away.
     var onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil
+    var isCovered = false
+    var detailsClosedGeneration: UInt = 0
+    var isActive = true
 
     @State private var sourceMode: LibrarySourceMode = .saved
     /// 2.4 T10: the Live TV switch (observer only; the gate reads `LiveTVGlassSwitch.isOn(profileID:)`).
@@ -297,8 +300,7 @@ public struct LibraryView: View {
     /// `focusedItemID` to nil while the next lazy cell materializes, and
     /// arming instantly on that blip bounces focus back to the previous card.
     @State private var restoreArmTask: Task<Void, Never>?
-    /// Card to actively re-focus once the Details overlay dismisses; captured
-    /// when the tab view gets disabled (overlay up), consumed on re-enable.
+    /// Card to actively re-focus after a full-screen overlay returns.
     @State private var overlayRestoreItemID: String?
     @State private var overlayRestoreGeneration = 0
     @Environment(\.isEnabled) private var isEnabled
@@ -315,7 +317,10 @@ public struct LibraryView: View {
         onOpenCloudLibrary: (() -> Void)? = nil,
         onPlayCloudFile: ((CloudPlaybackSelection) -> Void)? = nil,
         profileID: String? = nil,
-        onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil
+        onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil,
+        isCovered: Bool = false,
+        detailsClosedGeneration: UInt = 0,
+        isActive: Bool = true
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         _cloudViewModel = StateObject(wrappedValue: CloudLibraryViewModel(store: store))
@@ -326,6 +331,9 @@ public struct LibraryView: View {
         self.onPlayCloudFile = onPlayCloudFile
         self.profileID = profileID
         self.onPlayRecording = onPlayRecording
+        self.isCovered = isCovered
+        self.detailsClosedGeneration = detailsClosedGeneration
+        self.isActive = isActive
     }
 
     /// Cloud Library is only reachable for the providers that expose one.
@@ -425,6 +433,25 @@ public struct LibraryView: View {
                                     menuItem(
                                         viewModel.typeLabel(type),
                                         selected: viewModel.contentTypeFilter == type
+                                    )
+                                }
+                            }
+                        }
+
+                        FilterMenu(
+                            label: "\(L10n.string("library_filter_status", fallback: "Status")): \(viewModel.statusFilter?.localizedTitle ?? L10n.string("library_type_all", fallback: "All"))"
+                        ) {
+                            Button { viewModel.statusFilter = nil } label: {
+                                menuItem(
+                                    L10n.string("library_type_all", fallback: "All"),
+                                    selected: viewModel.statusFilter == nil
+                                )
+                            }
+                            ForEach(LibraryListStatus.allCases) { status in
+                                Button { viewModel.statusFilter = status } label: {
+                                    menuItem(
+                                        status.localizedTitle,
+                                        selected: viewModel.statusFilter == status
                                     )
                                 }
                             }
@@ -545,6 +572,9 @@ public struct LibraryView: View {
                 restoreArmTask?.cancel()
                 lastFocusedItemID = newValue
                 shouldRestoreFocus = false
+                if isEnabled, !isCovered, newValue == overlayRestoreItemID {
+                    overlayRestoreItemID = nil
+                }
             } else if lastFocusedItemID != nil {
                 scheduleRestoreArm()
             }
@@ -554,7 +584,7 @@ public struct LibraryView: View {
                 restoreCloudArmTask?.cancel()
                 lastFocusedCloudItemID = newValue
                 shouldRestoreCloudFocus = false
-                if isEnabled, newValue == overlayRestoreCloudItemID { overlayRestoreCloudItemID = nil }
+                if isEnabled, !isCovered, newValue == overlayRestoreCloudItemID { overlayRestoreCloudItemID = nil }
             } else if lastFocusedCloudItemID != nil {
                 scheduleRestoreCloudArm()
             }
@@ -563,19 +593,33 @@ public struct LibraryView: View {
         // `defaultFocus`. While `overlayRestoreItemID` / `overlayRestoreCloudItemID`
         // is set every other card is unfocusable, so the engine can only land back
         // on the saved item -- no scroll-to-top flash.
-        .onChange(of: isEnabled) { _, enabled in
-            if !enabled {
+        .onChange(of: isCovered || !isEnabled) { wasBlocked, blocked in
+            if blocked && !wasBlocked && isActive {
                 overlayRestoreGeneration &+= 1
-                overlayRestoreItemID = focusedItemID ?? lastFocusedItemID
-                overlayRestoreCloudItemID = cloudFocusedKey ?? lastFocusedCloudItemID
-            } else {
-                if let target = overlayRestoreItemID {
-                    restoreOverlayFocus(to: target, generation: overlayRestoreGeneration)
-                }
-                if let cloudTarget = overlayRestoreCloudItemID {
-                    restoreCloudOverlayFocus(to: cloudTarget, generation: overlayRestoreGeneration)
-                }
+                overlayRestoreItemID = sourceMode == .cloud ? nil : (focusedItemID ?? lastFocusedItemID)
+                overlayRestoreCloudItemID = sourceMode == .cloud ? (cloudFocusedKey ?? lastFocusedCloudItemID) : nil
+            } else if !blocked && wasBlocked && isActive {
+                restorePendingOverlayFocus()
             }
+        }
+        .onChange(of: detailsClosedGeneration) { _, _ in
+            guard isActive, !isCovered else { return }
+            restorePendingOverlayFocus(immediate: true)
+        }
+        .onChange(of: isActive) { _, active in
+            guard active else {
+                overlayRestoreGeneration &+= 1
+                overlayRestoreItemID = nil
+                overlayRestoreCloudItemID = nil
+                return
+            }
+            guard !isCovered else { return }
+            restorePendingOverlayFocus()
+        }
+        .onChange(of: sourceMode) { _, _ in
+            overlayRestoreItemID = nil
+            overlayRestoreCloudItemID = nil
+            overlayRestoreGeneration &+= 1
         }
         .task {
             await viewModel.refreshSelectedLibrary(syncWatchedHistory: true)
@@ -712,7 +756,7 @@ public struct LibraryView: View {
                             .foregroundColor(.white.opacity(0.85))
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: LibraryGridMetrics.posterGap) {
+                        LazyVGrid(columns: gridColumns, alignment: .center, spacing: LibraryGridMetrics.posterGap) {
                             ForEach(group.items, id: \.id) { meta in
                                 LibraryItemButton(
                                     item: LibraryStoreItem(meta: meta, addedAt: .distantPast).stremioMeta,
@@ -831,7 +875,7 @@ public struct LibraryView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
-                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: LibraryGridMetrics.posterGap) {
+                        LazyVGrid(columns: gridColumns, alignment: .center, spacing: LibraryGridMetrics.posterGap) {
                             ForEach(viewModel.sortedAndGroupedItems[group] ?? [], id: \.id) { item in
                                 LibraryItemButton(
                                     item: item,
@@ -847,13 +891,15 @@ public struct LibraryView: View {
                                     },
                                     onLongPress: onLongPress.map { cb in { cb(item.asNuvioMeta) } }
                                 ) {
-                                    overlayRestoreItemID = item.id
-                                    lastFocusedItemID = item.id
                                     if let onLibraryContentClick {
                                         guard watchedContextIsCurrent,
                                               let capturedContext = watchedContext.recaptureForCurrentAction() else { return }
+                                        overlayRestoreItemID = item.id
+                                        lastFocusedItemID = item.id
                                         onLibraryContentClick(item.id, item.contentType, capturedContext)
                                     } else {
+                                        overlayRestoreItemID = item.id
+                                        lastFocusedItemID = item.id
                                         onContentClick(item.id, item.contentType)
                                     }
                                 }
@@ -861,6 +907,18 @@ public struct LibraryView: View {
                                     (overlayRestoreItemID != nil && overlayRestoreItemID != item.id)
                                         || !watchedContextIsCurrent
                                 )
+                                .contextMenu {
+                                    ForEach(LibraryListStatus.available(for: item.contentType)) { status in
+                                        Button {
+                                            viewModel.setStatus(status, for: item)
+                                        } label: {
+                                            Label(
+                                                status.localizedTitle,
+                                                systemImage: viewModel.status(for: item) == status ? "checkmark" : status.symbolName
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1109,30 +1167,59 @@ public struct LibraryView: View {
         }
     }
 
-    private func restoreOverlayFocus(to target: String, generation: Int) {
+    private func restorePendingOverlayFocus(immediate: Bool = false) {
+        if sourceMode == .cloud, let target = overlayRestoreCloudItemID {
+            restoreCloudOverlayFocus(to: target, generation: overlayRestoreGeneration, immediate: immediate)
+        } else if sourceMode != .cloud, let target = overlayRestoreItemID {
+            restoreOverlayFocus(to: target, generation: overlayRestoreGeneration, immediate: immediate)
+        }
+    }
+
+    private func restoreOverlayFocus(to target: String, generation: Int, immediate: Bool = false) {
+        if sourceMode == .saved,
+           !viewModel.sortedAndGroupedItems.values.joined().contains(where: { $0.id == target }) {
+            if overlayRestoreGeneration == generation, overlayRestoreItemID == target {
+                overlayRestoreItemID = nil
+            }
+            return
+        }
+        if immediate {
+            guard isActive, !isCovered, isEnabled,
+                  overlayRestoreGeneration == generation, overlayRestoreItemID == target else { return }
+            focusedItemID = target
+            return
+        }
         for delay in [0.12, 0.45] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if overlayRestoreGeneration == generation, overlayRestoreItemID == target {
+                if isActive, !isCovered, isEnabled,
+                   overlayRestoreGeneration == generation, overlayRestoreItemID == target {
                     focusedItemID = target
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if overlayRestoreGeneration == generation, overlayRestoreItemID == target {
                 overlayRestoreItemID = nil
             }
         }
     }
 
-    private func restoreCloudOverlayFocus(to target: String, generation: Int) {
+    private func restoreCloudOverlayFocus(to target: String, generation: Int, immediate: Bool = false) {
+        if immediate {
+            guard isActive, !isCovered, isEnabled,
+                  overlayRestoreGeneration == generation, overlayRestoreCloudItemID == target else { return }
+            cloudFocusedKey = target
+            return
+        }
         for delay in [0.12, 0.45] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if overlayRestoreGeneration == generation, overlayRestoreCloudItemID == target {
+                if isActive, !isCovered, isEnabled,
+                   overlayRestoreGeneration == generation, overlayRestoreCloudItemID == target {
                     cloudFocusedKey = target
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if overlayRestoreGeneration == generation, overlayRestoreCloudItemID == target {
                 overlayRestoreCloudItemID = nil
             }

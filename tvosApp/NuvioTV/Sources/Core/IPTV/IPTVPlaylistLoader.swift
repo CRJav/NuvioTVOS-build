@@ -132,10 +132,16 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
     private var finished = false
     /// 2.2 T6: called outside the lock after each appended chunk; nil for every caller before T6.
     private let progress: (@Sendable (Int64, Int64) -> Void)?
+    private let redirectObserver: (@Sendable (Int, Bool, String?) -> Void)?
 
-    private init(maximumBytes: Int, progress: (@Sendable (Int64, Int64) -> Void)? = nil) {
+    private init(
+        maximumBytes: Int,
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil,
+        redirectObserver: (@Sendable (Int, Bool, String?) -> Void)? = nil
+    ) {
         self.maximumBytes = maximumBytes
         self.progress = progress
+        self.redirectObserver = redirectObserver
     }
 
     /// `progress` (2.2 T6, default nil): bytes read so far and the response's expected length (-1 when unknown).
@@ -143,9 +149,10 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
         _ request: URLRequest,
         in session: URLSession,
         maximumBytes: Int,
-        progress: (@Sendable (Int64, Int64) -> Void)? = nil
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil,
+        redirectObserver: (@Sendable (Int, Bool, String?) -> Void)? = nil
     ) async throws -> IPTVBoundedDownloadResponse {
-        let receiver = IPTVBoundedDataDownloader(maximumBytes: maximumBytes, progress: progress)
+        let receiver = IPTVBoundedDataDownloader(maximumBytes: maximumBytes, progress: progress, redirectObserver: redirectObserver)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 receiver.start(request, in: session, continuation: continuation)
@@ -153,6 +160,12 @@ final class IPTVBoundedDataDownloader: NSObject, URLSessionDataDelegate, @unchec
         } onCancel: {
             DispatchQueue.global(qos: .utility).async { receiver.cancel() }
         }
+    }
+
+    /// Called by the authenticated session's redirect guard so observation
+    /// does not replace or bypass the existing redirect policy.
+    func recordRedirect(status: Int, followed: Bool, detail: String? = nil) {
+        redirectObserver?(status, followed, detail)
     }
 
     private func start(

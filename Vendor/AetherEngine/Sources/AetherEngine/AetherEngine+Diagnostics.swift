@@ -214,6 +214,8 @@ extension AetherEngine {
     func verifyPlacementAgainstLoadedRanges(session: HLSVideoEngine) {
         placementVerificationTask?.cancel()
         guard session.hasPlacementAwaitingMeasurement else { return }
+        // AE#1247: the landing that led to this placement, not whichever seek comes after it.
+        let seekLanding = nativeHost?.lastSeekItemSeconds
         placementVerificationTask = Task { @MainActor [weak self, weak session] in
             var samplesSinceAnswered = 0
             var lastRanges: [(Double, Double)] = []
@@ -233,7 +235,8 @@ extension AetherEngine {
                 // axis at all. Asked as "which run is new here", a later seek's run answers for it
                 // (measured against the picture: 21 s of error, and 41.667 s on the wide fixture).
                 if let run = HLSVideoEngine.placementRunStart(
-                    ranges: ranges, predictedSeam: pending.seam, rawSeam: pending.rawSeam) {
+                    ranges: ranges, predictedSeam: pending.seam, rawSeam: pending.rawSeam,
+                    seekLanding: seekLanding) {
                     session.reconcileAxisWithObservedPlacement(
                         observedItemStart: run.start, itemClock: self.nativeClockSeconds,
                         source: run.source)
@@ -252,7 +255,9 @@ extension AetherEngine {
             }
             guard !Task.isCancelled, let session, let pending = session.pendingPlacement else { return }
             session.resolveUnreadablePlacement(
-                heldInBuffer: HLSVideoEngine.placementIsHeld(ranges: lastRanges, seam: pending.seam),
+                heldInBuffer: HLSVideoEngine.placementIsHeld(
+                    ranges: lastRanges, seam: pending.seam,
+                    seekLanding: seekLanding),
                 answered: session.pendingPlacementDelivery != nil)
         }
     }
@@ -388,6 +393,9 @@ extension AetherEngine {
                     // `avioFetchedMB` does not see at all, so without it the one path doing the
                     // reading is the one path with no counter.
                     + (discFetchedMB > 0 ? "discFetchedMB=\(discFetchedMB) " : "")
+                    // `LoadOptions.sharesSourceBytes`: memory the store holds now and at its peak, and
+                    // what it served instead of the link. Absent when the session has no store.
+                    + Self.sourceByteStoreFragment(self.sourceByteStore?.status)
                     + "cacheCount=\(cacheCount) cacheMB=\(cacheMB) "
                     + "packetsWritten=\(packetsWritten) "
                     + "audioFifo=\(audioFifo) "
@@ -547,7 +555,7 @@ extension AetherEngine {
     func acceptSessionCacheStatus(_ status: SessionCacheStatus, token: UInt64) {
         guard token == sessionCacheStatusToken else { return }
         guard status.cleanupResult != .notRun || nativeVideoSession != nil else { return }
-        diagnostics.sessionCacheStatus = status
+        diagnostics.sessionCacheStatus = status.withSourceStore(sourceByteStore?.status)
     }
 
     /// Read the cache ledger off-main. An old tick must never overwrite a new session or cleanup.
@@ -555,7 +563,10 @@ extension AetherEngine {
         guard let session = nativeVideoSession else { return }
         let token = sessionCacheStatusToken
         let generation = loadGeneration
-        let status = await BlockingWork.detached(priority: .utility) { session.sessionCacheStatus() }.value
+        let byteStore = sourceByteStore
+        let status = await BlockingWork.detached(priority: .utility) {
+            session.sessionCacheStatus().withSourceStore(byteStore?.status)
+        }.value
         guard !Task.isCancelled, sessionCacheStatusToken == token, loadGeneration == generation,
               nativeVideoSession === session else { return }
         diagnostics.sessionCacheStatus = status
@@ -661,7 +672,7 @@ extension AetherEngine {
     /// What the object renderer is doing, for `LiveTelemetry.objectAudio`; nil off `objectAudioRendering`.
     /// AE#1026: both routes render through a `SpatialAudioBridge`, so both report it.
     var objectAudioActivity: ObjectAudioActivity? {
-        softwareHost?.objectAudioActivity ?? nativeVideoSession?.objectAudioActivity
+        softwareHost?.objectAudioActivity ?? nativeVideoSession?.objectAudioActivity ?? audioHost?.objectAudioActivity
     }
 
     /// Cumulative encoded-audio bytes the bridge has emitted this session. Zero when bridge is not active

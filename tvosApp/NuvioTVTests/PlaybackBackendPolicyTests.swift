@@ -1,8 +1,12 @@
 import Foundation
 import Combine
+import CoreGraphics
+import CoreMedia
+import Metal
+import QuartzCore
+import UIKit
 import XCTest
 import AetherEngine
-import SwiftAssRenderer
 @testable import NuvioTV
 
 private func erasePlaybackTestProfileSettings(_ profileID: String) {
@@ -16,7 +20,7 @@ final class PlaybackBackendPolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testHybridDiskCacheEligibilitySkipsLiveAndSportsRequests() {
+    func testHybridDiskCacheEligibilitySkipsLiveButAllowsSportsVOD() {
         let vod = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.mp4")!)
         let live = PlaybackLoadRequest(
             videoURL: URL(string: "https://example.test/channel.ts")!,
@@ -30,7 +34,7 @@ final class PlaybackBackendPolicyTests: XCTestCase {
 
         XCTAssertTrue(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: vod))
         XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: live))
-        XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: sports))
+        XCTAssertTrue(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: sports))
         XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: hls))
         XCTAssertFalse(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: false, request: vod))
         let isoRequest = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
@@ -189,10 +193,10 @@ final class PlaybackBackendPolicyTests: XCTestCase {
             videoURL: URL(string: "https://example.test/movie.iso")!,
             isLiveStream: true
         ), .aether, false), "Live requests keep the 30-second timeout")
-        XCTAssertFalse(shouldGrant(PlaybackLoadRequest(
+        XCTAssertTrue(shouldGrant(PlaybackLoadRequest(
             videoURL: URL(string: "https://example.test/movie.iso")!,
             isSports: true
-        ), .aether, false), "Sports requests keep the 30-second timeout")
+        ), .aether, false), "Sports-only VOD retains the disc startup grace")
         XCTAssertFalse(shouldGrant(request, .mpv, false), "MPV requests keep the 30-second timeout")
         XCTAssertFalse(shouldGrant(request, .aether, true), "One load can receive only one additional window")
     }
@@ -270,24 +274,26 @@ final class PlaybackBackendPolicyTests: XCTestCase {
             graceAlreadyGranted: false
         ), "A matching terminal event clears the replacement load")
 
-        for request in [
-            PlaybackLoadRequest(
+        for (request, expectedGrace) in [
+            (PlaybackLoadRequest(
                 videoURL: URL(string: "https://example.test/channel.ts")!,
                 isLiveStream: true
-            ),
-            PlaybackLoadRequest(
+            ), false),
+            (PlaybackLoadRequest(
                 videoURL: URL(string: "https://example.test/event.mp4")!,
                 isSports: true
-            )
+            ), true)
         ] {
             coordinator.load(request)
             let generation = coordinator.loadGeneration
             witness.reset()
             witness.arm(entryID: 43)
-            XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            XCTAssertEqual(coordinator.shouldGrantStartupWatchdogGrace(
                 generation: generation,
                 graceAlreadyGranted: false
-            ), "Live and sports requests keep the existing no-grace scope")
+            ), expectedGrace, expectedGrace
+                ? "Sports-only VOD can use startup grace"
+                : "Live requests keep the existing no-grace scope")
         }
 
         coordinator.load(remoteVOD)
@@ -335,6 +341,68 @@ final class PlaybackBackendPolicyTests: XCTestCase {
             generation: coordinator.loadGeneration,
             graceAlreadyGranted: true
         ), "One load can receive only one coordinator grace window")
+    }
+
+    @MainActor
+    func testAetherStartupWatchdogGraceIsDeniedOncePlayerHasEndedOrErrored() throws {
+        let progress = AetherStartupLoadCheckpointWitness(
+            ownerLoadGeneration: 4,
+            engineGenerationFloor: 9,
+            progressGeneration: 9,
+            checkpoint: .containerOpened
+        )
+        XCTAssertTrue(AetherRemoteStartupWatchdogGracePolicy.shouldGrantGrace(
+            progress: progress,
+            loadGeneration: 4,
+            isPlayerEnded: false,
+            currentErrorMessage: ""
+        ))
+        XCTAssertFalse(AetherRemoteStartupWatchdogGracePolicy.shouldGrantGrace(
+            progress: progress,
+            loadGeneration: 4,
+            isPlayerEnded: true,
+            currentErrorMessage: ""
+        ), "An Aether session that already reached .ended must not be granted startup watchdog grace")
+        XCTAssertFalse(AetherRemoteStartupWatchdogGracePolicy.shouldGrantGrace(
+            progress: progress,
+            loadGeneration: 4,
+            isPlayerEnded: false,
+            currentErrorMessage: "Source failed"
+        ), "An Aether session that already errored must not be granted startup watchdog grace")
+
+        let discRequest = PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.iso")!)
+        XCTAssertFalse(AetherDiscStartupWatchdogGracePolicy.shouldGrantGrace(
+            request: discRequest,
+            backend: .aether,
+            loadGeneration: 4,
+            dispatchedLoadGeneration: 4,
+            progress: progress,
+            graceAlreadyGranted: false,
+            isPlayerEnded: true
+        ), "Disc grace must also be denied once playback reached .ended")
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "AetherEngine" },
+            loadDispatcher: { request, _, generation in
+                aether.load(request, generation: generation)
+            }
+        )
+        defer { coordinator.stopAll() }
+
+        coordinator.load(PlaybackLoadRequest(videoURL: URL(string: "https://example.test/movie.mp4")!))
+        let generation = coordinator.loadGeneration
+        aether.applyPhase(.ended, engineIsBuffering: false)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: generation,
+            graceAlreadyGranted: false
+        ))
+        aether.applyPhase(.error("Source failed"), engineIsBuffering: false)
+        XCTAssertFalse(coordinator.shouldGrantStartupWatchdogGrace(
+            generation: generation,
+            graceAlreadyGranted: false
+        ))
     }
 
     func testDebridAndTorrentAcceptISOExtensions() {
@@ -391,6 +459,28 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         ))
         XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: firstGeneration))
         XCTAssertEqual(coordinator.activeBackend, .aether)
+    }
+
+    @MainActor
+    func testSportsOnlyVODCannotRequestAutomaticLiveStartupFallback() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        var dispatched: [(PlaybackLoadRequest, PlayerBackendKind)] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { request, backend, _ in dispatched.append((request, backend)) }
+        )
+        defer { coordinator.stopAll() }
+
+        coordinator.load(PlaybackLoadRequest(
+            videoURL: URL(string: "https://example.test/event.mp4")!,
+            isSports: true
+        ))
+        let generation = coordinator.loadGeneration
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertFalse(coordinator.lastRequest?.isLiveStream ?? true)
+        XCTAssertFalse(coordinator.requestLiveStartupFallback(generation: generation))
+        XCTAssertEqual(dispatched.map { $0.1 }, [.aether])
     }
 
     func testAetherLifecycleRetriesOneActiveCancellationOnly() {
@@ -2361,25 +2451,30 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         XCTAssertTrue(showResult.allowAutomaticFallback)
     }
 
-    func testAutoEngineSelectsMPVForAnimeMetadata() {
-        let animeResult = PlaybackBackendPolicy.resolve(
-            .init(
-                urlString: "https://cdn.example/stream/12345.mkv",
-                separateAudioURL: nil,
-                streamName: "Jujutsu Kaisen",
-                streamDescription: "Episode 1",
-                filename: "Jujutsu.Kaisen.E01.mkv",
-                engineSetting: .auto,
-                requiresMPVAudioControls: false,
-                assMode: .off,
-                isAnime: true
+    func testAnimeMetadataAndASSScaleKeepAetherPrimaryInAuto() {
+        for (url, assMode) in [
+            ("https://cdn.example/stream/12345.mkv", PlaybackASSMode.off),
+            ("https://cdn.example/anime/stream/12345.mkv", PlaybackASSMode.scale)
+        ] {
+            let result = PlaybackBackendPolicy.resolve(
+                .init(
+                    urlString: url,
+                    separateAudioURL: nil,
+                    streamName: "Jujutsu Kaisen",
+                    streamDescription: "Episode 1",
+                    filename: "Jujutsu.Kaisen.E01.mkv",
+                    engineSetting: .auto,
+                    requiresMPVAudioControls: false,
+                    assMode: assMode,
+                    isAnime: true
+                )
             )
-        )
-        XCTAssertEqual(animeResult.backend, .mpv)
-        XCTAssertTrue(animeResult.reason.contains("Anime content detected"))
+            XCTAssertEqual(result.backend, .aether)
+            XCTAssertTrue(result.allowAutomaticFallback)
+        }
     }
 
-    func testAutoEngineSelectsMPVForAnimeReleaseGroups() {
+    func testAnimeReleaseGroupsKeepAetherPrimaryInAuto() {
         let subsPleaseResult = PlaybackBackendPolicy.resolve(
             .init(
                 urlString: "https://cdn.example/stream/play",
@@ -2393,8 +2488,8 @@ final class PlaybackBackendPolicyTests: XCTestCase {
                 isAnime: false
             )
         )
-        XCTAssertEqual(subsPleaseResult.backend, .mpv)
-        XCTAssertTrue(subsPleaseResult.reason.contains("Anime content detected"))
+        XCTAssertEqual(subsPleaseResult.backend, .aether)
+        XCTAssertTrue(subsPleaseResult.allowAutomaticFallback)
 
         let eraiRawsResult = PlaybackBackendPolicy.resolve(
             .init(
@@ -2409,8 +2504,25 @@ final class PlaybackBackendPolicyTests: XCTestCase {
                 isAnime: false
             )
         )
-        XCTAssertEqual(eraiRawsResult.backend, .mpv)
-        XCTAssertTrue(eraiRawsResult.reason.contains("Anime content detected"))
+        XCTAssertEqual(eraiRawsResult.backend, .aether)
+        XCTAssertTrue(eraiRawsResult.allowAutomaticFallback)
+    }
+
+    func testAnimeURLRespectsForcedEngineAndFallbackFlags() {
+        let url = "https://cdn.example/anime/stream/12345.mkv"
+        for (setting, expectedBackend) in [(PlayerEngineSetting.aether, PlayerBackendKind.aether), (.mpv, .mpv)] {
+            let result = PlaybackBackendPolicy.resolve(
+                .init(
+                    urlString: url,
+                    engineSetting: setting,
+                    requiresMPVAudioControls: false,
+                    assMode: .scale,
+                    isAnime: true
+                )
+            )
+            XCTAssertEqual(result.backend, expectedBackend)
+            XCTAssertFalse(result.allowAutomaticFallback)
+        }
     }
 
     func testNuvioMetaAnimeDetection() {
@@ -3402,9 +3514,13 @@ final class PlaybackBackendPolicyTests: XCTestCase {
     }
 
     @MainActor
-    private func makeASSFrameTestRenderer() -> (renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder) {
-        let renderer = AssSubtitlesRenderer(fontConfig: FontConfig(
-            fontsPath: URL(fileURLWithPath: NSTemporaryDirectory()), fontProvider: .coreText))
+    private func makeASSFrameTestRenderer(
+        dialogueFontScale: Double? = nil,
+        includesPositionedSign: Bool = false
+    ) -> (renderer: LibassSubtitleRenderer, builder: ASSScriptBuilder) {
+        let renderer = LibassSubtitleRenderer(
+            fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()),
+            dialogueFontScale: dialogueFontScale)
         let header = """
         [Script Info]
         ScriptType: v4.00+
@@ -3417,8 +3533,18 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         Style: AltStyle,Arial,24,&H00FFFF00,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
         """
         let builder = ASSScriptBuilder(header: header)
-        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Same line", start: 1, end: 2))
-        XCTAssertTrue(builder.add(rawEventText: "1,0,AltStyle,,0,0,0,,Same line", start: 3, end: 5))
+        let events: [(String, Double, Double)] = includesPositionedSign
+            ? [
+                ("0,0,Default,,0,0,0,,Ordinary dialogue", 1, 2),
+                ("0,0,Default,,0,0,0,,{\\an7\\pos(960,200)}Positioned sign", 3, 5)
+            ]
+            : [
+                ("0,0,Default,,0,0,0,,Same line", 1, 2),
+                ("1,0,AltStyle,,0,0,0,,Same line", 3, 5)
+            ]
+        for (rawEventText, start, end) in events {
+            XCTAssertTrue(builder.add(rawEventText: rawEventText, start: start, end: end))
+        }
         renderer.setCanvasSize(CGSize(width: 1920, height: 1080), scale: 1)
         renderer.loadTrack(content: builder.script())
         let loadedExpectation = expectation(description: "track loaded")
@@ -3430,14 +3556,43 @@ final class PlaybackBackendPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testASSDialogueFontScaleGrowsDialogueButPreservesPositionedSign() throws {
+        let (ordinaryRenderer, ordinaryBuilder) = makeASSFrameTestRenderer(includesPositionedSign: true)
+        let (scaledRenderer, scaledBuilder) = makeASSFrameTestRenderer(
+            dialogueFontScale: 2,
+            includesPositionedSign: true
+        )
+
+        let ordinaryDialogue = try XCTUnwrap(renderedASSnapshot(
+            ordinaryRenderer, builder: ordinaryBuilder, at: 1.5
+        ).image?.imageRect)
+        let scaledDialogue = try XCTUnwrap(renderedASSnapshot(
+            scaledRenderer, builder: scaledBuilder, at: 1.5
+        ).image?.imageRect)
+        XCTAssertGreaterThan(scaledDialogue.width, ordinaryDialogue.width)
+        XCTAssertGreaterThan(scaledDialogue.height, ordinaryDialogue.height)
+
+        let ordinarySign = try XCTUnwrap(renderedASSnapshot(
+            ordinaryRenderer, builder: ordinaryBuilder, at: 3.5
+        ).image?.imageRect)
+        let scaledSign = try XCTUnwrap(renderedASSnapshot(
+            scaledRenderer, builder: scaledBuilder, at: 3.5
+        ).image?.imageRect)
+        XCTAssertEqual(scaledSign.origin.x, ordinarySign.origin.x, accuracy: 1)
+        XCTAssertEqual(scaledSign.origin.y, ordinarySign.origin.y, accuracy: 1)
+        XCTAssertEqual(scaledSign.width, ordinarySign.width, accuracy: 1)
+        XCTAssertEqual(scaledSign.height, ordinarySign.height, accuracy: 1)
+    }
+
+    @MainActor
     private func eventIdentity(_ builder: ASSScriptBuilder, at offset: TimeInterval) -> [String] {
         ASSRenderCoordinator.activeDialogueIdentity(in: builder.eventIdentitySnapshot(), at: offset)
     }
 
     @MainActor
-    private func renderedASSnapshot(_ renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder,
+    private func renderedASSnapshot(_ renderer: LibassSubtitleRenderer, builder: ASSScriptBuilder,
                                     at offset: TimeInterval) -> ASSRenderSnapshot {
-        var image: ProcessedImage?
+        var image: ASSFrameImage?
         let loadedExpectation = expectation(description: "loadFrame_\(offset)")
         renderer.loadFrame(offset: offset) { rendered in
             image = rendered
@@ -3453,7 +3608,7 @@ final class PlaybackBackendPolicyTests: XCTestCase {
     }
 
     @MainActor
-    private func nilASSnapshot(_ renderer: AssSubtitlesRenderer, builder: ASSScriptBuilder,
+    private func nilASSnapshot(_ renderer: LibassSubtitleRenderer, builder: ASSScriptBuilder,
                                at offset: TimeInterval) -> ASSRenderSnapshot {
         ASSRenderSnapshot(
             offset: offset,
@@ -3461,6 +3616,26 @@ final class PlaybackBackendPolicyTests: XCTestCase {
             dialogueIdentity: eventIdentity(builder, at: offset),
             rendererGeneration: 1,
             rendererID: ObjectIdentifier(renderer))
+    }
+
+    @MainActor
+    private func assRenderTarget(
+        identity: [String],
+        validity: Range<Double>,
+        at offset: TimeInterval,
+        renderer: LibassSubtitleRenderer,
+        timelineRevision: Int = 3,
+        playbackRevision: Int = 7
+    ) -> ASSRenderCoordinator.RenderTarget {
+        ASSRenderCoordinator.RenderTarget(
+            offset: offset,
+            identity: identity,
+            validity: validity,
+            rendererGeneration: 1,
+            rendererID: ObjectIdentifier(renderer),
+            timelineRevision: timelineRevision,
+            playbackRevision: playbackRevision
+        )
     }
 
     @MainActor
@@ -3559,10 +3734,1691 @@ final class PlaybackBackendPolicyTests: XCTestCase {
         XCTAssertTrue(subview?.isHidden ?? false)
     }
 
-    @MainActor
-    func testASSRenderCoordinatorPresentationPipelineLeadIs150ms() {
-        XCTAssertEqual(ASSRenderCoordinator.presentationPipelineLeadSeconds, 0.150, accuracy: 0.001)
+    private var libassTestHeader: String {
+        """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 1920
+        PlayResY: 1080
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+        """
     }
+
+    @MainActor
+    private func loadedLibassRenderer(script: String) -> LibassSubtitleRenderer {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        renderer.setCanvasSize(CGSize(width: 1920, height: 1080), scale: 1)
+        renderer.loadTrack(content: script)
+        return renderer
+    }
+
+    @MainActor
+    private func libassFrame(_ renderer: LibassSubtitleRenderer, at offset: TimeInterval) -> ASSFrameImage? {
+        var image: ASSFrameImage?
+        let rendered = expectation(description: "libass frame at \(offset)")
+        renderer.loadFrame(offset: offset) { frame in
+            image = frame
+            rendered.fulfill()
+        }
+        wait(for: [rendered], timeout: 2.0)
+        return image
+    }
+
+    /// A line arriving while another shows (cues come about a second ahead) used to reload the
+    /// whole script and hide the line on screen until the next one started.
+    @MainActor
+    func testLibassLineAddedLaterKeepsTheLineOnScreen() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,First line", start: 1, end: 3))
+        let renderer = loadedLibassRenderer(script: builder.script())
+        let before = try XCTUnwrap(libassFrame(renderer, at: 2.0))
+
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Second line", start: 3.1, end: 5))
+        let added = try XCTUnwrap(builder.eventIdentitySnapshot().last?.identity)
+        renderer.appendEvents([added])
+
+        let after = try XCTUnwrap(libassFrame(renderer, at: 2.2))
+        XCTAssertTrue(after.image === before.image)
+        XCTAssertNil(libassFrame(renderer, at: 3.05))
+        XCTAssertNotNil(libassFrame(renderer, at: 4.0))
+    }
+
+    @MainActor
+    func testLibassWholeScriptReloadKeepsAnUnchangedLine() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Line", start: 1, end: 3))
+        let renderer = loadedLibassRenderer(script: builder.script())
+        XCTAssertNotNil(libassFrame(renderer, at: 2.0))
+
+        renderer.loadTrack(content: builder.script())
+        XCTAssertNotNil(libassFrame(renderer, at: 2.1))
+    }
+
+    /// libass stacks overlapping lines of a layer by ReadOrder; lines added later are numbered
+    /// as a whole script numbers them (by start, then arrival).
+    @MainActor
+    func testLibassLinesAddedLaterStackLikeAWholeScript() throws {
+        let early = "0,0,Default,,0,0,0,,Earlier start that arrived later"
+        let late = "0,0,Default,,0,0,0,,Later start"
+        let whole = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(whole.add(rawEventText: late, start: 2, end: 5))
+        XCTAssertTrue(whole.add(rawEventText: early, start: 1, end: 5))
+        let wholeRenderer = loadedLibassRenderer(script: whole.script())
+
+        let partial = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(partial.add(rawEventText: late, start: 2, end: 5))
+        let appendedRenderer = loadedLibassRenderer(script: partial.script())
+        XCTAssertTrue(partial.add(rawEventText: early, start: 1, end: 5))
+        let earlyLine = try XCTUnwrap(partial.eventIdentitySnapshot().first?.identity)
+        appendedRenderer.appendEvents([earlyLine])
+
+        let wholeFrame = try XCTUnwrap(libassFrame(wholeRenderer, at: 3))
+        let appendedFrame = try XCTUnwrap(libassFrame(appendedRenderer, at: 3))
+        XCTAssertEqual(appendedFrame.imageRect, wholeFrame.imageRect)
+        XCTAssertEqual(
+            appendedFrame.pieces.map { $0.image.dataProvider?.data as Data? },
+            wholeFrame.pieces.map { $0.image.dataProvider?.data as Data? }
+        )
+    }
+
+    /// Lines added in start order, as playback brings them, are numbered by continuing the count;
+    /// they stack the same as in a whole script.
+    @MainActor
+    func testLibassLinesAddedInStartOrderStackLikeAWholeScript() throws {
+        let lines = (0..<6).map { "0,0,Default,,0,0,0,,Line \($0)" }
+        let whole = ASSScriptBuilder(header: libassTestHeader)
+        for (index, line) in lines.enumerated() {
+            XCTAssertTrue(whole.add(rawEventText: line, start: 1 + Double(index) * 0.1, end: 5))
+        }
+        let wholeRenderer = loadedLibassRenderer(script: whole.script())
+
+        let partial = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(partial.add(rawEventText: lines[0], start: 1, end: 5))
+        let appendedRenderer = loadedLibassRenderer(script: partial.script())
+        for (index, line) in lines.enumerated().dropFirst() {
+            let start = 1 + Double(index) * 0.1
+            XCTAssertTrue(partial.add(rawEventText: line, start: start, end: 5))
+            let event = try XCTUnwrap(ASSRenderCoordinator.scriptEvent(line, start: start, end: 5))
+            appendedRenderer.appendEvents([event.identity])
+        }
+
+        let wholeFrame = try XCTUnwrap(libassFrame(wholeRenderer, at: 3))
+        let appendedFrame = try XCTUnwrap(libassFrame(appendedRenderer, at: 3))
+        XCTAssertEqual(appendedFrame.imageRect, wholeFrame.imageRect)
+        XCTAssertEqual(
+            appendedFrame.pieces.map { $0.image.dataProvider?.data as Data? },
+            wholeFrame.pieces.map { $0.image.dataProvider?.data as Data? }
+        )
+    }
+
+    /// Lines far apart get a picture each, so a title at the top and dialogue at the bottom
+    /// no longer make one picture of the whole screen between them.
+    @MainActor
+    func testLibassFarApartLinesGetAPictureEach() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,{\\an8}Title at the top", start: 1, end: 5))
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Dialogue at the bottom", start: 1, end: 5))
+        let renderer = loadedLibassRenderer(script: builder.script())
+        let frame = try XCTUnwrap(libassFrame(renderer, at: 2))
+
+        XCTAssertEqual(frame.pieces.count, 2)
+        let piecePixels = frame.pieces.reduce(0) { $0 + $1.image.width * $1.image.height }
+        let unionPixels = Int(frame.imageRect.width * frame.imageRect.height)
+        XCTAssertLessThan(piecePixels * 4, unionPixels)
+        for piece in frame.pieces {
+            XCTAssertEqual(CGFloat(piece.image.width), piece.rect.width, "shown at its own size")
+            XCTAssertEqual(CGFloat(piece.image.height), piece.rect.height)
+            XCTAssertTrue(frame.imageRect.contains(piece.rect))
+        }
+    }
+
+    /// While a sign moves, the dialogue's picture is the one already made, so only the sign is
+    /// blended again and handed to the screen.
+    @MainActor
+    func testLibassKeepsTheUnchangedPictureWhileASignMoves() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Dialogue at the bottom", start: 1, end: 5))
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,{\\an7\\move(100,100,900,100)}Moving sign",
+            start: 1,
+            end: 5
+        ))
+        let renderer = loadedLibassRenderer(script: builder.script())
+        let first = try XCTUnwrap(libassFrame(renderer, at: 2))
+        let second = try XCTUnwrap(libassFrame(renderer, at: 3))
+        XCTAssertEqual(first.pieces.count, 2)
+        XCTAssertEqual(second.pieces.count, 2)
+
+        func lowest(_ frame: ASSFrameImage) throws -> ASSFrameImage.Piece {
+            try XCTUnwrap(frame.pieces.max { $0.rect.maxY < $1.rect.maxY })
+        }
+        func highest(_ frame: ASSFrameImage) throws -> ASSFrameImage.Piece {
+            try XCTUnwrap(frame.pieces.min { $0.rect.minY < $1.rect.minY })
+        }
+        XCTAssertTrue(try lowest(first).image === lowest(second).image)
+        XCTAssertGreaterThan(try highest(second).rect.minX, try highest(first).rect.minX + 100)
+        XCTAssertFalse(try highest(first).image === highest(second).image)
+    }
+
+    func testASSPieceGroupsJoinNearLayersAndKeepFarOnesApart() {
+        let rects = [
+            ASSPixelRect(minX: 0, minY: 0, maxX: 100, maxY: 50),
+            ASSPixelRect(minX: 0, minY: 1000, maxX: 100, maxY: 1050),
+            ASSPixelRect(minX: 110, minY: 0, maxX: 200, maxY: 50),
+            ASSPixelRect(minX: 5, minY: 5, maxX: 5, maxY: 40),
+            ASSPixelRect(minX: 50, minY: 1010, maxX: 300, maxY: 1040),
+        ]
+        let groups = LibassSubtitleRenderer.pieceGroups(rects, gap: 16)
+        XCTAssertEqual(groups.map(\.members).sorted { $0[0] < $1[0] }, [[0, 2], [1, 4]],
+                       "near layers join, an empty one is left out, each keeps libass's order")
+        XCTAssertEqual(Set(groups.map(\.bounds)), [
+            ASSPixelRect(minX: 0, minY: 0, maxX: 200, maxY: 50),
+            ASSPixelRect(minX: 0, minY: 1000, maxX: 300, maxY: 1050),
+        ])
+
+        // A layer bridging two areas joins them, whatever order the layers come in.
+        let bridged = LibassSubtitleRenderer.pieceGroups([
+            ASSPixelRect(minX: 0, minY: 0, maxX: 10, maxY: 10),
+            ASSPixelRect(minX: 500, minY: 0, maxX: 510, maxY: 10),
+            ASSPixelRect(minX: 0, minY: 0, maxX: 510, maxY: 10),
+        ], gap: 16)
+        XCTAssertEqual(bridged.map(\.members), [[0, 1, 2]])
+    }
+
+    func testASSPieceGroupsPastTheLimitMergeWhereLeastAreaIsAdded() {
+        let rects = [
+            ASSPixelRect(minX: 0, minY: 0, maxX: 10, maxY: 10),
+            ASSPixelRect(minX: 1000, minY: 0, maxX: 1010, maxY: 10),
+            ASSPixelRect(minX: 40, minY: 0, maxX: 50, maxY: 10),
+        ]
+        let groups = LibassSubtitleRenderer.pieceGroups(rects, gap: 16, maximumPieces: 2)
+        XCTAssertEqual(groups.map(\.members).sorted { $0[0] < $1[0] }, [[0, 2], [1]])
+        for (index, group) in groups.enumerated() {
+            for other in groups[(index + 1)...] {
+                XCTAssertFalse(group.bounds.isNear(other.bounds, gap: 0), "pictures never overlap")
+            }
+        }
+    }
+
+    /// The Release blend (8 bits, in place) gives what premultiplied blending in floats gives.
+    func testASSMaskPackingKeepsEveryMaskApartOnItsPage() {
+        let sizes: [(width: Int, height: Int)] = [
+            (300, 40), (500, 80), (900, 30), (5000, 20), (200, 3000), (700, 1500), (100, 10), (1024, 600),
+        ]
+        let packing = LibassSubtitleRenderer.packMasks(sizes, pageWidth: 1024, maximumPageHeight: 2048)
+        XCTAssertEqual(packing.spots.count, sizes.count)
+        var placed: [Int: [(x: Int, y: Int, width: Int, height: Int)]] = [:]
+        for (index, size) in sizes.enumerated() {
+            let spot = packing.spots[index]
+            let page = packing.pages[spot.page]
+            XCTAssertLessThanOrEqual(spot.x + size.width, page.width, "mask \(index) inside its page")
+            XCTAssertLessThanOrEqual(spot.y + size.height, page.height, "mask \(index) inside its page")
+            for other in placed[spot.page, default: []] {
+                let apart = spot.x >= other.x + other.width || other.x >= spot.x + size.width
+                    || spot.y >= other.y + other.height || other.y >= spot.y + size.height
+                XCTAssertTrue(apart, "mask \(index) overlaps another on page \(spot.page)")
+            }
+            placed[spot.page, default: []].append((spot.x, spot.y, size.width, size.height))
+        }
+        // Too wide, or too high, for a shared page: a page of its own, as big as the mask.
+        for index in [3, 4] {
+            let page = packing.spots[index].page
+            XCTAssertEqual(placed[page]?.count, 1)
+            XCTAssertEqual(packing.pages[page].width, sizes[index].width)
+            XCTAssertEqual(packing.pages[page].height, sizes[index].height)
+        }
+        for (index, page) in packing.pages.enumerated() where placed[index]?.count ?? 0 > 1 {
+            XCTAssertLessThanOrEqual(page.width, 1024)
+            XCTAssertLessThanOrEqual(page.height, 2048)
+        }
+    }
+
+    /// The GPU draws the frame from libass's masks; it must look as the composed picture does:
+    /// overlapping layers, a blurred outline, a half-transparent colour.
+    @MainActor
+    func testLibassGPUFrameDrawsWhatThePictureShows() throws {
+        ASSGPUContext.prepare()
+        let deadline = Date().addingTimeInterval(10)
+        while ASSGPUContext.ready == nil, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        let context = try XCTUnwrap(ASSGPUContext.ready, "Metal in the simulator")
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: "0,0,Default,,0,0,0,,Dialogue at the bottom", start: 1, end: 5))
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,{\\an7\\pos(200,200)\\bord6\\blur4\\c&H00FFFF&}Glowing sign",
+            start: 1, end: 5
+        ))
+        XCTAssertTrue(builder.add(
+            rawEventText: "1,0,Default,,0,0,0,,{\\an7\\pos(260,215)\\1a&H80&\\c&HFF4020&\\fs80}Over it",
+            start: 1, end: 5
+        ))
+        let pictureRenderer = loadedLibassRenderer(script: builder.script())
+        let gpuRenderer = LibassSubtitleRenderer(
+            fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()), gpuFrames: true
+        )
+        gpuRenderer.setCanvasSize(CGSize(width: 1920, height: 1080), scale: 1)
+        gpuRenderer.loadTrack(content: builder.script())
+        let picture = try XCTUnwrap(libassFrame(pictureRenderer, at: 2))
+        let gpuImage = try XCTUnwrap(libassFrame(gpuRenderer, at: 2))
+        XCTAssertTrue(gpuImage.pieces.isEmpty)
+        let frame = try XCTUnwrap(gpuImage.gpu)
+        XCTAssertEqual(frame.canvasWidth, 1920)
+        XCTAssertEqual(frame.canvasHeight, 1080)
+        XCTAssertGreaterThan(frame.quads.count, 3)
+
+        let width = 1920, height = 1080
+        let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        targetDescriptor.usage = [.renderTarget, .shaderRead]
+        targetDescriptor.storageMode = .shared
+        let target = try XCTUnwrap(context.device.makeTexture(descriptor: targetDescriptor))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        let commands = try XCTUnwrap(context.queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commands.makeRenderCommandEncoder(descriptor: pass))
+        ASSMetalPresenter.encode(frame, pipeline: context.pipeline, into: encoder)
+        encoder.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        var drawn = [UInt8](repeating: 0, count: width * height * 4)
+        drawn.withUnsafeMutableBytes { bytes in
+            target.getBytes(bytes.baseAddress!, bytesPerRow: width * 4,
+                            from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        }
+
+        var composed = [UInt8](repeating: 0, count: width * height * 4)
+        composed.withUnsafeMutableBytes { bytes in
+            guard let cg = CGContext(
+                data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return }
+            cg.interpolationQuality = .none
+            for piece in picture.pieces {
+                cg.draw(piece.image, in: CGRect(
+                    x: piece.rect.minX, y: CGFloat(height) - piece.rect.maxY,
+                    width: piece.rect.width, height: piece.rect.height
+                ))
+            }
+        }
+
+        var covered = 0, different = 0, largest = 0
+        for index in stride(from: 0, to: drawn.count, by: 4) where drawn[index + 3] > 0 || composed[index + 3] > 0 {
+            covered += 1
+            let difference = (0..<4).map { abs(Int(drawn[index + $0]) - Int(composed[index + $0])) }.max() ?? 0
+            largest = max(largest, difference)
+            if difference > 3 { different += 1 }
+        }
+        XCTAssertGreaterThan(covered, 10_000)
+        XCTAssertLessThan(Double(different), Double(covered) * 0.001, "largest difference \(largest)")
+    }
+
+    @MainActor
+    func testASSHostViewShowsGPUFramesInAMetalLayer() throws {
+        ASSGPUContext.prepare()
+        let deadline = Date().addingTimeInterval(10)
+        while ASSGPUContext.ready == nil, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        _ = try XCTUnwrap(ASSGPUContext.ready)
+        let drive = ASSPresentationDrive()
+        let signal = PassthroughSubject<ASSRenderCoordinator.ReloadEvent, Never>()
+        let gpuRenderer = LibassSubtitleRenderer(
+            fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()), gpuFrames: true
+        )
+        let metalView = ASSFrameHostView(
+            renderer: gpuRenderer, reloadSignal: signal, onCanvasSizeChanged: nil, presentationDrive: drive
+        )
+        XCTAssertTrue(metalView.subviews.isEmpty)
+        XCTAssertTrue(metalView.layer.sublayers?.contains { $0 is CAMetalLayer } == true)
+        metalView.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        metalView.layoutIfNeeded()
+        let metalLayer = try XCTUnwrap(metalView.layer.sublayers?.compactMap { $0 as? CAMetalLayer }.first)
+        XCTAssertEqual(metalLayer.frame, metalView.bounds)
+        XCTAssertGreaterThan(metalLayer.drawableSize.width, 0)
+
+        // Only while it is on screen does the drive know a presenter shows the renderer.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        window.addSubview(metalView)
+        XCTAssertTrue(drive.hasPresenter(for: ObjectIdentifier(gpuRenderer)))
+        metalView.removeFromSuperview()
+        XCTAssertFalse(drive.hasPresenter(for: ObjectIdentifier(gpuRenderer)))
+
+        let pictureView = ASSFrameHostView(
+            renderer: LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory())),
+            reloadSignal: signal, onCanvasSizeChanged: nil, presentationDrive: drive
+        )
+        XCTAssertEqual(pictureView.subviews.count, 1, "a renderer of pictures keeps the image views")
+    }
+
+    func testASSPresentationDriveListsTheVideoFramesToDrawFor() {
+        let drive = ASSPresentationDrive()
+        let frame = { (index: Int) in CMTime(value: CMTimeValue(index * 40), timescale: 1000) }
+        for index in 0..<50 { drive.noteVideoFrame(presentation: frame(index), generation: 7) }
+
+        // Nothing drawn yet: the frame on screen, then the ones up to the limit.
+        var listed = drive.videoFrames(after: nil, onScreen: 1.01, through: 1.2)
+        XCTAssertEqual(listed.frames, (25...30).map(frame))
+        XCTAssertEqual(listed.generation, 7)
+        // Then only those after the last drawn.
+        listed = drive.videoFrames(after: frame(30), onScreen: 1.1, through: 1.32)
+        XCTAssertEqual(listed.frames, [frame(31), frame(32), frame(33)])
+        XCTAssertTrue(drive.videoFrames(after: frame(49), onScreen: 2, through: 3).frames.isEmpty)
+
+        // A seek: a new generation starts the list again.
+        drive.noteVideoFrame(presentation: frame(10), generation: 9)
+        drive.noteVideoFrame(presentation: frame(11), generation: 9)
+        listed = drive.videoFrames(after: nil, onScreen: 0.0, through: 1)
+        XCTAssertEqual(listed.frames, [frame(10), frame(11)])
+        XCTAssertEqual(listed.generation, 9)
+        // A frame at or before the last one restarts the run from there.
+        drive.noteVideoFrame(presentation: frame(11), generation: 9)
+        XCTAssertEqual(drive.videoFrames(after: nil, onScreen: 0, through: 1).frames, [frame(10), frame(11)])
+
+        // The subtitle time of a frame: its time less the delay, without the display lead.
+        var timebase: CMTimebase?
+        _ = CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(),
+                                            timebaseOut: &timebase)
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        drive.setPlan(rendererID: ObjectIdentifier(renderer), timebase: timebase!, shift: 0.08 - 0.5, lead: 0.08)
+        let plan = drive.plan(for: ObjectIdentifier(renderer))
+        XCTAssertEqual(plan?.subtitleTime(ofVideoFrameAt: 10) ?? 0, 9.5, accuracy: 1e-9)
+
+        XCTAssertNil(drive.currentVideoClock)
+        drive.setVideoClock(timebase, lead: 0.08)
+        XCTAssertTrue(drive.currentVideoClock?.timebase === timebase)
+        drive.setVideoClock(nil, lead: 0.08)
+        XCTAssertNil(drive.currentVideoClock)
+    }
+
+    /// 24 fps frames muxed in decode order (a B-frame pyramid), item time = source time - 100.
+    private func noteItemFrames(
+        _ range: Range<Int>, in list: ASSItemFrameTimes, epoch: UInt64, shift: Double = 100
+    ) {
+        for start in stride(from: range.lowerBound, to: range.upperBound, by: 4) {
+            for index in [start, start + 3, start + 1, start + 2] where range.contains(index) {
+                list.note(
+                    source: CMTime(seconds: Double(index) / 24 + shift, preferredTimescale: 90_000),
+                    item: CMTime(value: CMTimeValue(index * 1000), timescale: 24_000),
+                    epoch: epoch
+                )
+            }
+        }
+    }
+
+    func testASSItemFrameTimesListTheFramesAVPlayerShows() throws {
+        let list = ASSItemFrameTimes()
+        let axis = PresentationAxisMap.anchored(shiftSeconds: 100)
+        func frames(after: Int? = nil, onScreen: Double, through: Double, limit: Int = 100,
+                    axis map: PresentationAxisMap? = nil) -> [ASSFrameTime]? {
+            list.frames(
+                after: after.map { CMTime(value: CMTimeValue($0 * 1000), timescale: 24_000) },
+                onScreen: onScreen, through: through, limit: limit, delay: 0.5, axis: map ?? axis
+            )
+        }
+        XCTAssertNil(frames(onScreen: 0, through: 1), "no frames yet")
+        noteItemFrames(0..<240, in: list, epoch: 5)
+
+        // Sorted, from the one on screen, each with the subtitle time of its source.
+        var listed = try XCTUnwrap(frames(onScreen: 49.5 / 24, through: 52.5 / 24))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [49, 50, 51, 52])
+        XCTAssertEqual(listed[0].presentation, CMTime(value: 49_000, timescale: 24_000), "the exact time written")
+        XCTAssertEqual(listed[0].subtitle, 49.0 / 24 + 99.5, accuracy: 0.0001)
+        listed = try XCTUnwrap(frames(after: 50, onScreen: 49.5 / 24, through: 5, limit: 2))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [51, 52])
+        // Drawn long ago (a skip ahead): from the picture on, not everything in between.
+        listed = try XCTUnwrap(frames(after: 3, onScreen: 200.5 / 24, through: 202 / 24))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [200, 201, 202])
+        // Past the last known frame for long: not known.
+        XCTAssertNotNil(frames(onScreen: 10.5, through: 11))
+        XCTAssertNil(frames(onScreen: 13, through: 14))
+
+        // A skip starts muxing again at frame 120, on another axis; the frames before it stay.
+        noteItemFrames(120..<240, in: list, epoch: 8, shift: 100.2)
+        noteItemFrames(0..<240, in: list, epoch: 6, shift: 7)
+        var seams = axis
+        seams.appendSeam(shiftSeconds: 100.2, activatingAtItemSeconds: 5)
+        listed = try XCTUnwrap(frames(onScreen: 118.5 / 24, through: 121.5 / 24, axis: seams))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [118, 119, 120, 121])
+        XCTAssertEqual(listed[1].subtitle, 119.0 / 24 + 99.5, accuracy: 0.0001)
+        XCTAssertEqual(listed[2].subtitle, 120.0 / 24 + 99.7, accuracy: 0.0001)
+
+        // AVPlayer turned out to hold the stretch 0.3 s later than it was written.
+        let moved = PresentationAxisMap.anchored(shiftSeconds: 99.7)
+        listed = try XCTUnwrap(frames(onScreen: 48.5 / 24 + 0.3, through: 50.5 / 24 + 0.3, axis: moved))
+        XCTAssertEqual(listed.count, 3)
+        XCTAssertEqual(listed[0].presentation.seconds, 2.3, accuracy: 0.001)
+        XCTAssertEqual(listed[0].subtitle, 101.5, accuracy: 0.001)
+    }
+
+    /// MPVKit/Sources/_LibassNEON has to come from the libass version it is linked into.
+    func testLibassMatchesItsARMRoutines() {
+        XCTAssertEqual(LibassSubtitleRenderer.libassVersion, 0x0170_5000, "update MPVKit/Sources/_LibassNEON too")
+    }
+
+    func testASSItemFrameTimesTakeFramesShownBeforeTheFirstMuxedOne() throws {
+        let list = ASSItemFrameTimes()
+        noteItemFrames(0..<100, in: list, epoch: 1)
+        // An open group: frame 52 comes first, then 50 and 51, which show before it.
+        for index in [52, 50, 51, 53] {
+            list.note(
+                source: CMTime(seconds: Double(index) / 24 + 200, preferredTimescale: 90_000),
+                item: CMTime(value: CMTimeValue(index * 1000), timescale: 24_000), epoch: 2
+            )
+        }
+        let listed = try XCTUnwrap(list.frames(
+            after: nil, onScreen: 48.5 / 24, through: 60, limit: 100, delay: 0, axis: PresentationAxisMap()
+        ))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [48, 49, 50, 51, 52, 53])
+        XCTAssertEqual(listed.map { $0.subtitle > 150 }, [false, false, true, true, true, true])
+    }
+
+    /// Resume of a title just closed: the engine reports every segment it kept, then muxes on from
+    /// where they end, or one of them again.
+    func testASSItemFrameTimesTakeAWholeFilmKeptFromTheLastTime() throws {
+        let list = ASSItemFrameTimes()
+        let film = 3 * 3600 * 24
+        XCTAssertLessThan(film, ASSItemFrameTimes.capacity)
+        let start = Date()
+        noteItemFrames(0..<film, in: list, epoch: 3)
+        XCTAssertLessThan(-start.timeIntervalSinceNow, 5)
+        func frames(at index: Int, limit: Int = 3) -> [ASSFrameTime]? {
+            list.frames(after: nil, onScreen: (Double(index) + 0.5) / 24, through: .infinity, limit: limit, delay: 0, axis: PresentationAxisMap())
+        }
+        for index in [0, film / 2, film - 3] {
+            XCTAssertEqual(frames(at: index)?.map { Int(($0.presentation.seconds * 24).rounded()) }, [index, index + 1, index + 2])
+        }
+        // Muxed again in the same epoch, a fraction of a millisecond off: one frame, the later one.
+        for index in 1000..<1004 {
+            list.note(
+                source: CMTime(seconds: Double(index) / 24 + 300, preferredTimescale: 90_000),
+                item: CMTime(value: CMTimeValue(index * 1000 + 12), timescale: 24_000), epoch: 3
+            )
+        }
+        let listed = try XCTUnwrap(frames(at: 999, limit: 6))
+        XCTAssertEqual(listed.map { Int(($0.presentation.seconds * 24).rounded()) }, [999, 1000, 1001, 1002, 1003, 1004])
+        XCTAssertEqual(listed.map { $0.subtitle > 330 }, [false, true, true, true, true, false])
+    }
+
+    func testASSFrameScheduleSkipsFramesThatCannotBeReady() {
+        let frames = (10..<20).map {
+            ASSFrameTime(presentation: CMTime(value: CMTimeValue($0 * 40), timescale: 1000), subtitle: Double($0) * 0.04)
+        }
+        XCTAssertEqual(ASSFrameSchedule.next(frames, ready: 0.3), frames[0], "in time: in order")
+        XCTAssertEqual(ASSFrameSchedule.next(frames, ready: 0.41), frames[1], "0.40 s cannot be ready")
+        XCTAssertEqual(ASSFrameSchedule.next(frames, ready: 0.55), frames[4])
+        XCTAssertEqual(ASSFrameSchedule.next(frames, ready: 5), frames[9], "all late: the newest")
+        XCTAssertNil(ASSFrameSchedule.next([], ready: 0))
+        XCTAssertEqual(ASSFrameSchedule.expectedCost(after: 0.05, previous: 0.01), 0.05)
+        XCTAssertEqual(ASSFrameSchedule.expectedCost(after: 0, previous: 0.05), 0.04, accuracy: 1e-9)
+    }
+
+    func testASSPresentationDriveListsRefreshesWhereNoFramesAreKnown() throws {
+        let itemFrames = ASSItemFrameTimes()
+        let drive = ASSPresentationDrive(itemFrames: itemFrames)
+        var timebase: CMTimebase?
+        _ = CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(),
+                                            timebaseOut: &timebase)
+        let clockTimebase = try XCTUnwrap(timebase)
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        drive.setPlan(
+            rendererID: ObjectIdentifier(renderer), timebase: clockTimebase, shift: 100 + 0.08 - 0.5, lead: 0.08, delay: 0.5
+        )
+        let plan = try XCTUnwrap(drive.plan(for: ObjectIdentifier(renderer)))
+        func times(_ clock: ASSPresentationDrive.VideoClock, after: Double? = nil, rate: Double = 1) -> [ASSFrameTime] {
+            drive.framesToDraw(
+                after: after.map { CMTime(seconds: $0, preferredTimescale: 1_000_000) },
+                plan: plan, clock: clock, onScreen: 2.005, rate: rate, refresh: 0.02
+            )
+        }
+        let stream = ASSPresentationDrive.VideoClock(timebase: clockTimebase, lead: 0.08, frames: .refreshes)
+        var listed = times(stream)
+        XCTAssertEqual(listed.first?.presentation.seconds ?? 0, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(listed.first?.subtitle ?? 0, 2.01 + 99.5, accuracy: 1e-6, "the middle of the refresh")
+        XCTAssertEqual(listed.count, 16, "0.3 s ahead")
+        XCTAssertEqual(times(stream, after: 2.1).first?.presentation.seconds ?? 0, 2.12, accuracy: 1e-6)
+        XCTAssertEqual(times(stream, rate: 2)[1].presentation.seconds, 2.04, accuracy: 1e-6, "twice as fast")
+        XCTAssertTrue(times(stream, rate: 0).isEmpty)
+
+        // AVPlayer's route goes by the muxed frames, and by the refreshes until there are some.
+        let item = ASSPresentationDrive.VideoClock(
+            timebase: clockTimebase, lead: 0.08, frames: .item(.anchored(shiftSeconds: 100))
+        )
+        XCTAssertEqual(times(item), listed)
+        noteItemFrames(0..<240, in: itemFrames, epoch: 1)
+        listed = times(item)
+        XCTAssertEqual(listed.first?.presentation, CMTime(value: 48_000, timescale: 24_000))
+        XCTAssertEqual(listed.first?.subtitle ?? 0, 101.5, accuracy: 0.0001)
+        XCTAssertEqual(listed.count, 25, "a second ahead")
+
+        XCTAssertNil(drive.takeRedraw())
+        drive.redraw(from: 5)
+        drive.redraw(from: 3)
+        XCTAssertEqual(drive.takeRedraw(), 3)
+        XCTAssertNil(drive.takeRedraw())
+    }
+
+    func testASSPresentationDriveHandsOutOnlyItsRenderersCurrentPlan() throws {
+        let drive = ASSPresentationDrive()
+        var timebase: CMTimebase?
+        _ = CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(),
+                                        timebaseOut: &timebase)
+        let clock = try XCTUnwrap(timebase)
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let other = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        XCTAssertNil(drive.plan(for: ObjectIdentifier(renderer)))
+        drive.setPlan(rendererID: ObjectIdentifier(renderer), timebase: clock, shift: 0.08)
+        let plan = try XCTUnwrap(drive.plan(for: ObjectIdentifier(renderer)))
+        XCTAssertNil(drive.plan(for: ObjectIdentifier(other)))
+        XCTAssertTrue(drive.isCurrent(plan.epoch))
+
+        // Renewed each refresh with the same values: frames being drawn stay current.
+        drive.setPlan(rendererID: ObjectIdentifier(renderer), timebase: clock, shift: 0.08)
+        XCTAssertTrue(drive.isCurrent(plan.epoch))
+        // A new delay, or the coordinator taking over, makes them stale.
+        drive.setPlan(rendererID: ObjectIdentifier(renderer), timebase: clock, shift: 0.18)
+        XCTAssertFalse(drive.isCurrent(plan.epoch))
+        let delayed = try XCTUnwrap(drive.plan(for: ObjectIdentifier(renderer)))
+        drive.clear()
+        XCTAssertFalse(drive.isCurrent(delayed.epoch))
+        XCTAssertNil(drive.plan(for: ObjectIdentifier(renderer)))
+
+        // The subtitle time of a host time: the timebase's time plus the shift.
+        _ = CMTimebaseSetTime(clock, time: CMTime(seconds: 100, preferredTimescale: 1000))
+        _ = CMTimebaseSetRate(clock, rate: 0)
+        drive.setPlan(rendererID: ObjectIdentifier(renderer), timebase: clock, shift: 0.08)
+        let paused = try XCTUnwrap(drive.plan(for: ObjectIdentifier(renderer)))
+        XCTAssertEqual(try XCTUnwrap(paused.subtitleTime(atHostTime: CACurrentMediaTime() + 1)), 100.08, accuracy: 1e-6)
+    }
+
+    func testASSEightBitBlendMatchesFloatBlending() {
+        let width = 4
+        var pixels = [UInt8](repeating: 0, count: width * 4)
+        let under: [UInt8] = [255, 128, 40, 0]
+        let over: [UInt8] = [255, 255, 200, 90]
+        let underColor: UInt32 = 0x0000_0000   // black, opaque
+        let overColor: UInt32 = 0xFFE0_4040   // yellow-ish, alpha 0xBF
+        pixels.withUnsafeMutableBufferPointer { buffer in
+            under.withUnsafeBufferPointer { mask in
+                LibassSubtitleRenderer.blend(mask: mask.baseAddress!, stride: width, width: width, height: 1,
+                                             color: underColor, into: buffer.baseAddress!, pixelsPerRow: width)
+            }
+            over.withUnsafeBufferPointer { mask in
+                LibassSubtitleRenderer.blend(mask: mask.baseAddress!, stride: width, width: width, height: 1,
+                                             color: overColor, into: buffer.baseAddress!, pixelsPerRow: width)
+            }
+        }
+        for column in 0..<width {
+            var expected = [Double](repeating: 0, count: 4)   // premultiplied B, G, R, A
+            for (mask, color) in [(under[column], underColor), (over[column], overColor)] {
+                let alpha = Double(mask) / 255 * Double(255 - Int(color & 0xFF)) / 255
+                let channels = [Double((color >> 8) & 0xFF), Double((color >> 16) & 0xFF), Double(color >> 24)]
+                for channel in 0..<3 {
+                    expected[channel] = channels[channel] / 255 * alpha + expected[channel] * (1 - alpha)
+                }
+                expected[3] = alpha + expected[3] * (1 - alpha)
+            }
+            for channel in 0..<4 {
+                XCTAssertEqual(Double(pixels[column * 4 + channel]), expected[channel] * 255, accuracy: 1.5,
+                               "pixel \(column) channel \(channel)")
+                XCTAssertLessThanOrEqual(pixels[column * 4 + min(channel, 2)], pixels[column * 4 + 3])
+            }
+        }
+    }
+
+    /// The coordinator keeps the lines it adds itself; they must be the builder's own lines.
+    func testASSScriptEventIsTheBuilderLine() throws {
+        let raw = "12,3,Sign,Name,0,0,0,,{\\pos(10,20)}Text, with, commas"
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(rawEventText: raw, start: 61.234, end: 62.006))
+        let built = try XCTUnwrap(builder.eventIdentitySnapshot().first)
+        let event = try XCTUnwrap(ASSRenderCoordinator.scriptEvent(raw, start: 61.234, end: 62.006))
+        XCTAssertEqual(event.identity, built.identity)
+        XCTAssertEqual(event.start, built.start)
+        XCTAssertEqual(event.end, built.end)
+        XCTAssertNil(ASSRenderCoordinator.scriptEvent("not an event line", start: 1, end: 2))
+    }
+
+    @MainActor
+    func testASSPresentationTimebaseUsesTargetHostTimeAndPausesAtItsCurrentPosition() throws {
+        var optionalTimebase: CMTimebase?
+        XCTAssertEqual(
+            CMTimebaseCreateWithSourceClock(
+                allocator: kCFAllocatorDefault,
+                sourceClock: CMClockGetHostTimeClock(),
+                timebaseOut: &optionalTimebase
+            ),
+            noErr
+        )
+        let timebase = try XCTUnwrap(optionalTimebase)
+        let anchor = CMClockGetTime(CMClockGetHostTimeClock())
+        XCTAssertEqual(
+            CMTimebaseSetRateAndAnchorTime(
+                timebase,
+                rate: 2,
+                anchorTime: CMTime(seconds: 10, preferredTimescale: 1_000),
+                immediateSourceTime: anchor
+            ),
+            noErr
+        )
+
+        let target = anchor.seconds + 0.25
+        let targetTime = try XCTUnwrap(ASSRenderCoordinator.timebaseTime(timebase, atHostTime: target))
+        XCTAssertEqual(targetTime, 10.5, accuracy: 0.01)
+
+        XCTAssertEqual(CMTimebaseSetRate(timebase, rate: 0), noErr)
+        let pausedAnchor = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let pausedNow = try XCTUnwrap(ASSRenderCoordinator.timebaseTime(timebase, atHostTime: pausedAnchor))
+        let pausedFuture = try XCTUnwrap(ASSRenderCoordinator.timebaseTime(timebase, atHostTime: pausedAnchor + 5))
+        XCTAssertEqual(pausedFuture, pausedNow, accuracy: 0.001)
+        XCTAssertEqual(
+            ASSRenderCoordinator.timeAtTarget(currentTime: 4, rate: 0, now: 10, target: 10.5),
+            4,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.timeAtTarget(currentTime: 4, rate: 1.5, now: 10, target: 10.2),
+            4.3,
+            accuracy: 0.001
+        )
+    }
+
+    @MainActor
+    func testASSLateFrameIsRejectedAcrossShortAdjacentCueAndExpiryBoundaries() {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,First sign",
+            start: 1,
+            end: 1.12
+        ))
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,Next sign",
+            start: 1.12,
+            end: 1.32
+        ))
+        let timeline = builder.eventIdentitySnapshot()
+        let first = ASSRenderCoordinator.dialogueIdentityState(in: timeline, at: 1.06)
+        let adjacent = ASSRenderCoordinator.dialogueIdentityState(in: timeline, at: 1.18)
+        let expired = ASSRenderCoordinator.dialogueIdentityState(in: timeline, at: 1.32)
+
+        XCTAssertEqual(first.validity, 1.0..<1.12)
+        XCTAssertEqual(adjacent.validity, 1.12..<1.32)
+        XCTAssertTrue(expired.identity.isEmpty)
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let firstFrame = assRenderTarget(
+            identity: first.identity, validity: first.validity, at: 1.06, renderer: renderer
+        )
+        let adjacentAt60ms = assRenderTarget(
+            identity: adjacent.identity, validity: adjacent.validity, at: 1.18, renderer: renderer
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: firstFrame, to: adjacentAt60ms
+            ),
+            .stale,
+            "The prior 60 ms case remains outside the adjacent-event grace window."
+        )
+        let adjacentAt120ms = assRenderTarget(
+            identity: adjacent.identity, validity: adjacent.validity, at: 1.24, renderer: renderer
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: firstFrame, to: adjacentAt120ms
+            ),
+            .stale,
+            "A completion 120 ms beyond its validity remains rejected."
+        )
+
+        let adjacentAt30ms = assRenderTarget(
+            identity: adjacent.identity, validity: adjacent.validity, at: 1.15, renderer: renderer
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: firstFrame, to: adjacentAt30ms
+            ),
+            .adjacentSuccessor
+        )
+        let expiredTarget = assRenderTarget(
+            identity: expired.identity, validity: expired.validity, at: 1.32, renderer: renderer
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: adjacentAt30ms, to: expiredTarget
+            ),
+            .stale
+        )
+        let nextRevision = assRenderTarget(
+            identity: adjacent.identity,
+            validity: adjacent.validity,
+            at: 1.15,
+            renderer: renderer,
+            timelineRevision: 4
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: firstFrame, to: nextRevision
+            ),
+            .stale,
+            "A completion from an obsolete timeline revision cannot be accepted."
+        )
+        let afterSeek = assRenderTarget(
+            identity: adjacent.identity,
+            validity: adjacent.validity,
+            at: 1.15,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: firstFrame, to: afterSeek
+            ),
+            .stale,
+            "A cut/seek cannot use the adjacent-event allowance."
+        )
+    }
+
+    @MainActor
+    func testASS24FPSLateAdjacentSignsProgressWithoutBlankingAndClearAtEnd() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        let frameInterval = 1.0 / 24.0
+        let firstStart = 1.0
+        let layerColors = ["&H000000FF&", "&H0000FF00&", "&H00FF0000&", "&H0000FFFF&"]
+        for cue in 0..<18 {
+            let start = firstStart + Double(cue) * frameInterval
+            let end = start + frameInterval
+            for layer in 0..<layerColors.count {
+                let x = 100 + cue * 36 + layer * 5
+                let y = 100 + layer * 36
+                let raw = "0,0,Default,,0,0,0,,{\\an7\\pos(\(x),\(y))\\p1\\bord0\\shad0\\1c\(layerColors[layer])}m 0 0 l 24 0 24 12 0 12{\\p0}"
+                XCTAssertTrue(builder.add(rawEventText: raw, start: start, end: end))
+            }
+        }
+
+        let renderer = loadedLibassRenderer(script: builder.script())
+        let reloadSignal = PassthroughSubject<ASSRenderCoordinator.ReloadEvent, Never>()
+        let host = ASSFrameHostView(renderer: renderer, reloadSignal: reloadSignal, onCanvasSizeChanged: nil)
+        let imageView = try XCTUnwrap(host.subviews.first(where: { $0 is UIImageView }) as? UIImageView)
+
+        var completedSnapshot = renderedASSnapshot(
+            renderer, builder: builder, at: firstStart + frameInterval / 2
+        )
+        var completedTarget = assRenderTarget(
+            identity: completedSnapshot.dialogueIdentity,
+            validity: ASSRenderCoordinator.dialogueIdentityState(
+                in: builder.eventIdentitySnapshot(), at: completedSnapshot.offset
+            ).validity,
+            at: completedSnapshot.offset,
+            renderer: renderer
+        )
+        var publishedTarget: ASSRenderCoordinator.RenderTarget?
+        var visibleImageOrigins = Set<Int>()
+        var clearCount = 0
+
+        for cue in 1..<18 {
+            let latestOffset = firstStart + Double(cue) * frameInterval + frameInterval / 2
+            let latestState = ASSRenderCoordinator.dialogueIdentityState(
+                in: builder.eventIdentitySnapshot(), at: latestOffset
+            )
+            let latestTarget = assRenderTarget(
+                identity: latestState.identity,
+                validity: latestState.validity,
+                at: latestOffset,
+                renderer: renderer
+            )
+
+            if let publishedTarget {
+                let shouldClear = ASSRenderCoordinator.shouldClearVisibleFrame(
+                    from: publishedTarget,
+                    to: latestTarget,
+                    replacement: completedTarget
+                )
+                XCTAssertFalse(shouldClear, "A queued one-frame-late replacement keeps the current sign visible.")
+                if shouldClear {
+                    clearCount += 1
+                    reloadSignal.send(.frameRendered(ASSRenderSnapshot(
+                        offset: latestOffset,
+                        image: nil,
+                        dialogueIdentity: latestState.identity,
+                        rendererGeneration: 1,
+                        rendererID: ObjectIdentifier(renderer)
+                    )))
+                }
+            }
+
+            let completion = ASSRenderCoordinator.renderTransitionDecision(
+                from: completedTarget,
+                to: latestTarget
+            )
+            XCTAssertNotEqual(completion, .stale, "Each queued render completes only one adjacent cue late.")
+            XCTAssertNotNil(completedSnapshot.image)
+            reloadSignal.send(.frameRendered(completedSnapshot))
+            publishedTarget = completedTarget
+            let visibleRect = try XCTUnwrap(completedSnapshot.image?.imageRect)
+            visibleImageOrigins.insert(Int(visibleRect.origin.x.rounded()))
+            XCTAssertFalse(imageView.isHidden)
+
+            completedSnapshot = renderedASSnapshot(renderer, builder: builder, at: latestOffset)
+            let completedState = ASSRenderCoordinator.dialogueIdentityState(
+                in: builder.eventIdentitySnapshot(), at: latestOffset
+            )
+            completedTarget = assRenderTarget(
+                identity: completedState.identity,
+                validity: completedState.validity,
+                at: latestOffset,
+                renderer: renderer
+            )
+        }
+
+        XCTAssertGreaterThan(visibleImageOrigins.count, 10, "Visible positioned signs should progress across the sequence.")
+        XCTAssertEqual(clearCount, 0, "Touching short cues must not receive intermediate nil frames.")
+
+        let endOffset = firstStart + 18 * frameInterval
+        let expiredState = ASSRenderCoordinator.dialogueIdentityState(
+            in: builder.eventIdentitySnapshot(), at: endOffset
+        )
+        let expiredTarget = assRenderTarget(
+            identity: expiredState.identity,
+            validity: expiredState.validity,
+            at: endOffset,
+            renderer: renderer
+        )
+        XCTAssertTrue(expiredState.identity.isEmpty)
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: try XCTUnwrap(publishedTarget),
+            to: expiredTarget,
+            replacement: completedTarget
+        ))
+        reloadSignal.send(.frameRendered(ASSRenderSnapshot(
+            offset: endOffset,
+            image: nil,
+            dialogueIdentity: [],
+            rendererGeneration: 1,
+            rendererID: ObjectIdentifier(renderer)
+        )))
+        XCTAssertNil(imageView.image)
+        XCTAssertTrue(imageView.isHidden)
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(
+                from: completedTarget,
+                to: expiredTarget
+            ),
+            .stale,
+            "A late callback after expiry cannot revive the last sign."
+        )
+    }
+
+    @MainActor
+    func testASSFrameTransitionPolicyClearsPureRemovalGapAndSeek() throws {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let oldSign = assRenderTarget(
+            identity: ["dialogue", "sign-old"],
+            validity: 1.0..<1.1,
+            at: 1.05,
+            renderer: renderer
+        )
+        let nextSign = assRenderTarget(
+            identity: ["dialogue", "sign-next"],
+            validity: 1.1..<1.2,
+            at: 1.12,
+            renderer: renderer
+        )
+        XCTAssertFalse(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: nextSign, replacement: nextSign
+        ))
+
+        let replacementAfterGap = assRenderTarget(
+            identity: ["dialogue", "sign-after-gap"],
+            validity: 1.15..<1.25,
+            at: 1.16,
+            renderer: renderer
+        )
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: replacementAfterGap, replacement: replacementAfterGap
+        ), "A delayed replacement cannot bridge an actual gap between signs.")
+
+        let dialogueOnly = assRenderTarget(
+            identity: ["dialogue"],
+            validity: 1.1..<2.0,
+            at: 1.12,
+            renderer: renderer
+        )
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: dialogueOnly, replacement: dialogueOnly
+        ), "Pure sign removal clears immediately even while dialogue remains active.")
+
+        let gap = assRenderTarget(identity: [], validity: 1.1..<1.3, at: 1.15, renderer: renderer)
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: gap, replacement: nextSign
+        ))
+
+        let afterGap = assRenderTarget(
+            identity: ["sign-after-gap"], validity: 1.3..<1.4, at: 1.31, renderer: renderer
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(from: oldSign, to: afterGap),
+            .stale
+        )
+
+        let afterSeek = assRenderTarget(
+            identity: ["sign-next"],
+            validity: 1.1..<1.2,
+            at: 1.12,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: afterSeek, replacement: nil
+        ), "Nothing drawn for after the skip: the frame from before it goes.")
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: oldSign, to: afterSeek, replacement: nextSign
+        ), "A frame still drawing for before the skip replaces nothing after it.")
+    }
+
+    @MainActor
+    func testASSFrameFromBeforeASkipStaysUntilTheFirstOneAfterIt() throws {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let beforeSkip = assRenderTarget(
+            identity: ["title", "dialogue"],
+            validity: 10.0..<12.0,
+            at: 10.5,
+            renderer: renderer,
+            playbackRevision: 7
+        )
+        let afterSkip = assRenderTarget(
+            identity: ["title", "sign"],
+            validity: 20.4..<20.44,
+            at: 20.41,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertFalse(
+            ASSRenderCoordinator.shouldClearVisibleFrame(
+                from: beforeSkip, to: afterSkip, replacement: afterSkip
+            ),
+            "The picture has moved already: a blank before the new subtitles would only blink."
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(from: beforeSkip, to: afterSkip),
+            .stale,
+            "The frame from before the skip is never shown as one for after it."
+        )
+    }
+
+    @MainActor
+    func testASSSignsFollowingEachOtherAfterASkipKeepTheHold() throws {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        // Both after the same skip (one playback revision): the settle that follows a skip is
+        // ordinary play, so a sign stays until the next one it runs into is drawn.
+        let sign = assRenderTarget(
+            identity: ["title", "sign-20.40"],
+            validity: 20.40..<20.44,
+            at: 20.42,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        let nextSign = assRenderTarget(
+            identity: ["title", "sign-20.44"],
+            validity: 20.44..<20.48,
+            at: 20.45,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertFalse(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: sign, to: nextSign, replacement: nextSign
+        ))
+        XCTAssertEqual(
+            ASSRenderCoordinator.renderTransitionDecision(from: sign, to: nextSign),
+            .adjacentSuccessor
+        )
+    }
+
+    @MainActor
+    func testASSFrameStaysWhenTheClockStepsBackAsPlaybackResumes() throws {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        // Drawn while the picture waited at the skip's frame; the engine then starts its clock
+        // about a quarter of a second earlier.
+        let waiting = assRenderTarget(
+            identity: ["title", "sign-20.40"],
+            validity: 20.40..<20.44,
+            at: 20.41,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        let resumed = assRenderTarget(
+            identity: ["title", "sign-20.16"],
+            validity: 20.16..<20.20,
+            at: 20.17,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertFalse(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: waiting, to: resumed, replacement: resumed
+        ), "The earlier frame is on its way: no blank before it.")
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: waiting, to: resumed, replacement: nil
+        ), "Nothing drawing for the earlier time: the later frame goes.")
+
+        let longBefore = assRenderTarget(
+            identity: ["title", "sign-19.60"],
+            validity: 19.60..<19.64,
+            at: 19.61,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: waiting, to: longBefore, replacement: longBefore
+        ), "More than a clock's step back is not held.")
+
+        let nothingThen = assRenderTarget(
+            identity: [],
+            validity: 20.10..<20.30,
+            at: 20.17,
+            renderer: renderer,
+            playbackRevision: 8
+        )
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearVisibleFrame(
+            from: waiting, to: nothingThen, replacement: nothingThen
+        ), "Nothing shows at the earlier time: the picture goes at once.")
+    }
+
+    func testASSFramesAreDrawnAheadByTheRefreshesARenderTakes() {
+        let refresh = 1.0 / 50
+        XCTAssertEqual(
+            ASSRenderCoordinator.presentationLead(renderCost: 0.001, refresh: refresh),
+            2 * refresh,
+            accuracy: 0.000_001,
+            "A quick render still keeps a refresh in hand, so one that comes back late is not shown late."
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.presentationLead(renderCost: 0.025, refresh: refresh),
+            2 * refresh,
+            accuracy: 0.000_001
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.presentationLead(renderCost: 0.07, refresh: refresh),
+            5 * refresh,
+            accuracy: 0.000_001,
+            "A 4K render of heavy signs is asked for that much earlier."
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.presentationLead(renderCost: 5, refresh: refresh),
+            19 * refresh,
+            accuracy: 0.000_001,
+            "A stalled render does not push frames seconds ahead."
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.presentationLead(renderCost: .nan, refresh: .nan),
+            2.0 / 60,
+            accuracy: 0.000_001
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.upcomingRefresh(target: 100.02, refresh: refresh, now: 100.01),
+            100.02,
+            accuracy: 0.000_001
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.upcomingRefresh(target: 100.02, refresh: refresh, now: 100.035),
+            100.04,
+            accuracy: 0.000_001,
+            "A request between two display link calls draws for the refresh grid, not for now."
+        )
+    }
+
+    func testASSFramesAreDrawnForTheMiddleOfTheirRefresh() {
+        let refresh = 1.0 / 50
+        XCTAssertEqual(
+            ASSRenderCoordinator.sampleTime(ofRefreshAt: 100.02, refresh: refresh),
+            100.03,
+            accuracy: 0.000_001,
+            "A 25 fps frame due 5 ms after a refresh starts is on screen there, and so is its sign."
+        )
+        // The sign of the frame at 100.025 s (a refresh from 100.02 s) shows with that refresh.
+        let frameTime = 100.025
+        XCTAssertGreaterThanOrEqual(ASSRenderCoordinator.sampleTime(ofRefreshAt: 100.02, refresh: refresh), frameTime)
+        XCTAssertLessThan(ASSRenderCoordinator.sampleTime(ofRefreshAt: 100.0, refresh: refresh), frameTime)
+        XCTAssertEqual(ASSRenderCoordinator.sampleTime(ofRefreshAt: 7, refresh: .nan), 7)
+        XCTAssertTrue(ASSRenderCoordinator.sampleTime(ofRefreshAt: .nan, refresh: refresh).isNaN)
+    }
+
+    func testASSOneStalledRenderMovesTheNextFrameOnlyOneRefreshAhead() {
+        let refresh = 1.0 / 50
+        // A 0.2 s stall on the main thread adds one refresh, not the whole stall.
+        XCTAssertEqual(
+            ASSRenderCoordinator.nextRenderCost(current: 0.01, measured: 0.2, refresh: refresh),
+            0.03,
+            accuracy: 1e-9
+        )
+        // So the next frame is drawn three refreshes ahead, where taking the stall whole drew thirteen.
+        XCTAssertEqual(ASSRenderCoordinator.presentationLead(renderCost: 0.03, refresh: refresh), 3 * refresh, accuracy: 1e-9)
+        XCTAssertEqual(ASSRenderCoordinator.presentationLead(renderCost: 0.2, refresh: refresh), 13 * refresh, accuracy: 1e-9)
+        // Renders that stay slow reach their cost a refresh at a time.
+        var cost = 0.01
+        for _ in 0..<5 {
+            cost = ASSRenderCoordinator.nextRenderCost(current: cost, measured: 0.07, refresh: refresh)
+        }
+        XCTAssertEqual(cost, 0.07, accuracy: 1e-9)
+        // A cheaper render brings it down slowly; a reading that is not a number changes nothing.
+        XCTAssertEqual(
+            ASSRenderCoordinator.nextRenderCost(current: 0.05, measured: 0.01, refresh: refresh),
+            0.046,
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(ASSRenderCoordinator.nextRenderCost(current: 0.02, measured: .nan, refresh: refresh), 0.02)
+    }
+
+    func testASSIsDrawnForTheFrameTheSystemShowsAheadOfACalibratedDisplay() {
+        XCTAssertEqual(ASSRenderCoordinator.videoDisplayLead(calibratedLatency: 0.08), 0.08, accuracy: 0.000_001)
+        XCTAssertEqual(ASSRenderCoordinator.videoDisplayLead(calibratedLatency: 0), 0)
+        XCTAssertEqual(ASSRenderCoordinator.videoDisplayLead(calibratedLatency: -0.02), 0)
+        XCTAssertEqual(ASSRenderCoordinator.videoDisplayLead(calibratedLatency: .nan), 0)
+        XCTAssertEqual(ASSRenderCoordinator.videoDisplayLead(calibratedLatency: 3), 0.5)
+    }
+
+    func testASSReadyFrameShowsOnItsRefreshAndALateOneAtOnce() {
+        let offsets = [10.00, 10.02, 10.04]
+        XCTAssertNil(
+            ASSRenderCoordinator.dueFrameIndex(offsets: offsets, displayTime: 9.98, tolerance: 0.01),
+            "A frame drawn ahead waits for its refresh."
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.dueFrameIndex(offsets: offsets, displayTime: 9.995, tolerance: 0.01),
+            0
+        )
+        XCTAssertEqual(
+            ASSRenderCoordinator.dueFrameIndex(offsets: offsets, displayTime: 10.07, tolerance: 0.01),
+            2,
+            "Of late frames the newest shows and the older ones are skipped."
+        )
+        XCTAssertNil(ASSRenderCoordinator.dueFrameIndex(offsets: [], displayTime: 10, tolerance: 0.01))
+    }
+
+    @MainActor
+    func testASSLineEndingUnderOthersKeepsThePictureUntilTheNextFrame() {
+        let renderer = LibassSubtitleRenderer(fontsDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let signOverDialogue = assRenderTarget(
+            identity: ["dialogue", "sign"],
+            validity: 1.0..<1.1,
+            at: 1.05,
+            renderer: renderer
+        )
+        XCTAssertFalse(ASSRenderCoordinator.shouldClearWithoutReplacement(
+            published: signOverDialogue,
+            playbackRevision: 7,
+            displayTime: 1.08,
+            identityAtDisplayTime: { XCTFail("Not needed while the picture is valid."); return [] }
+        ))
+        XCTAssertFalse(ASSRenderCoordinator.shouldClearWithoutReplacement(
+            published: signOverDialogue,
+            playbackRevision: 7,
+            displayTime: 1.12,
+            identityAtDisplayTime: { ["dialogue"] }
+        ), "The sign ended but the dialogue goes on: no blank frame before the next one is drawn.")
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearWithoutReplacement(
+            published: signOverDialogue,
+            playbackRevision: 7,
+            displayTime: 1.12,
+            identityAtDisplayTime: { [] }
+        ), "Nothing shows any more: the picture goes at once.")
+        XCTAssertTrue(ASSRenderCoordinator.shouldClearWithoutReplacement(
+            published: signOverDialogue,
+            playbackRevision: 8,
+            displayTime: 1.06,
+            identityAtDisplayTime: { ["dialogue", "sign"] }
+        ), "After a skip the old picture goes.")
+    }
+
+    @MainActor
+    func testLibassShortAdjacentVectorSignsSwitchPositionColorAndExpire() throws {
+        let builder = ASSScriptBuilder(header: libassTestHeader)
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,{\\an7\\pos(120,100)\\p1\\bord0\\shad0\\1c&H000000FF&}m 0 0 l 80 0 80 40 0 40{\\p0}",
+            start: 1,
+            end: 1.12
+        ))
+        XCTAssertTrue(builder.add(
+            rawEventText: "0,0,Default,,0,0,0,,{\\an7\\pos(420,280)\\p1\\bord0\\shad0\\1c&H00FF0000&}m 0 0 l 80 0 80 40 0 40{\\p0}",
+            start: 1.12,
+            end: 1.24
+        ))
+        let renderer = loadedLibassRenderer(script: builder.script())
+        let first = try XCTUnwrap(libassFrame(renderer, at: 1.06))
+        let second = try XCTUnwrap(libassFrame(renderer, at: 1.18))
+
+        XCTAssertEqual(first.imageRect.origin.x, 120, accuracy: 3)
+        XCTAssertEqual(first.imageRect.origin.y, 100, accuracy: 3)
+        XCTAssertEqual(second.imageRect.origin.x, 420, accuracy: 3)
+        XCTAssertEqual(second.imageRect.origin.y, 280, accuracy: 3)
+        let firstPixel = try XCTUnwrap(centerPixel(in: XCTUnwrap(first.image)))
+        let secondPixel = try XCTUnwrap(centerPixel(in: XCTUnwrap(second.image)))
+        XCTAssertGreaterThan(firstPixel.red, firstPixel.blue)
+        XCTAssertGreaterThan(secondPixel.blue, secondPixel.red)
+        XCTAssertGreaterThan(firstPixel.alpha, 240)
+        XCTAssertGreaterThan(secondPixel.alpha, 240)
+        XCTAssertNil(libassFrame(renderer, at: 1.24))
+    }
+
+    private func centerPixel(in image: CGImage) -> (red: Int, green: Int, blue: Int, alpha: Int)? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let rendered = bytes.withUnsafeMutableBufferPointer { pixels -> Bool in
+            guard let context = CGContext(
+                data: pixels.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard rendered else { return nil }
+        let index = ((height / 2) * width + width / 2) * 4
+        return (
+            Int(bytes[index]),
+            Int(bytes[index + 1]),
+            Int(bytes[index + 2]),
+            Int(bytes[index + 3])
+        )
+    }
+
+    @MainActor
+    func testSportGenreMoviesAndSeriesDoNotTriggerLiveSportsClassification() {
+        let tedLasso = NuvioMeta(
+            id: "tt10986410",
+            name: "Ted Lasso",
+            type: "series",
+            genres: ["Comedy", "Drama", "Sport"]
+        )
+        let rocky = NuvioMeta(
+            id: "tt0075148",
+            name: "Rocky",
+            type: "movie",
+            genres: ["Drama", "Sport"]
+        )
+        let catchupSports = NuvioMeta(
+            id: "catchup:sport-replay-1",
+            name: "Match Replay",
+            type: "sports",
+            genres: ["Sport"]
+        )
+        let recapSports = NuvioMeta(
+            id: "recap:highfly-match-1",
+            name: "Match Recap",
+            type: "sport",
+            genres: ["Sport"]
+        )
+        XCTAssertFalse(tedLasso.isSports)
+        XCTAssertFalse(tedLasso.isLiveOrChannelContent)
+        XCTAssertFalse(rocky.isSports)
+        XCTAssertFalse(rocky.isLiveOrChannelContent)
+        XCTAssertFalse(catchupSports.isSports)
+        XCTAssertFalse(recapSports.isSports)
+        let queryOnlySportPath = URL(string: "https://cdn.example.test/episode.mp4?token=nuvio_sport")!
+        let sportPath = URL(string: "https://cdn.example.test/nuvio_sport/episode.mp4")!
+        XCTAssertFalse(PlayerViewModel.isLiveStream(meta: tedLasso, url: nil))
+        XCTAssertFalse(PlayerViewModel.isLiveStream(meta: catchupSports, url: nil))
+        XCTAssertFalse(PlayerViewModel.isLiveStream(meta: recapSports, url: nil))
+        XCTAssertFalse(PlayerViewModel.isLiveStream(meta: tedLasso, url: queryOnlySportPath))
+        XCTAssertTrue(PlayerViewModel.isLiveStream(meta: tedLasso, url: sportPath))
+        XCTAssertFalse(PlayerViewModel.isLiveStream(
+            meta: catchupSports,
+            url: sportPath
+        ))
+        XCTAssertFalse(PlayerViewModel.isLiveStream(
+            meta: recapSports,
+            url: sportPath
+        ))
+        XCTAssertTrue(DetailsPlaybackPrewarmPolicy.shouldPrewarm(
+            url: queryOnlySportPath,
+            backend: .aether,
+            backgroundStreamPreFetchEnabled: true,
+            smartStreamSelectionEnabled: true,
+            usesExternalPlayer: false,
+            isPlayableMovieOrEpisode: true,
+            isLiveOrSports: PlayerViewModel.isLiveStream(meta: tedLasso, url: queryOnlySportPath)
+        ))
+        XCTAssertFalse(DetailsPlaybackPrewarmPolicy.shouldPrewarm(
+            url: sportPath,
+            backend: .aether,
+            backgroundStreamPreFetchEnabled: true,
+            smartStreamSelectionEnabled: true,
+            usesExternalPlayer: false,
+            isPlayableMovieOrEpisode: true,
+            isLiveOrSports: PlayerViewModel.isLiveStream(meta: tedLasso, url: sportPath)
+        ))
+
+        for liveSports in [
+            NuvioMeta(id: "sports-1", name: "F1", type: "sports"),
+            NuvioMeta(id: "sport-1", name: "NBA", type: "sport"),
+            NuvioMeta(id: "tv:espn-sports", name: "ESPN", type: "tv"),
+            NuvioMeta(id: "streamed:match-1", name: "Arsenal vs Chelsea", type: "tv"),
+            NuvioMeta(id: "nuvio_sport_1", name: "Live Event", type: "movie"),
+            NuvioMeta(id: "streamed.pk:123", name: "Live Stream", type: "movie")
+        ] {
+            XCTAssertTrue(liveSports.isSports, "Expected live sports metadata to stay flagged: \(liveSports.id)")
+        }
+    }
+
+    @MainActor
+    func testSportGenreEpisodeUsesNormalVODPolicyAndPreservesResumeOnHandoff() throws {
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        var dispatched: [(PlaybackLoadRequest, PlayerBackendKind)] = []
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            aetherControllerFactory: { aether },
+            engineSettingProvider: { "Auto" },
+            loadDispatcher: { request, backend, _ in
+                dispatched.append((request, backend))
+            }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+        }
+
+        let tedLasso = NuvioMeta(
+            id: "tt10986410",
+            name: "Ted Lasso",
+            type: "series",
+            genres: ["Comedy", "Drama", "Sport"]
+        )
+        let episode = NuvioVideo(id: "tt10986410:1:1", title: "Pilot", season: 1, episode: 1)
+        let remoteURL = URL(string: "https://cdn.example.test/ted-lasso-s01e01.mkv")!
+        model.load(
+            url: remoteURL,
+            meta: tedLasso,
+            subtitle: "S1 · E1",
+            resumeFrom: 120,
+            filename: "Ted.Lasso.S01E01.mkv",
+            currentEpisode: episode
+        )
+
+        let request = try XCTUnwrap(coordinator.lastRequest)
+        XCTAssertFalse(model.isLiveStream)
+        XCTAssertFalse(request.isLiveStream)
+        XCTAssertFalse(request.isSports)
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertTrue(coordinator.lastPolicyReason.contains("movies/shows"), coordinator.lastPolicyReason)
+        XCTAssertTrue(PlaybackSessionCoordinator.shouldUseHybridDiskCache(isEnabled: true, request: request))
+        XCTAssertTrue(
+            DetailsPlaybackPrewarmPolicy.shouldPrewarm(
+                url: remoteURL,
+                backend: .aether,
+                backgroundStreamPreFetchEnabled: true,
+                smartStreamSelectionEnabled: true,
+                usesExternalPlayer: false,
+                isPlayableMovieOrEpisode: true,
+                isLiveOrSports: false
+            )
+        )
+
+        // Even if a caller supplies isSports without isLiveStream, handoff/switch and Aether live mode stay VOD.
+        let sportsVOD = PlaybackLoadRequest(
+            videoURL: remoteURL,
+            resumePositionSeconds: 42,
+            isLiveStream: false,
+            isSports: true
+        )
+        coordinator.load(sportsVOD)
+        coordinator.handoffToMPV(reason: "Test handoff", resumeSeconds: 95)
+        XCTAssertEqual(dispatched.last?.1, .mpv)
+        XCTAssertEqual(dispatched.last?.0.resumePositionSeconds, 95)
+
+        let switchResult = coordinator.switchEngine(to: .aether, resumeSeconds: 110)
+        XCTAssertEqual(switchResult, .switched(.aether))
+        XCTAssertEqual(dispatched.last?.1, .aether)
+        XCTAssertEqual(dispatched.last?.0.resumePositionSeconds, 110)
+    }
+
+    @MainActor
+    func testSportGenreEpisodePlaysWithVODTimelineOnAetherAndLiveSportsRetainLiveMode() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nuvio-sport-vod-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fileURL = directory.appendingPathComponent("sport-genre-sample.mkv")
+        try XCTUnwrap(Data(base64Encoded: Self.syntheticVODFixtureBase64, options: .ignoreUnknownCharacters)).write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let aether = try XCTUnwrap(AetherPlaybackController())
+        let coordinator = PlaybackSessionCoordinator(
+            aetherController: aether,
+            engineSettingProvider: { "Auto" }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = aether
+        window.makeKeyAndVisible()
+        defer {
+            model.shutdown()
+            coordinator.stopAll()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let tedLasso = NuvioMeta(
+            id: "synthetic:offline-sport-series",
+            name: "Synthetic Offline Series",
+            type: "series",
+            genres: ["Comedy", "Drama", "Sport"]
+        )
+        let episode = NuvioVideo(
+            id: "synthetic:offline-sport-s1e1",
+            title: "Synthetic Episode",
+            season: 1,
+            episode: 1
+        )
+        let playbackStart = ProcessInfo.processInfo.systemUptime
+        model.load(
+            url: fileURL,
+            meta: tedLasso,
+            subtitle: "S1 · E1",
+            resumeFrom: nil,
+            filename: fileURL.lastPathComponent,
+            currentEpisode: episode
+        )
+
+        let deadline = Date().addingTimeInterval(10)
+        var firstPlaybackPosition: TimeInterval?
+        var previousPlaybackPosition: TimeInterval = 0
+        var previousSampleUptime = playbackStart
+        var observedProgressDuration: TimeInterval = 0
+        while Date() < deadline,
+              !(aether.durationMs > 0
+                && model.time.duration > 0
+                && model.status == .playing
+                && aether.isPlayerPlaying
+                && aether.isTransportPlaying
+                && observedProgressDuration >= 1.5) {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let position = model.time.current
+            let sampleUptime = ProcessInfo.processInfo.systemUptime
+            if position > 0 {
+                if firstPlaybackPosition == nil {
+                    firstPlaybackPosition = position
+                }
+                XCTAssertGreaterThanOrEqual(position - previousPlaybackPosition, -0.25,
+                                            "VOD clock must not move backwards")
+                XCTAssertLessThanOrEqual(position - previousPlaybackPosition,
+                                         sampleUptime - previousSampleUptime + 0.75,
+                                         "VOD clock must not make large forward jumps")
+                previousPlaybackPosition = position
+                previousSampleUptime = sampleUptime
+                observedProgressDuration = position - (firstPlaybackPosition ?? position)
+            }
+        }
+
+        XCTAssertTrue(model.status == .playing && aether.isPlayerPlaying && aether.isTransportPlaying,
+                      "Synthetic VOD should reach active playback before the deadline")
+        XCTAssertFalse(model.isLiveStream)
+        XCTAssertEqual(coordinator.activeBackend, .aether)
+        XCTAssertFalse(aether.engine.isLive)
+        XCTAssertGreaterThan(aether.durationMs, 0)
+        XCTAssertGreaterThan(model.time.duration, 0)
+        let elapsed = ProcessInfo.processInfo.systemUptime - playbackStart
+        XCTAssertGreaterThanOrEqual(observedProgressDuration, 1.5, "VOD clock should advance meaningfully")
+        XCTAssertLessThanOrEqual(observedProgressDuration, elapsed + 0.75,
+                                 "VOD clock must track playback time without skipping ahead")
+
+        // Even with isSports: true directly, AetherPlaybackController keeps isLive false when isLiveStream is false.
+        aether.load(
+            PlaybackLoadRequest(videoURL: fileURL, isLiveStream: false, isSports: true),
+            generation: coordinator.loadGeneration &+ 1
+        )
+        XCTAssertFalse(aether.engine.isLive)
+
+        // Live sports and IPTV still classify their requests as live; these checks use no-op dispatch.
+        for liveMeta in [
+            NuvioMeta(id: "sports-feed-1", name: "F1 Live", type: "sports"),
+            NuvioMeta(id: "tv:sport-hd", name: "Sports HD", type: "tv"),
+            NuvioMeta(id: "streamed:match-1", name: "Arsenal vs Chelsea", type: "tv"),
+            NuvioMeta(id: "pp-live:cdnlive~2558809", name: "🔴 LIVE: UFC", type: "tv", genres: ["Sport"]),
+            NuvioMeta(id: "iptv:espn", name: "ESPN", type: "channel")
+        ] {
+            let liveModel = PlayerViewModel(
+                sessionCoordinator: PlaybackSessionCoordinator(
+                    aetherController: aether,
+                    aetherControllerFactory: { aether },
+                    engineSettingProvider: { "Auto" },
+                    loadDispatcher: { _, _, _ in }
+                )
+            )
+            liveModel.load(url: fileURL, meta: liveMeta, subtitle: "Live", resumeFrom: nil)
+            XCTAssertTrue(liveModel.isLiveStream, "Expected live mode for \(liveMeta.id)")
+            XCTAssertEqual(liveModel.sessionCoordinator.lastRequest?.isLiveStream, true)
+            liveModel.shutdown()
+        }
+    }
+
+    // 6-second 160x90 23.976 fps H.264 MKV with a moving box and silent AAC audio.
+    private static let syntheticVODFixtureBase64 = """
+    GkXfo6NChoEBQveBAULygQRC84EIQoKIbWF0cm9za2FCh4EEQoWBAhhTgGcBAAAAAAAZKhFNm3TA
+    v4RYpih9TbuLU6uEFUmpZlOsgaFNu4tTq4QWVK5rU6yB8U27jFOrhBJUw2dTrIIB2027jFOrhBxT
+    u2tTrIIZDuwBAAAAAAAAUwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFUmpZsu/hITUphoq17GD
+    D0JATYCNTGF2ZjYyLjEyLjEwMldBjUxhdmY2Mi4xMi4xMDJzpJBpyLpneP5HCi7Mp+DxS9FqRImI
+    QLeHAAAAAAAWVK5rQOS/hMogTA6uAQAAAAAAAIHXgQFzxYguZsmgYhvUIpyBACK1nIN1bmSIgQCG
+    j1ZfTVBFRzQvSVNPL0FWQ4OBASPjg4QCfGst4JCwgaC6gVqagQJVsIRVuYEBVe6BAOwBAAAAAAAA
+    AgAAY6KmAULACv/hABZnQsAK2go35MBEAAAPpAAC7gA8SJqAAQAFaM4DnICuAQAAAAAAAEvXgQJz
+    xYiO0aIutmRzh5yBACK1nIN1bmSIgQCGhUFfQUFDVqqEAWJO84OBAuGRn4EBtYhA5YiAAAAAAGJk
+    gSBV7oEAY6KFEghW5QASVMNnQNm/hOp0dJFzc6BjwIBnyJpFo4dFTkNPREVSRIeNTGF2ZjYyLjEy
+    LjEwMnNz12PAi2PFiC5myaBiG9QiZ8iiRaOHRU5DT0RFUkSHlUxhdmM2Mi4yOC4xMDIgbGlieDI2
+    NGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDUuOTY1MDAwMDAwAHNz02PAi2PFiI7Roi62ZHOHZ8ie
+    RaOHRU5DT0RFUkSHkUxhdmM2Mi4yOC4xMDIgYWFjZ8ihRaOIRFVSQVRJT05Eh5MwMDowMDowNi4w
+    MjMwMDAwMDAAH0O2dVL7v4QcSNBF54EAo5mCAACA3gIATGF2YzYyLjI4LjEwMgACMEAOo0LfgQAA
+    gAAAAlQGBf//UNxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgcjMyMjIgYjM1NjA1YSAt
+    IEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3
+    LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0xIGRlYmxvY2s9
+    MDowOjAgYW5hbHlzZT0wOjAgbWU9ZGlhIHN1Ym1lPTAgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBt
+    aXhlZF9yZWY9MCBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTAgOHg4ZGN0PTAgY3Ft
+    PTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9MCB0aHJlYWRz
+    PTMgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBp
+    bnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0w
+    IHdlaWdodHA9MCBrZXlpbnQ9MjUwIGtleWludF9taW49MjMgc2NlbmVjdXQ9MCBpbnRyYV9yZWZy
+    ZXNoPTAgcmM9Y3JmIG1idHJlZT0wIGNyZj00MC4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02
+    OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTAAgAAAAH9liIQ6JigACBjJycnJycnJycnXXXXX
+    HYACSaaA/v8I23f/ByAZnByAZkHIBmXjrUfgAJpNtJJtpP//g4gEZXXXXXXXWA62kx6rA9pMrrrr
+    rrrrAAQZSFIUBEJ7kjXLNvd4ACCKUhCFKUBBuMZcdffXXXXXJ111111111111114o4iCABeAARgg
+    B6OIggAugAEYIAejjoEAKgAAAAAGQZogqB7Ao4iCAEWAARggB6OIggBdgAEYIAejloEAUwAAAAAO
+    QZpAWghxfddVXN4rBXCjiIIAdIABGCAHo4iCAIuAARggB6OOgQB9AAAAAAZBmmB6B7CjiIIAooAB
+    GCAHo4iCALqAARggB6OTgQCnAAAAAAtBmoAmg5xW973BDKOIggDRgAEYIAejjoEA0QAAAAAGQZqg
+    KoHso4iCAOiAARggB6OIggD/gAEYIAejo4EA+gAAAAAbQZrALoIcX3a2mvF9praa8vaaCXH73d3d
+    3wzAo4iCARaAARggB6OIggEugAEYIAejjoEBJAAAAAAGQZrgMoHso4iCAUWAARggB6OIggFcgAEY
+    IAejjoEBTgAAAAAGQZsAMoHso4iCAXOAARggB6OIggGLgAEYIAejlYEBdwAAAAANQZsgNoEnCFa1
+    dX3cM6OIggGigAEYIAejjoEBoQAAAAAGQZtANoHso4iCAbmAARggB6OIggHQgAEYIAejjoEBywAA
+    AAAGQZtgNoHso4iCAeeAARggB6OIggH/gAEYIAejjoEB9QAAAAAGQZuANoHso4iCAhaAARggB6OI
+    ggItgAEYIAejjoECHgAAAAAGQZugNoHso4iCAkSAARggB6OIggJbgAEYIAejjoECSAAAAAAGQZvA
+    NoHso4iCAnOAARggB6OOgQJyAAAAAAZBm+A2geyjiIICioABGCAHo4iCAqGAARggB6OOgQKbAAAA
+    AAZBmgA2geyjiIICuIABGCAHo4iCAtCAARggB6OOgQLFAAAAAAZBmiA2geyjiIIC54ABGCAHo4iC
+    Av6AARggB6OOgQLvAAAAAAZBmkA2geyjiIIDFYABGCAHo4iCAyyAARggB6OOgQMYAAAAAAZBmmA2
+    geyjiIIDRIABGCAHo46BA0IAAAAABkGagDaB7KOIggNbgAEYIAejiIIDcoABGCAHo46BA2wAAAAA
+    BkGaoDaB7KOIggOJgAEYIAejiIIDoYABGCAHo46BA5YAAAAABkGawDaB7KOIggO4gAEYIAejiIID
+    z4ABGCAHo46BA78AAAAABkGa4DaB7KOIggPmgAEYIAejiIID/YABGCAHo46BA+kAAAAABkGbADaB
+    7KOIggQVgAEYIAejjoEEEwAAAAAGQZsgNoHso4iCBCyAARggB6OIggRDgAEYIAejjoEEPAAAAAAG
+    QZtANoHso4iCBFqAARggB6OIggRygAEYIAejjoEEZgAAAAAGQZtgNoHso4iCBImAARggB6OIggSg
+    gAEYIAejjoEEkAAAAAAGQZuANoHso4iCBLeAARggB6OIggTOgAEYIAejjoEEugAAAAAGQZugNoHs
+    o4iCBOaAARggB6OOgQTjAAAAAAZBm8A2geyjiIIE/YABGCAHo4iCBRSAARggB6OOgQUNAAAAAAZB
+    m+A2geyjiIIFK4ABGCAHo4iCBUOAARggB6OOgQU3AAAAAAZBmgA2geyjiIIFWoABGCAHo4iCBXGA
+    ARggB6OOgQVgAAAAAAZBmiA2geyjiIIFiIABGCAHo4iCBZ+AARggB6OOgQWKAAAAAAZBmkA2geyj
+    iIIFt4ABGCAHo46BBbQAAAAABkGaYDaB7KOIggXOgAEYIAejiIIF5YABGCAHo46BBd4AAAAABkGa
+    gDaB7KOIggX8gAEYIAejiIIGFIABGCAHo46BBgcAAAAABkGaoDaB7KOIggYrgAEYIAejiIIGQoAB
+    GCAHo46BBjEAAAAABkGawDaB7KOIggZZgAEYIAejiIIGcIABGCAHo46BBlsAAAAABkGa4DaB7KOI
+    ggaIgAEYIAejjoEGhAAAAAAGQZsANoHso4iCBp+AARggB6OIgga2gAEYIAejjoEGrgAAAAAGQZsg
+    NoHso4iCBs2AARggB6OIggbkgAEYIAejjoEG2AAAAAAGQZtANoHso4iCBvyAARggB6OIggcTgAEY
+    IAejjoEHAQAAAAAGQZtgNoHso4iCByqAARggB6OIggdBgAEYIAejjoEHKwAAAAAGQZuANoHso4iC
+    B1mAARggB6OOgQdVAAAAAAZBm6A2geyjiIIHcIABGCAHo4iCB4eAARggB6OOgQd/AAAAAAZBm8A2
+    geyjiIIHnoABGCAHo4iCB7WAARggB6OOgQeoAAAAAAZBm+A2geyjiIIHzYABGCAHo4iCB+SAARgg
+    B6OOgQfSAAAAAAZBmgA2geyjiIIH+4ABGCAHo4iCCBKAARggB6OOgQf8AAAAAAZBmiA2geyjiIII
+    KoABGCAHo46BCCUAAAAABkGaQDaB7KOIgghBgAEYIAejiIIIWIABGCAHo46BCE8AAAAABkGaYDaB
+    7KOIgghvgAEYIAejiIIIhoABGCAHo46BCHkAAAAABkGagDaB7KOIggiegAEYIAejiIIItYABGCAH
+    o46BCKMAAAAABkGaoDaB7KOIggjMgAEYIAejjoEIzAAAAAAGQZrANoHso4iCCOOAARggB6OIggj7
+    gAEYIAejjoEI9gAAAAAGQZrgNoHso4iCCRKAARggB6OIggkpgAEYIAejjoEJIAAAAAAGQZsANoHs
+    o4iCCUCAARggB6OIgglXgAEYIAejjoEJSQAAAAAGQZsgNoHso4iCCW+AARggB6OIggmGgAEYIAej
+    joEJcwAAAAAGQZtANoHso4iCCZ2AARggB6OOgQmdAAAAAAZBm2A2geyjiIIJtIABGCAHo4iCCcyA
+    ARggB6OOgQnHAAAAAAZBm4A2geyjiIIJ44ABGCAHo4iCCfqAARggB6OOgQnwAAAAAAZBm6A2geyj
+    iIIKEYABGCAHo4iCCiiAARggB6OOgQoaAAAAAAZBm8A2geyjiIIKQIABGCAHo4iCCleAARggB6OO
+    gQpEAAAAAAZBm+A2geyjiIIKboABGCAHo46BCm0AAAAABkGaADaB7KOIggqFgAEYIAejiIIKnYAB
+    GCAHo46BCpcAAAAABkGaIDaB7KOIggq0gAEYIAejiIIKy4ABGCAHo46BCsEAAAAABkGaQDaB7KOI
+    ggrigAEYIAejiIIK+YABGCAHo46BCuoAAAAABkGaYDaB7KOIggsRgAEYIAejiIILKIABGCAHo46B
+    CxQAAAAABkGagDaB7KOIggs/gAEYIAejjoELPgAAAAAGQZqgNoHso4iCC1aAARggB6OIggttgAEY
+    IAejjoELaAAAAAAGQZrANoHso4iCC4WAARggB6OIggucgAEYIAejjoELkQAAAAAGQZrgNoHso4iC
+    C7OAARggB6OIggvKgAEYIAejjoELuwAAAAAGQZsANoHso4iCC+KAARggB6OIggv5gAEYIAejjoEL
+    5QAAAAAGQZsgNoHso4iCDBCAARggB6OOgQwOAAAAAAZBm0A2geyjiIIMJ4ABGCAHo4iCDD6AARgg
+    B6OOgQw4AAAAAAZBm2A2geyjiIIMVoABGCAHo4iCDG2AARggB6OOgQxiAAAAAAZBm4A2geyjiIIM
+    hIABGCAHo4iCDJuAARggB6OOgQyMAAAAAAZBm6A2geyjiIIMs4ABGCAHo4iCDMqAARggB6OOgQy1
+    AAAAAAZBm8A2geyjiIIM4YABGCAHo46BDN8AAAAABkGb4DaB7KOIggz4gAEYIAejiIIND4ABGCAH
+    o46BDQkAAAAABkGaADaB7KOIgg0ngAEYIAejiIINPoABGCAHo46BDTIAAAAABkGaIDaB7KOIgg1V
+    gAEYIAejiIINbIABGCAHo46BDVwAAAAABkGaQDaB7KOIgg2EgAEYIAejiIINm4ABGCAHo46BDYYA
+    AAAABkGaYDaB7KOIgg2ygAEYIAejjoENsAAAAAAGQZqANoHso4iCDcmAARggB6OIgg3ggAEYIAej
+    joEN2QAAAAAGQZqgNoHso4iCDfiAARggB6OIgg4PgAEYIAejjoEOAwAAAAAGQZrANoHso4iCDiaA
+    ARggB6OIgg49gAEYIAejjoEOLQAAAAAGQZrgNoHso4iCDlWAARggB6OIgg5sgAEYIAejjoEOVgAA
+    AAAGQZsANoHso4iCDoOAARggB6OOgQ6AAAAAAAZBmyA2geyjiIIOmoABGCAHo4iCDrGAARggB6OO
+    gQ6qAAAAAAZBm0A2geyjiIIOyYABGCAHo4iCDuCAARggB6OOgQ7TAAAAAAZBm2A2geyjiIIO94AB
+    GCAHo4iCDw6AARggB6OOgQ79AAAAAAZBm4A2geyjiIIPJoABGCAHo4iCDz2AARggB6OOgQ8nAAAA
+    AAZBm6A2geyjiIIPVIABGCAHo46BD1EAAAAABkGbwDaB7KOIgg9rgAEYIAejiIIPgoABGCAHo46B
+    D3oAAAAABkGb4DaB7KOIgg+agAEYIAejiIIPsYABGCAHo46BD6QAAAAABkGaADaB7KOIgg/IgAEY
+    IAejiIIP34ABGCAHo46BD84AAAAABkGaIDaB7KOIgg/2gAEYIAejjoEP9wAAAAAGQZpANoHso4iC
+    EA6AARggB6OIghAlgAEYIAejjoEQIQAAAAAGQZpgNoHso4iCEDyAARggB6OIghBTgAEYIAejjoEQ
+    SwAAAAAGQZqANoHso4iCEGuAARggB6OIghCCgAEYIAejjoEQdQAAAAAGQZqgNoHso4iCEJmAARgg
+    B6OIghCwgAEYIAejjoEQngAAAAAGQZrANoHso4iCEMeAARggB6OOgRDIAAAAAAZBmuA2geyjiIIQ
+    34ABGCAHo4iCEPaAARggB6OOgRDyAAAAAAZBmwA2geyjiIIRDYABGCAHo4iCESSAARggB6OOgREb
+    AAAAAAZBmyA2geyjiIIRPIABGCAHo4iCEVOAARggB6OOgRFFAAAAAAZBm0A2geyjiIIRaoABGCAH
+    o4iCEYGAARggB6OOgRFvAAAAAAZBm2A2geyjiIIRmIABGCAHo46BEZkAAAAABkGbgDaB7KOIghGw
+    gAEYIAejiIIRx4ABGCAHo46BEcIAAAAABkGboDaB7KOIghHegAEYIAejiIIR9YABGCAHo46BEewA
+    AAAABkGbwDaB7KOIghINgAEYIAejiIISJIABGCAHo46BEhYAAAAABkGb4DaB7KOIghI7gAEYIAej
+    iIISUoABGCAHo46BEj8AAAAABkGaADaB7KOIghJpgAEYIAejjoESaQAAAAAGQZogNoHso4iCEoGA
+    ARggB6OIghKYgAEYIAejjoESkwAAAAAGQZpANoHso4iCEq+AARggB6OIghLGgAEYIAejjoESvAAA
+    AAAGQZpgNoHso4iCEt6AARggB6OIghL1gAEYIAejjoES5gAAAAAGQZqANoHso4iCEwyAARggB6OI
+    ghMjgAEYIAejjoETEAAAAAAGQZqgNoHso4iCEzqAARggB6OOgRM6AAAAAAZBmsA2geyjiIITUoAB
+    GCAHo4iCE2mAARggB6OOgRNjAAAAAAZBmuA2gewfQ7Z1Q02/hIeUj5/nghOAo4iCAACAARggB6OI
+    ggAXgAEYIAejjoEADQAAAAAGQZsANoHso4iCAC+AARggB6OIggBGgAEYIAejjoEANwAAAAAGQZsg
+    NoHso4iCAF2AARggB6OIggB0gAEYIAejjoEAYAAAAAAGQZtANoHso4iCAIuAARggB6OOgQCKAAAA
+    AAZBm2A2geyjiIIAo4ABGCAHo4iCALqAARggB6OOgQC0AAAAAAZBm4A2geyjiIIA0YABGCAHo4iC
+    AOiAARggB6OOgQDeAAAAAAZBm6A2geyjiIIA/4ABGCAHo4iCAReAARggB6OOgQEHAAAAAAZBm8A2
+    geyjiIIBLoABGCAHo4iCAUWAARggB6OOgQExAAAAAAZBm+A2geyjiIIBXIABGCAHo46BAVsAAAAA
+    BkGaADaB7KOIggF0gAEYIAejiIIBi4ABGCAHo46BAYQAAAAABkGaIDaB7KOIggGigAEYIAejiIIB
+    uYABGCAHo46BAa4AAAAABkGaQDaB7KOIggHQgAEYIAejiIIB6IABGCAHo46BAdgAAAAABkGaYDaB
+    7KOIggH/gAEYIAejiIICFoABGCAHo46BAgIAAAAABkGagDaB7KOIggItgAEYIAejjoECKwAAAAAG
+    QZqgNoHso4iCAkWAARggB6OIggJcgAEYIAejjoECVQAAAAAGQZrANoHso4iCAnOAARggB6OIggKK
+    gAEYIAejjoECfwAAAAAGQZrgNoHso4iCAqGAARggB6OIggK5gAEYIAejjoECqAAAAAAGQZsANoHs
+    o4iCAtCAARggB6OIggLngAEYIAejjoEC0gAAAAAGQZsgNoHso4iCAv6AARggB6OOgQL8AAAAAAZB
+    m0A2geyjiIIDFoABGCAHo4iCAy2AARggB6OOgQMlAAAAAAZBm2A2geyjiIIDRIABGCAHo4iCA1uA
+    ARggB6OOgQNPAAAAAAZBm4A2geyjiIIDcoABGCAHo4iCA4qAARggB6OOgQN5AAAAAAZBm6A2geyj
+    iIIDoYABGCAHo5mCA7iA3gIATGF2YzYyLjI4LjEwMgACMEAOo46BA6MAAAAABkGbwDaB7KOIggPP
+    gAEYIAejiIID54ABGCAHo4iCA/6AARggBxxTu2uXv4SoIyBIu4+zgQC3iveBAfGCArrwgSQ=
+    """
 }
 
 private final class GeminiURLProtocolStub: URLProtocol {
@@ -3691,6 +5547,95 @@ private final class TraktQueueDrainMock: @unchecked Sendable {
                 headers: ["Content-Type": "application/json"],
                 data: try JSONSerialization.data(withJSONObject: added)
             )
+        }
+
+        throw URLError(.unsupportedURL)
+    }
+}
+
+/// Trakt's episode history for a series queue drain. The first POST for episode 1 is
+/// deliberately not reflected in history; its retry is accepted and confirmed.
+private final class TraktEpisodeQueueDrainMock: @unchecked Sendable {
+    private struct EpisodeHistoryRow {
+        let season: Int
+        let number: Int
+        let watchedAt: String
+    }
+
+    private let lock = NSLock()
+    private let matchingIMDbID: String
+    private var _postedEpisodes: [Int] = []
+    private var _postCountsByEpisode: [Int: Int] = [:]
+    private var _acceptedEpisodes: [EpisodeHistoryRow] = []
+
+    init(matchingIMDbID: String) {
+        self.matchingIMDbID = matchingIMDbID
+    }
+
+    var postedEpisodes: [Int] {
+        lock.lock(); defer { lock.unlock() }
+        return _postedEpisodes
+    }
+
+    var postCountsByEpisode: [Int: Int] {
+        lock.lock(); defer { lock.unlock() }
+        return _postCountsByEpisode
+    }
+
+    func handle(_ request: URLRequest) throws -> TraktStubReply {
+        lock.lock(); defer { lock.unlock() }
+        let path = request.url?.path ?? ""
+        let method = request.httpMethod ?? "GET"
+
+        if method == "GET", path == "/users/me/history/episodes" {
+            let rows: [[String: Any]] = _acceptedEpisodes.enumerated().map { index, episode in
+                [
+                    "id": 900 + index,
+                    "watched_at": episode.watchedAt,
+                    "show": [
+                        "title": "Queue Test Series",
+                        "year": 2026,
+                        "ids": ["imdb": matchingIMDbID]
+                    ],
+                    "episode": ["season": episode.season, "number": episode.number]
+                ]
+            }
+            return TraktStubReply(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "x-pagination-page-count": "1"],
+                data: try JSONSerialization.data(withJSONObject: rows)
+            )
+        }
+
+        if method == "POST", path == "/sync/history" {
+            let data = try XCTUnwrap(GeminiURLProtocolStub.body(from: request))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let shows = try XCTUnwrap(object["shows"] as? [[String: Any]])
+            let show = try XCTUnwrap(shows.first)
+            let ids = try XCTUnwrap(show["ids"] as? [String: Any])
+            XCTAssertEqual(ids["imdb"] as? String, matchingIMDbID)
+            let seasons = try XCTUnwrap(show["seasons"] as? [[String: Any]])
+            for season in seasons {
+                let seasonNumber = try XCTUnwrap(season["number"] as? Int)
+                let episodes = try XCTUnwrap(season["episodes"] as? [[String: Any]])
+                for episode in episodes {
+                    let number = try XCTUnwrap(episode["number"] as? Int)
+                    let watchedAt = try XCTUnwrap(episode["watched_at"] as? String)
+                    _postedEpisodes.append(number)
+                    let postCount = (_postCountsByEpisode[number] ?? 0) + 1
+                    _postCountsByEpisode[number] = postCount
+                    // Keep the first attempt for episode 1 unconfirmed. Its next POST
+                    // becomes visible through the exact-minute history lookup.
+                    if number != 1 || postCount > 1 {
+                        _acceptedEpisodes.append(EpisodeHistoryRow(
+                            season: seasonNumber,
+                            number: number,
+                            watchedAt: watchedAt
+                        ))
+                    }
+                }
+            }
+            return TraktStubReply(statusCode: 201, headers: [:], data: Data())
         }
 
         throw URLError(.unsupportedURL)
@@ -4650,6 +6595,121 @@ final class TraktCompletionHistoryTests: XCTestCase {
         XCTAssertEqual(aggregate.first?.watchedAt, later)
     }
 
+    @MainActor
+    func testFailedEpisodeDoesNotBlockLaterEpisodesAndRetriesAlone() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt0903747",
+            name: "Queue Test Series",
+            imdbId: "tt0903747",
+            type: "series",
+            year: 2026
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        for episode in 1...5 {
+            XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+                series,
+                season: 1,
+                episode: episode,
+                completionID: "queue-episode-\(episode)",
+                source: .trakt,
+                completionAccounts: accounts
+            ))
+        }
+
+        let mock = TraktEpisodeQueueDrainMock(matchingIMDbID: "tt0903747")
+        let session = makeEpisodeQueueDrainSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let firstFlush = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertFalse(firstFlush, "episode 1 remains queued until Trakt confirms its exact minute")
+        XCTAssertEqual(mock.postedEpisodes, [1, 2, 3, 4, 5])
+        XCTAssertEqual(mock.postCountsByEpisode, [1: 1, 2: 1, 3: 1, 4: 1, 5: 1])
+        let pendingAfterFirstFlush = WatchedStore.pendingPlaybackCompletions(
+            provider: .trakt,
+            profileId: profile.id
+        )
+        XCTAssertEqual(pendingAfterFirstFlush.map(\.episode), [1])
+
+        let retryFlush = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertTrue(retryFlush)
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
+        XCTAssertEqual(mock.postedEpisodes, [1, 2, 3, 4, 5, 1])
+        XCTAssertEqual(mock.postCountsByEpisode, [1: 2, 2: 1, 3: 1, 4: 1, 5: 1])
+    }
+
+    @MainActor
+    func testSkippedSameEpisodeCompletionDoesNotOvertakeEarlierOne() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt0903747",
+            name: "Queue Test Series",
+            imdbId: "tt0903747",
+            type: "series",
+            year: 2026
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 1,
+            episode: 1,
+            completionID: "a-episode-one",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 1,
+            episode: 1,
+            completionID: "b-same-episode-replay",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 1,
+            episode: 2,
+            completionID: "c-episode-two",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+
+        let mock = TraktEpisodeQueueDrainMock(matchingIMDbID: "tt0903747")
+        let session = makeEpisodeQueueDrainSession(mock: mock)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertFalse(flushed)
+        XCTAssertEqual(mock.postedEpisodes, [1, 2], "episode 1 must not be posted again ahead of its retry")
+        XCTAssertEqual(mock.postCountsByEpisode, [1: 1, 2: 1])
+        let pending = WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id)
+        XCTAssertEqual(pending.filter { $0.episode == 1 }.count, 2)
+        XCTAssertEqual(pending.map(\.episode), [1, 1])
+    }
+
     /// A finished playback Trakt has no id for stopped the queue for good, ahead of every
     /// later one, and an add-on's prefix ("cotonet:tt…") hid the IMDb id of the next.
     @MainActor
@@ -4688,6 +6748,279 @@ final class TraktCompletionHistoryTests: XCTestCase {
         XCTAssertTrue(flushed)
         XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
         XCTAssertEqual(mock.postedIMDbIDs, ["tt7654321"])
+    }
+
+    @MainActor
+    func testPlaybackCompletionAcknowledgesOnAddedResponseEvenWhenHistoryGetIsEmpty() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt31938062",
+            name: "Dexter: Resurrection",
+            imdbId: "tt31938062",
+            type: "series",
+            year: 2025
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 2,
+            episode: 7,
+            completionID: "dexter-added-body",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+
+        var postCount = 0
+        var getCount = 0
+        TraktHistoryURLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path == "/users/me/history/episodes" {
+                getCount += 1
+                return TraktStubReply(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json", "x-pagination-page-count": "0"],
+                    data: Data("[]".utf8)
+                )
+            }
+            if request.httpMethod == "POST", path == "/sync/history" {
+                postCount += 1
+                let body = #"{"added":{"movies":0,"episodes":1},"not_found":{"movies":[],"shows":[],"seasons":[],"episodes":[]}}"#
+                return TraktStubReply(
+                    statusCode: 201,
+                    headers: ["Content-Type": "application/json"],
+                    data: Data(body.utf8)
+                )
+            }
+            throw URLError(.unsupportedURL)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        let session = URLSession(configuration: config)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        var reloaded = false
+        let observer = NotificationCenter.default.addObserver(
+            forName: TraktSettingsStore.continueWatchingChangedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in reloaded = true }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertTrue(flushed)
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
+        XCTAssertEqual(postCount, 1)
+        XCTAssertEqual(getCount, 1, "Explicit added=1 body should skip follow-up GET so indexing lag cannot retain or duplicate")
+        XCTAssertTrue(reloaded)
+    }
+
+    @MainActor
+    func testPlaybackCompletionDropsOnNotFoundResponseWithoutRetryingOrReloading() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt31938062",
+            name: "Dexter: Resurrection",
+            imdbId: "tt31938062",
+            type: "series",
+            year: 2025
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 2,
+            episode: 7,
+            completionID: "dexter-not-found",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+
+        var postCount = 0
+        TraktHistoryURLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path == "/users/me/history/episodes" {
+                return TraktStubReply(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json", "x-pagination-page-count": "0"],
+                    data: Data("[]".utf8)
+                )
+            }
+            if request.httpMethod == "POST", path == "/sync/history" {
+                postCount += 1
+                let body = #"{"added":{"movies":0,"episodes":0},"not_found":{"movies":[],"shows":[],"seasons":[],"episodes":[{"ids":{"imdb":"tt31938062"}}]}}"#
+                return TraktStubReply(
+                    statusCode: 201,
+                    headers: ["Content-Type": "application/json"],
+                    data: Data(body.utf8)
+                )
+            }
+            throw URLError(.unsupportedURL)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        let session = URLSession(configuration: config)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        var reloaded = false
+        let observer = NotificationCenter.default.addObserver(
+            forName: TraktSettingsStore.continueWatchingChangedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in reloaded = true }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertTrue(flushed)
+        XCTAssertTrue(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).isEmpty)
+        XCTAssertEqual(postCount, 1)
+        XCTAssertFalse(reloaded, "not_found did not add anything to Trakt")
+    }
+
+    @MainActor
+    func testPlaybackCompletionWithEmptyPostAndAbsentLookupBacksOffAfterFirstRetry() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt31938062",
+            name: "Dexter: Resurrection",
+            imdbId: "tt31938062",
+            type: "series",
+            year: 2025
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 2,
+            episode: 7,
+            completionID: "dexter-absent-backoff",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+
+        var postCount = 0
+        TraktHistoryURLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path == "/users/me/history/episodes" {
+                return TraktStubReply(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json", "x-pagination-page-count": "0"],
+                    data: Data("[]".utf8)
+                )
+            }
+            if request.httpMethod == "POST", path == "/sync/history" {
+                postCount += 1
+                return TraktStubReply(statusCode: 201, headers: [:], data: Data())
+            }
+            throw URLError(.unsupportedURL)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        let session = URLSession(configuration: config)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let first = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertFalse(first)
+        XCTAssertEqual(postCount, 1)
+
+        // First retry stays immediate to preserve lost-response confirmation behavior.
+        let second = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertFalse(second)
+        XCTAssertEqual(postCount, 2)
+
+        // Subsequent immediate flush is held by exponential backoff without re-POSTing.
+        let third = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+        XCTAssertFalse(third)
+        XCTAssertEqual(postCount, 2)
+    }
+
+    @MainActor
+    func testPlaybackCompletionWithItemErrorsIsNotDroppedOrAcknowledged() async throws {
+        let profile = activateTraktProfile(slug: "account-a")
+        defer { restore(profile) }
+        let series = NuvioMeta(
+            id: "tt31938062",
+            name: "Dexter: Resurrection",
+            imdbId: "tt31938062",
+            type: "series",
+            year: 2025
+        )
+        let accounts = [TraktWatchProgressSource.trakt.rawValue: "account-a"]
+        XCTAssertTrue(WatchedStore.recordPlaybackCompletion(
+            series,
+            season: 2,
+            episode: 7,
+            completionID: "dexter-item-error",
+            source: .trakt,
+            completionAccounts: accounts
+        ))
+
+        TraktHistoryURLProtocolStub.handler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET", path == "/users/me/history/episodes" {
+                return TraktStubReply(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json", "x-pagination-page-count": "0"],
+                    data: Data("[]".utf8)
+                )
+            }
+            if request.httpMethod == "POST", path == "/sync/history" {
+                let body = #"{"added":{"movies":0,"episodes":1},"not_found":{"movies":[],"shows":[],"seasons":[],"episodes":[]},"item_errors":[{"code":"conflict","message":"temporary"}]}"#
+                return TraktStubReply(
+                    statusCode: 201,
+                    headers: ["Content-Type": "application/json"],
+                    data: Data(body.utf8)
+                )
+            }
+            throw URLError(.unsupportedURL)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        let session = URLSession(configuration: config)
+        defer {
+            TraktHistoryURLProtocolStub.handler = nil
+            session.invalidateAndCancel()
+        }
+
+        let flushed = await TraktHistoryService.flushPendingPlaybackCompletions(
+            store: profile.store,
+            profileId: profile.id,
+            session: session
+        )
+
+        XCTAssertFalse(flushed)
+        XCTAssertEqual(WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profile.id).count, 1)
     }
 
     /// The same for marks made by hand, such as Mark as watched.
@@ -4766,6 +7099,13 @@ final class TraktCompletionHistoryTests: XCTestCase {
     }
 
     private func makeQueueDrainSession(mock: TraktQueueDrainMock) -> URLSession {
+        TraktHistoryURLProtocolStub.handler = { try mock.handle($0) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraktHistoryURLProtocolStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    private func makeEpisodeQueueDrainSession(mock: TraktEpisodeQueueDrainMock) -> URLSession {
         TraktHistoryURLProtocolStub.handler = { try mock.handle($0) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TraktHistoryURLProtocolStub.self]
@@ -7327,6 +9667,43 @@ final class ContinueWatchingDismissStoreTests: XCTestCase {
             released: released,
             isUpNext: isUpNext
         )
+    }
+
+    func testContinueWatchingSelectActionPicksDetailsOrStream() {
+        let upcoming = makeSortItem(
+            id: "upcoming",
+            lastWatchedAt: Date(),
+            released: isoDay(daysFromToday: 3),
+            isUpNext: true
+        )
+        let airedNextUp = makeSortItem(
+            id: "aired",
+            lastWatchedAt: Date(),
+            released: isoDay(daysAgo: 3),
+            isUpNext: true
+        )
+        let inProgress = makeSortItem(id: "resume", lastWatchedAt: Date())
+
+        func opensDetails(_ action: ContinueWatchingSelectAction) -> [Bool] {
+            [upcoming, airedNextUp, inProgress].map { action.opensDetails(for: $0) }
+        }
+        XCTAssertEqual(opensDetails(.stream), [false, false, false])
+        XCTAssertEqual(opensDetails(.details), [true, true, true])
+        XCTAssertEqual(opensDetails(.detailsForUpcoming), [true, false, false])
+    }
+
+    func testContinueWatchingSelectActionDefaultsToDetailsForUpcoming() {
+        XCTAssertEqual(ContinueWatchingSelectAction.stored(nil), .detailsForUpcoming)
+        XCTAssertEqual(ContinueWatchingSelectAction.stored("bogus"), .detailsForUpcoming)
+        XCTAssertEqual(ContinueWatchingSelectAction.stored("Open Details"), .details)
+        XCTAssertEqual(ContinueWatchingSelectAction.stored("Open Stream"), .stream)
+
+        let suite = "ContinueWatchingSelectActionTests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(ContinueWatchingSelectAction.current(in: defaults), .detailsForUpcoming)
+        defaults.set("Open Details", forKey: SettingsKey.continueWatchingSelectAction)
+        XCTAssertEqual(ContinueWatchingSelectAction.current(in: defaults), .details)
     }
 
     func testContinueWatchingReleaseSortUsesExactReleaseDate() {

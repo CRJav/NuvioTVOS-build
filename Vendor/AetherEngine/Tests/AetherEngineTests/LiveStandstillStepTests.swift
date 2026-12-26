@@ -20,6 +20,7 @@ struct LiveStandstillStepTests {
         var held = 2.1
         var cut: Double? = 12.2
         var targetDuration: Double? = 3
+        var cushion: Double?
         var waiting = true
         var ready = true
         var conditions = LiveStandstillStepTests.good
@@ -44,7 +45,8 @@ struct LiveStandstillStepTests {
             let action = step.look(now: now, reading: .init(
                 conditions: player.conditions, position: player.position, item: player.item,
                 isWaiting: player.waiting, itemIsReady: player.ready, heldSeconds: player.held,
-                cutAheadSeconds: player.cut, targetDuration: player.targetDuration))
+                cutAheadSeconds: player.cut, targetDuration: player.targetDuration,
+                edgeCushionSeconds: player.cushion))
             let kind: String
             switch action {
             case .none: continue
@@ -194,6 +196,19 @@ struct LiveStandstillStepTests {
         player = Player()
         player.targetDuration = nil
         #expect(run(player).isEmpty)
+    }
+
+    @Test("a source served a deeper holdback is swapped only with that much cut ahead")
+    func burstHoldback() {
+        // 16 s is what a source that delivers in bursts is served; the app's own 3 s cushion changes nothing.
+        var player = Player()
+        player.cushion = 16
+        #expect(run(player).map(\.kind) == ["resume"], "12.2 s cut lies inside the 16 s holdback")
+        player.cut = 17
+        #expect(run(player).map(\.kind) == ["resume", "swap"])
+        player.cut = 12.2
+        player.cushion = 3
+        #expect(run(player).map(\.kind) == ["resume", "swap"])
     }
 
     @Test("every excluded state keeps both steps away",

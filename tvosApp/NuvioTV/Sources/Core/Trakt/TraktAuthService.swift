@@ -747,6 +747,7 @@ enum TraktAuthStore {
             if scope != "1" { TraktKeychainStorage.shared.removeSession(for: "1") }
         }
         RemoteLibraryStore.clear(source: .trakt, profileId: ProfileSettings.activeProfileID)
+        TraktRatingsService.invalidateCache()
         NotificationCenter.default.post(name: changedNotification, object: nil)
         RemoteTrackingState.normalizeWatchProgressSource(in: defaults)
         RemoteTrackingState.normalizeLibrarySource(in: defaults)
@@ -1323,6 +1324,15 @@ private actor TraktRefreshCoordinator {
 
     private var nextGeneration = 0
     private var entries: [String: Entry] = [:]
+    private var refused: (token: String, at: Date)?
+
+    /// A token whose refresh failed isn't refreshed again by every request: once in 10 minutes.
+    func mayRefresh(rejected token: String) -> Bool {
+        guard let refused, refused.token == token else { return true }
+        return Date().timeIntervalSince(refused.at) > 600
+    }
+
+    func noteRefused(rejected token: String) { refused = (token, Date()) }
 
     func refresh(key: String, operation: @escaping () async -> Bool) async -> Bool {
         if let existing = entries[key] {
@@ -1596,7 +1606,7 @@ final class TraktAuthService {
         )
     }
 
-    fileprivate func authorizedGet<T: Decodable>(path: String) async throws -> T {
+    func authorizedGet<T: Decodable>(path: String) async throws -> T {
         let result: HTTPResult<T> = try await authorizedGetResult(path: path)
         return try result.valueOrThrow()
     }
@@ -1641,7 +1651,7 @@ final class TraktAuthService {
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         do {
-            let (_, response) = try await session.data(for: request)
+            let (_, response) = try await sendRefreshingRejectedToken(request)
             guard let http = response as? HTTPURLResponse else { return false }
             return (200..<300).contains(http.statusCode) || http.statusCode == 404
         } catch {
@@ -1649,7 +1659,21 @@ final class TraktAuthService {
         }
     }
 
-    fileprivate func authorizedPost<T: Decodable, Body: Encodable>(path: String, body: Body) async throws -> T {
+    fileprivate func authorizedPostResult<T: Decodable, Body: Encodable>(
+        path: String,
+        body: Body
+    ) async throws -> HTTPResult<T> {
+        guard await refreshTokenIfNeeded() else {
+            throw TraktServiceError.message("Not authenticated with Trakt.")
+        }
+        return try await postResult(
+            path: path,
+            body: body,
+            authorized: true
+        )
+    }
+
+    func authorizedPost<T: Decodable, Body: Encodable>(path: String, body: Body) async throws -> T {
         guard await refreshTokenIfNeeded() else {
             throw TraktServiceError.message("Not authenticated with Trakt.")
         }
@@ -1680,8 +1704,34 @@ final class TraktAuthService {
         return try await perform(request)
     }
 
+    /// Trakt can reject an access token before its stated expiry. A 401 on an authorized
+    /// request refreshes the token once and sends the request again, as MDBList and Simkl do.
+    private func sendRefreshingRejectedToken(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let result = try await session.data(for: request)
+        guard (result.1 as? HTTPURLResponse)?.statusCode == 401,
+              request.url?.path.hasPrefix("/oauth/") == false,
+              let rejected = request.value(forHTTPHeaderField: "Authorization") else { return result }
+        let account = TraktAuthStore.accountBindingID(in: store)
+        // Another request may have replaced the token while this one was in flight.
+        if currentState().accessToken.map({ "Bearer \($0)" }) == rejected {
+            let mayTry = await TraktRefreshCoordinator.shared.mayRefresh(rejected: rejected)
+            guard mayTry else { return result }
+            guard await refreshTokenIfNeeded(force: true) else {
+                await TraktRefreshCoordinator.shared.noteRefused(rejected: rejected)
+                return result
+            }
+        }
+        // Never send one account's request with another's token.
+        guard ProfileSettings.isActiveStore(store),
+              TraktAuthStore.accountBindingID(in: store) == account,
+              let token = currentState().accessToken else { return result }
+        var retry = request
+        retry.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return try await session.data(for: retry)
+    }
+
     private func perform<T: Decodable>(_ request: URLRequest) async throws -> HTTPResult<T> {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await sendRefreshingRejectedToken(request)
         guard let http = response as? HTTPURLResponse else {
             throw TraktServiceError.message("Invalid Trakt response.")
         }
@@ -1722,6 +1772,8 @@ final class TraktAuthService {
         let url = URL(string: "\(normalizedBase)/\(path)")!
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(TraktConfig.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(clientID, forHTTPHeaderField: "trakt-api-key")
@@ -1974,6 +2026,35 @@ struct TraktProgressService {
         }
 
         if notify {
+            NotificationCenter.default.post(
+                name: TraktSettingsStore.continueWatchingChangedNotification,
+                object: nil
+            )
+        }
+    }
+
+    /// Upgrades any optimistic local playback checkpoint when missing artwork or
+    /// metadata finishes resolving mid-session.
+    static func enrichLocalPlaybackCheckpoint(with resolvedMeta: NuvioMeta) {
+        let profileId = ContinueWatchingStore.activeProfileId
+        var didChange = false
+        localPlaybackCheckpoints = localPlaybackCheckpoints.map { checkpoint in
+            guard checkpoint.profileId == profileId,
+                  checkpoint.item.meta.id == resolvedMeta.id
+                    || WatchedStore.sameContent(checkpoint.item.meta, resolvedMeta) else {
+                return checkpoint
+            }
+            let updatedItem = checkpoint.item.enrichingMetadata(from: resolvedMeta, compactMeta: true)
+            if updatedItem != checkpoint.item {
+                didChange = true
+            }
+            return LocalPlaybackCheckpoint(
+                profileId: checkpoint.profileId,
+                source: checkpoint.source,
+                item: updatedItem
+            )
+        }
+        if didChange {
             NotificationCenter.default.post(
                 name: TraktSettingsStore.continueWatchingChangedNotification,
                 object: nil
@@ -2348,14 +2429,7 @@ struct TraktProgressService {
             path: "sync/playback/episodes",
             service: service
         )
-        async let watchedShowsRequest: [TraktWatchedShowDTO]? = fetchList(
-            TraktWatchedShowDTO.self,
-            // Trakt stopped including the season/episode breakdown in the
-            // default watched-show response. Up Next needs that progress,
-            // while the compact response only tells us that the show exists.
-            path: "sync/watched/shows?extended=progress",
-            service: service
-        )
+        async let watchedShowsRequest = fetchWatchedShows(service: service)
         async let episodeHistoryRequest: [TraktEpisodeHistoryDTO]? = fetchList(
             TraktEpisodeHistoryDTO.self,
             path: "users/me/history/episodes?page=1&limit=100",
@@ -2364,12 +2438,24 @@ struct TraktProgressService {
 
         async let droppedShowsRequest = fetchDroppedShowIDs(service: service)
 
-        let (movies, episodes, watchedShows, episodeHistory) = await (
+        let (movies, episodes, watchedShowsResult, episodeHistory) = await (
             moviesRequest,
             episodesRequest,
             watchedShowsRequest,
             episodeHistoryRequest
         )
+        let watchedShows: [TraktWatchedShowDTO]?
+        switch watchedShowsResult {
+        case .complete(let shows):
+            watchedShows = shows
+        case .failedFirstPage:
+            watchedShows = nil
+        case .failedSubsequentPage:
+            #if DEBUG
+            print("[ContinueWatching] Trakt watched shows pagination failed after page 1")
+            #endif
+            return nil
+        }
         #if DEBUG
         print(
             "[ContinueWatching] Trakt lists movies=\(movies?.count.description ?? "failed") "
@@ -2400,6 +2486,17 @@ struct TraktProgressService {
             nextUpSeed(from: $0, preferFurthestEpisode: preferFurthestEpisode)
         }) {
             guard !playbackIDs.contains(seed.contentID) else { continue }
+            if let current = upNextSeedsByContentID[seed.contentID] {
+                guard UpNextEpisodeSelectionPolicy.prefers(
+                    candidateSeason: seed.season ?? 0,
+                    candidateEpisode: seed.episode ?? 0,
+                    candidateWatchedAt: seed.lastUpdated,
+                    over: current.season ?? 0,
+                    currentEpisode: current.episode ?? 0,
+                    currentWatchedAt: current.lastUpdated,
+                    preferFurthestEpisode: preferFurthestEpisode
+                ) else { continue }
+            }
             upNextSeedsByContentID[seed.contentID] = seed
         }
         for history in episodeHistory.orEmpty {
@@ -2532,6 +2629,64 @@ struct TraktProgressService {
         return ids
     }
 
+    enum WatchedShowsFetchResult {
+        case complete([TraktWatchedShowDTO])
+        case failedFirstPage
+        case failedSubsequentPage
+    }
+
+    static func fetchWatchedShows(
+        service: TraktAuthService
+    ) async -> WatchedShowsFetchResult {
+        var shows: [TraktWatchedShowDTO] = []
+        var page = 1
+
+        while page <= TraktWatchedHistoryPagination.maxPages {
+            guard !Task.isCancelled else {
+                return page == 1 ? .failedFirstPage : .failedSubsequentPage
+            }
+            // Trakt stopped including the season/episode breakdown in the
+            // default watched-show response and paginates the endpoint.
+            // Up Next needs that progress across every page.
+            let path = "sync/watched/shows?page=\(page)&limit=\(TraktWatchedHistoryPagination.pageLimit)&extended=progress"
+            let response: HTTPResult<[TraktWatchedShowDTO]>
+            do {
+                response = try await service.authorizedGetResult(path: path)
+            } catch {
+                #if DEBUG
+                print("[ContinueWatching] Trakt GET \(path) failed: \(error.localizedDescription)")
+                #endif
+                return page == 1 ? .failedFirstPage : .failedSubsequentPage
+            }
+            guard (200..<300).contains(response.statusCode),
+                  let pageItems = response.value else {
+                #if DEBUG
+                print(
+                    "[ContinueWatching] Trakt GET \(path) failed: status=\(response.statusCode) "
+                        + (response.errorMessage ?? "empty response")
+                )
+                #endif
+                return page == 1 ? .failedFirstPage : .failedSubsequentPage
+            }
+
+            if pageItems.isEmpty {
+                return .complete(shows)
+            }
+            shows.append(contentsOf: pageItems)
+
+            guard TraktWatchedHistoryPagination.shouldFetchNextPage(
+                page: page,
+                itemCount: pageItems.count,
+                pageCount: TraktWatchedHistoryPagination.pageCount(from: response.headers)
+            ) else {
+                return .complete(shows)
+            }
+            page += 1
+        }
+
+        return .failedSubsequentPage
+    }
+
     private static func fetchList<Element: Decodable>(
         _ type: Element.Type,
         path: String,
@@ -2580,6 +2735,18 @@ struct TraktProgressService {
                 let remote = merged[index]
                 let sameEpisode = remote.season == local.season && remote.episode == local.episode
                 if sameEpisode {
+                    let remoteGuideReleased = remote.meta.videos?.first {
+                        $0.season == remote.season && $0.episode == remote.episode
+                    }?.released
+                    let localGuideReleased = local.meta.videos?.first {
+                        $0.season == local.season && $0.episode == local.episode
+                    }?.released
+                    let resolvedReleased = EpisodeReleasePolicy.firstValidRelease(
+                        remoteGuideReleased,
+                        remote.released,
+                        local.released,
+                        localGuideReleased
+                    )
                     let localProgress = local.duration > 0 ? (local.position / local.duration) : 0
                     let remoteProgress = remote.duration > 0 ? (remote.position / remote.duration) : 0
                     let remoteIsSubstantiallyNewer = remote.lastWatchedAt > local.lastWatchedAt.addingTimeInterval(30)
@@ -2591,14 +2758,18 @@ struct TraktProgressService {
                         let resolvedDuration = local.duration > 100 ? local.duration : remote.duration
                         let resolvedPosition = resolvedDuration * remoteProgress
                         merged[index] = ContinueWatchingItem(
-                            meta: remote.meta,
+                            meta: remote.meta.updatingEpisodeReleaseDate(
+                                season: remote.season,
+                                episode: remote.episode,
+                                released: resolvedReleased
+                            ),
                             streamUrl: local.streamUrl.isEmpty ? remote.streamUrl : local.streamUrl,
                             position: resolvedPosition,
                             duration: resolvedDuration,
                             lastWatchedAt: remote.lastWatchedAt,
                             season: remote.season,
                             episode: remote.episode,
-                            released: remote.released ?? local.released,
+                            released: resolvedReleased,
                             episodeTitleOverride: remote.episodeTitleOverride ?? local.episodeTitleOverride,
                             episodeOverviewOverride: remote.episodeOverviewOverride ?? local.episodeOverviewOverride,
                             episodeThumbnailOverride: remote.episodeThumbnailOverride ?? local.episodeThumbnailOverride,
@@ -2609,14 +2780,18 @@ struct TraktProgressService {
                         // Remote is the server-side confirmation of local playback.
                         // Preserve exact local playback position and duration measured from the player.
                         merged[index] = ContinueWatchingItem(
-                            meta: remote.meta,
+                            meta: remote.meta.updatingEpisodeReleaseDate(
+                                season: local.season,
+                                episode: local.episode,
+                                released: resolvedReleased
+                            ),
                             streamUrl: local.streamUrl.isEmpty ? remote.streamUrl : local.streamUrl,
                             position: local.position,
                             duration: local.duration,
                             lastWatchedAt: max(local.lastWatchedAt, remote.lastWatchedAt),
                             season: local.season,
                             episode: local.episode,
-                            released: local.released ?? remote.released,
+                            released: resolvedReleased,
                             episodeTitleOverride: local.episodeTitleOverride ?? remote.episodeTitleOverride,
                             episodeOverviewOverride: local.episodeOverviewOverride ?? remote.episodeOverviewOverride,
                             episodeThumbnailOverride: local.episodeThumbnailOverride ?? remote.episodeThumbnailOverride,
@@ -2628,7 +2803,37 @@ struct TraktProgressService {
                     if remoteIsNewer {
                         confirmedItems.append(local)
                     } else {
-                        merged[index] = local
+                        let remoteGuideReleased = remote.meta.videos?.first {
+                            $0.season == local.season && $0.episode == local.episode
+                        }?.released
+                        let localGuideReleased = local.meta.videos?.first {
+                            $0.season == local.season && $0.episode == local.episode
+                        }?.released
+                        let resolvedReleased = EpisodeReleasePolicy.firstValidRelease(
+                            remoteGuideReleased,
+                            local.released,
+                            localGuideReleased
+                        )
+                        let resolvedMeta = remote.meta.updatingEpisodeReleaseDate(
+                            season: local.season,
+                            episode: local.episode,
+                            released: resolvedReleased
+                        )
+                        merged[index] = ContinueWatchingItem(
+                            meta: resolvedMeta,
+                            streamUrl: local.streamUrl,
+                            position: local.position,
+                            duration: local.duration,
+                            lastWatchedAt: local.lastWatchedAt,
+                            season: local.season,
+                            episode: local.episode,
+                            released: resolvedReleased,
+                            episodeTitleOverride: local.episodeTitleOverride,
+                            episodeOverviewOverride: local.episodeOverviewOverride,
+                            episodeThumbnailOverride: local.episodeThumbnailOverride,
+                            isUpNext: false,
+                            upNextSeedSeason: local.upNextSeedSeason
+                        )
                     }
                 }
             } else {
@@ -3180,27 +3385,49 @@ struct TraktProgressService {
         var released: String?
 
         if seed.type == "series", let currentSeason = season, let currentEpisode = episode {
+            if TmdbDetailsService.useEpisodes,
+               let tmdbEpisodes = await TmdbDetailsService.fetchEpisodes(for: meta) {
+                let existingVideos = meta.videos
+                let parentId = meta.id
+                if let merged = await MainActor.run(body: {
+                    DetailsViewModel.mergeEpisodes(
+                        existing: existingVideos,
+                        fromTmdb: tmdbEpisodes,
+                        parentId: parentId
+                    )
+                }) {
+                    meta = meta.withVideos(merged)
+                }
+            }
             if seed.isUpNext {
-                guard let next = nextEpisode(after: (currentSeason, currentEpisode), in: meta),
-                      EpisodeReleasePolicy.shouldSurfaceNextEpisode(
-                        watchedSeason: currentSeason,
-                        candidateSeason: next.season,
-                        released: next.released,
-                        seriesHasDatedEpisodes: EpisodeReleasePolicy.hasDatedEpisodes(in: meta.videos)
-                      ) else { return nil }
+                guard let next = nextEpisode(after: (currentSeason, currentEpisode), in: meta) else {
+                    return nil
+                }
+                let nextReleased = EpisodeReleasePolicy.firstValidRelease(
+                    meta.videos?.first {
+                        $0.season == next.season && $0.episode == next.episode
+                    }?.released,
+                    next.released
+                )
+                guard EpisodeReleasePolicy.shouldSurfaceNextEpisode(
+                    watchedSeason: currentSeason,
+                    candidateSeason: next.season,
+                    released: nextReleased,
+                    seriesHasDatedEpisodes: EpisodeReleasePolicy.hasDatedEpisodes(in: meta.videos)
+                ) else { return nil }
                 season = next.season
                 episode = next.episode
                 episodeTitle = next.title
                 episodeOverview = next.overview
                 episodeThumbnail = next.thumbnail
-                released = next.released
+                released = nextReleased
             } else if let matched = meta.videos?.first(where: {
                 $0.season == currentSeason && $0.episode == currentEpisode
             }) {
                 episodeTitle = episodeTitle ?? matched.title
                 episodeOverview = matched.overview
                 episodeThumbnail = matched.thumbnail
-                released = matched.released
+                released = EpisodeReleasePolicy.firstValidRelease(matched.released)
             }
         }
 
@@ -3213,9 +3440,14 @@ struct TraktProgressService {
         let position = seed.isUpNext
             ? 1.0
             : max(1.0, duration * seed.progressPercent / 100.0)
+        let resolvedMeta = meta.updatingEpisodeReleaseDate(
+            season: season,
+            episode: episode,
+            released: released
+        )
 
         return ContinueWatchingItem(
-            meta: meta,
+            meta: resolvedMeta,
             streamUrl: "",
             position: position,
             duration: duration,
@@ -3364,6 +3596,61 @@ struct TraktHistoryService {
             case .mutation(let mutation): return mutation.isWatched ? 1 : 0
             case .completion: return 2
             case .libraryMutation(let mutation): return mutation.isWatched ? 1 : 0
+            }
+        }
+
+        private var meta: NuvioMeta {
+            switch self {
+            case .mutation(let mutation): return mutation.meta
+            case .completion(let completion): return completion.meta
+            case .libraryMutation(let mutation): return mutation.meta
+            }
+        }
+
+        private var scope: HistoryWriteScope {
+            switch self {
+            case .mutation(let mutation):
+                guard mutation.meta.isSeries,
+                      let season = mutation.season,
+                      let episode = mutation.episode else { return .title }
+                return .episodes(season: season, numbers: [episode])
+
+            case .completion(let completion):
+                guard completion.meta.isSeries,
+                      let season = completion.season,
+                      let episode = completion.episode else { return .title }
+                return .episodes(season: season, numbers: [episode])
+
+            case .libraryMutation(let mutation):
+                guard mutation.meta.isSeries else { return .title }
+                let episodes = mutation.episodes.isEmpty
+                    ? mutation.episode.map { [$0] } ?? []
+                    : mutation.episodes
+                guard let season = mutation.season, !episodes.isEmpty else { return .title }
+                return .episodes(season: season, numbers: Set(episodes))
+            }
+        }
+
+        func overlaps(_ other: PendingHistoryWrite) -> Bool {
+            let sameContent = WatchedStore.sameContent(meta, other.meta)
+                || (meta.canonicalType.caseInsensitiveCompare(other.meta.canonicalType) == .orderedSame
+                    && TraktMetaIDs.imdb(for: meta)?.caseInsensitiveCompare(
+                        TraktMetaIDs.imdb(for: other.meta) ?? ""
+                    ) == .orderedSame)
+            return sameContent && scope.overlaps(other.scope)
+        }
+    }
+
+    private enum HistoryWriteScope {
+        case title
+        case episodes(season: Int, numbers: Set<Int>)
+
+        func overlaps(_ other: HistoryWriteScope) -> Bool {
+            switch (self, other) {
+            case (.title, _), (_, .title):
+                return true
+            case let (.episodes(leftSeason, left), .episodes(rightSeason, right)):
+                return leftSeason == rightSeason && !left.isDisjoint(with: right)
             }
         }
     }
@@ -3656,6 +3943,60 @@ struct TraktHistoryService {
         case uncertain
     }
 
+    private struct CompletionRetryState: Codable, Equatable {
+        var attemptCount: Int = 0
+        var authoritativeAbsentCount: Int = 0
+        var nextAttemptAt: Date?
+    }
+
+    private static let completionRetryDirectory = "TraktPlaybackRetryState"
+    private static let maxAuthoritativeAbsentAttempts = 5
+
+    private static func completionRetryKey(profileId: String?, accountID: String) -> String {
+        let scope = profileId.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        return "trakt.completion.retry.\(scope).\(accountID.lowercased())"
+    }
+
+    private static func loadCompletionRetryStates(
+        profileId: String?,
+        accountID: String
+    ) -> [String: CompletionRetryState] {
+        guard let data = LargePayloadStore.read(
+            key: completionRetryKey(profileId: profileId, accountID: accountID),
+            directory: completionRetryDirectory
+        ) else {
+            return [:]
+        }
+        return (try? JSONDecoder().decode([String: CompletionRetryState].self, from: data)) ?? [:]
+    }
+
+    private static func saveCompletionRetryStates(
+        _ states: [String: CompletionRetryState],
+        profileId: String?,
+        accountID: String
+    ) {
+        let key = completionRetryKey(profileId: profileId, accountID: accountID)
+        if states.isEmpty {
+            LargePayloadStore.remove(key: key, directory: completionRetryDirectory)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(states) else { return }
+        LargePayloadStore.write(data, key: key, directory: completionRetryDirectory)
+    }
+
+    private static func completionBackoffDelay(for attemptCount: Int) -> TimeInterval {
+        // Keep the first retry immediate so transient lost-response confirmations
+        // can complete on the very next flush; back off exponentially afterwards.
+        guard attemptCount >= 2 else { return 0 }
+        let exponent = min(attemptCount - 2, 8)
+        return min(900.0, 5.0 * pow(2.0, Double(exponent)))
+    }
+
+    private enum PlaybackCompletionUploadResult {
+        case acknowledged(didAddToTrakt: Bool)
+        case retry(authoritativeAbsent: Bool)
+    }
+
     @MainActor
     private static func isCurrentTraktAccount(
         store: UserDefaults,
@@ -3684,11 +4025,9 @@ struct TraktHistoryService {
 
         let mutations = WatchedStore.pendingProviderMutations(provider: .trakt, profileId: profileId)
         let completions = WatchedStore.pendingPlaybackCompletions(provider: .trakt, profileId: profileId)
-        let libraryMutations = WatchedStore.pendingLibraryMutations(
-            provider: .trakt,
-            profileId: profileId,
-            readyOnly: true
-        )
+        // Include backoff-delayed library events as ordering barriers. Otherwise a later
+        // overlapping write could overtake one on the next drain while it is waiting to retry.
+        let libraryMutations = WatchedStore.pendingLibraryMutations(provider: .trakt, profileId: profileId)
         let writes = mutations
             .filter { $0.accountID == expectedAccountID }
             .map(PendingHistoryWrite.mutation)
@@ -3715,7 +4054,27 @@ struct TraktHistoryService {
         // Home shows Trakt's Continue Watching. Once this pass has changed Trakt, Home reloads
         // it, as after a direct history write. Before, it caught up only on the next launch.
         var sentToTrakt = false
+        var unresolvedWrites: [PendingHistoryWrite] = []
+        let drainStartedAt = Date()
+        var completionRetryStates = loadCompletionRetryStates(
+            profileId: profileId,
+            accountID: expectedAccountID
+        )
+        let activeCompletionIDs = Set(
+            completions
+                .filter { $0.accountID == expectedAccountID }
+                .map(\.completionID)
+        )
+        let initialRetryStates = completionRetryStates
+        completionRetryStates = completionRetryStates.filter { activeCompletionIDs.contains($0.key) }
         defer {
+            if completionRetryStates != initialRetryStates {
+                saveCompletionRetryStates(
+                    completionRetryStates,
+                    profileId: profileId,
+                    accountID: expectedAccountID
+                )
+            }
             if sentToTrakt {
                 NotificationCenter.default.post(
                     name: TraktSettingsStore.continueWatchingChangedNotification,
@@ -3725,11 +4084,29 @@ struct TraktHistoryService {
             }
         }
         for write in orderedWrites {
+            guard !Task.isCancelled else { return false }
             guard isCurrentTraktAccount(
                 store: store,
                 profileId: profileId,
                 expectedAccountID: expectedAccountID
             ) else { return false }
+            if unresolvedWrites.contains(where: { write.overlaps($0) }) {
+                // Carry a skipped write forward as a barrier too. It may cover more
+                // episodes than the earlier failed write that caused it to be skipped.
+                unresolvedWrites.append(write)
+                continue
+            }
+            if case .libraryMutation(let mutation) = write,
+               (mutation.nextAttemptAt ?? .distantPast) > drainStartedAt {
+                unresolvedWrites.append(write)
+                continue
+            }
+            if case .completion(let completion) = write,
+               let nextAttemptAt = completionRetryStates[completion.completionID]?.nextAttemptAt,
+               nextAttemptAt > drainStartedAt {
+                unresolvedWrites.append(write)
+                continue
+            }
             switch write {
             case .mutation(let mutation):
                 // A mark Trakt has no id for can never be sent. Waiting on it held
@@ -3742,18 +4119,25 @@ struct TraktHistoryService {
                     ) else { return false }
                     continue
                 }
-                guard await uploadManualMutation(mutation, using: service) else { return false }
-                sentToTrakt = true
+                let uploaded = await uploadManualMutation(mutation, using: service)
                 guard isCurrentTraktAccount(
                     store: store,
                     profileId: profileId,
                     expectedAccountID: expectedAccountID
                 ) else { return false }
-                guard WatchedStore.acknowledgeProviderMutation(
+                guard uploaded else {
+                    guard !Task.isCancelled else { return false }
+                    unresolvedWrites.append(write)
+                    continue
+                }
+                sentToTrakt = true
+                if !WatchedStore.acknowledgeProviderMutation(
                     id: mutation.id,
                     provider: .trakt,
                     profileId: profileId
-                ) else { return false }
+                ) {
+                    unresolvedWrites.append(write)
+                }
 
             case .completion(let completion):
                 // The same for a finished playback Trakt has no id for.
@@ -3764,42 +4148,87 @@ struct TraktHistoryService {
                         accountID: expectedAccountID,
                         profileId: profileId
                     ) else { return false }
+                    completionRetryStates.removeValue(forKey: completion.completionID)
                     continue
                 }
-                guard await uploadPlaybackCompletion(
+                let outcome = await uploadPlaybackCompletion(
                     completion,
                     using: service,
                     store: store,
                     profileId: profileId,
                     expectedAccountID: expectedAccountID
+                )
+                guard isCurrentTraktAccount(
+                    store: store,
+                    profileId: profileId,
+                    expectedAccountID: expectedAccountID
                 ) else { return false }
-                sentToTrakt = true
+                switch outcome {
+                case .acknowledged(let didAddToTrakt):
+                    completionRetryStates.removeValue(forKey: completion.completionID)
+                    if didAddToTrakt {
+                        sentToTrakt = true
+                    }
+                case .retry(let authoritativeAbsent):
+                    guard !Task.isCancelled else { return false }
+                    var state = completionRetryStates[completion.completionID] ?? CompletionRetryState()
+                    state.attemptCount += 1
+                    if authoritativeAbsent {
+                        state.authoritativeAbsentCount += 1
+                    }
+                    // When Trakt repeatedly returns 2xx to the POST yet an authoritative
+                    // 200 history lookup still finds no row for that minute, evict the
+                    // completion after bounded attempts so it cannot loop forever or
+                    // keep blocking overlapping writes for that episode. Transient
+                    // network/server failures keep retrying with backoff so offline
+                    // history is never dropped.
+                    if state.authoritativeAbsentCount >= maxAuthoritativeAbsentAttempts {
+                        if WatchedStore.acknowledgePlaybackCompletion(
+                            completionID: completion.completionID,
+                            provider: .trakt,
+                            accountID: expectedAccountID,
+                            profileId: profileId
+                        ) {
+                            completionRetryStates.removeValue(forKey: completion.completionID)
+                            continue
+                        }
+                    }
+                    let delay = completionBackoffDelay(for: state.attemptCount)
+                    state.nextAttemptAt = delay > 0 ? Date().addingTimeInterval(delay) : nil
+                    completionRetryStates[completion.completionID] = state
+                    unresolvedWrites.append(write)
+                }
 
             case .libraryMutation(let mutation):
-                guard await uploadLibraryMutation(mutation, using: service) else {
+                let uploaded = await uploadLibraryMutation(mutation, using: service)
+                guard isCurrentTraktAccount(
+                    store: store,
+                    profileId: profileId,
+                    expectedAccountID: expectedAccountID
+                ) else { return false }
+                guard uploaded else {
+                    guard !Task.isCancelled else { return false }
                     _ = WatchedStore.deferLibraryMutation(
                         id: mutation.id,
                         provider: .trakt,
                         accountID: expectedAccountID,
                         profileId: profileId
                     )
-                    return false
+                    unresolvedWrites.append(write)
+                    continue
                 }
                 sentToTrakt = true
-                guard isCurrentTraktAccount(
-                    store: store,
-                    profileId: profileId,
-                    expectedAccountID: expectedAccountID
-                ) else { return false }
-                guard WatchedStore.acknowledgeLibraryMutation(
+                if !WatchedStore.acknowledgeLibraryMutation(
                     id: mutation.id,
                     provider: .trakt,
                     accountID: expectedAccountID,
                     profileId: profileId
-                ) else { return false }
+                ) {
+                    unresolvedWrites.append(write)
+                }
             }
         }
-        return !hasDeferredAccountWork
+        return !hasDeferredAccountWork && unresolvedWrites.isEmpty
     }
 
     private static func uploadManualMutation(
@@ -3868,54 +4297,92 @@ struct TraktHistoryService {
         store: UserDefaults,
         profileId: String?,
         expectedAccountID: String
-    ) async -> Bool {
+    ) async -> PlaybackCompletionUploadResult {
         guard completion.accountID == expectedAccountID,
               isCurrentTraktAccount(store: store, profileId: profileId, expectedAccountID: expectedAccountID) else {
-            return false
+            return .retry(authoritativeAbsent: false)
         }
         let preflight = await exactHistoryLookup(for: completion, using: service)
         guard isCurrentTraktAccount(store: store, profileId: profileId, expectedAccountID: expectedAccountID) else {
-            return false
+            return .retry(authoritativeAbsent: false)
         }
         switch preflight {
         case .found:
-            return WatchedStore.acknowledgePlaybackCompletion(
+            let acked = WatchedStore.acknowledgePlaybackCompletion(
                 completionID: completion.completionID,
                 provider: .trakt,
                 accountID: expectedAccountID,
                 profileId: profileId
             )
+            return acked ? .acknowledged(didAddToTrakt: true) : .retry(authoritativeAbsent: false)
         case .uncertain:
-            return false
+            return .retry(authoritativeAbsent: false)
         case .absent:
             guard let request = mutation(
                 for: completion.meta,
                 season: completion.season,
                 episodes: completion.episode.map { [$0] } ?? [],
                 watchedAt: minuteISO8601(completion.watchedAt)
-            ) else { return false }
-            // A POST can succeed on Trakt while its response is lost. Always
-            // verify the exact minute and identity before acknowledging.
-            try? await service.authorizedPostEmpty(path: "sync/history", body: request)
-            guard isCurrentTraktAccount(
-                store: store,
-                profileId: profileId,
-                expectedAccountID: expectedAccountID
-            ) else { return false }
-            guard await exactHistoryLookup(for: completion, using: service) == .found else {
-                return false
-            }
-            guard isCurrentTraktAccount(
-                store: store,
-                profileId: profileId,
-                expectedAccountID: expectedAccountID
-            ) else { return false }
-            return WatchedStore.acknowledgePlaybackCompletion(
-                completionID: completion.completionID,
-                provider: .trakt,
-                accountID: expectedAccountID,
-                profileId: profileId
+            ) else { return .retry(authoritativeAbsent: false) }
+            // Inspect the POST body when Trakt returns one so an explicit
+            // `added >= 1` acknowledgement clears immediately (avoiding duplicate
+            // plays if the follow-up history GET lags or misses the minute) and
+            // an explicit `not_found` rejection drops immediately instead of
+            // looping forever. Empty 2xx bodies and lost/failed responses still
+            // verify through `exactHistoryLookup`.
+            let postResult: HTTPResult<TraktHistoryWriteResponseDTO>? = try? await service.authorizedPostResult(
+                path: "sync/history",
+                body: request
             )
+            guard isCurrentTraktAccount(
+                store: store,
+                profileId: profileId,
+                expectedAccountID: expectedAccountID
+            ) else { return .retry(authoritativeAbsent: false) }
+
+            let postSucceededWith2xx = postResult.map { (200..<300).contains($0.statusCode) } ?? false
+            if let response = postResult,
+               (200..<300).contains(response.statusCode),
+               let payload = response.value,
+               payload.itemErrors.orEmpty.isEmpty {
+                let addedTotal = payload.added?.total ?? 0
+                let notFoundTotal = payload.notFound?.total ?? 0
+                if notFoundTotal == 0, addedTotal > 0 {
+                    let acked = WatchedStore.acknowledgePlaybackCompletion(
+                        completionID: completion.completionID,
+                        provider: .trakt,
+                        accountID: expectedAccountID,
+                        profileId: profileId
+                    )
+                    return acked ? .acknowledged(didAddToTrakt: true) : .retry(authoritativeAbsent: false)
+                }
+                if addedTotal == 0, notFoundTotal > 0 {
+                    let acked = WatchedStore.acknowledgePlaybackCompletion(
+                        completionID: completion.completionID,
+                        provider: .trakt,
+                        accountID: expectedAccountID,
+                        profileId: profileId
+                    )
+                    return acked ? .acknowledged(didAddToTrakt: false) : .retry(authoritativeAbsent: false)
+                }
+            }
+
+            let postflight = await exactHistoryLookup(for: completion, using: service)
+            guard isCurrentTraktAccount(
+                store: store,
+                profileId: profileId,
+                expectedAccountID: expectedAccountID
+            ) else { return .retry(authoritativeAbsent: false) }
+            if postflight == .found {
+                let acked = WatchedStore.acknowledgePlaybackCompletion(
+                    completionID: completion.completionID,
+                    provider: .trakt,
+                    accountID: expectedAccountID,
+                    profileId: profileId
+                )
+                return acked ? .acknowledged(didAddToTrakt: true) : .retry(authoritativeAbsent: false)
+            }
+            return .retry(authoritativeAbsent: postSucceededWith2xx && postflight == .absent)
         }
     }
 
@@ -5340,7 +5807,7 @@ final class TraktSettingsViewModel: ObservableObject {
                 self.deviceCodeExpiresAtMillis = Date().timeIntervalSince1970 * 1000.0 + Double(response.expiresIn * 1000)
                 self.pollInterval = response.interval
                 self.mode = .awaitingApproval
-                self.statusMessage = "Waiting for approval…"
+                self.statusMessage = L10n.string("trakt_waiting_approval", fallback: "Waiting for approval…")
                 self.isLoading = false
                 self.connectionTask = nil
                 self.startPolling()

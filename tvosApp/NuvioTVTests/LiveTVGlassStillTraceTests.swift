@@ -97,7 +97,7 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         let old = [stored("catch-edge start at=1.00s"), stored("eng-end item at=2.00s"), stored("catch-edge end at=2.00s")]
         let opens = (0..<590).map { stored("open site=player-zap \($0) " + String(repeating: "y", count: 200)) }
         let report = PlaybackDiagnosticsExportReport(
-            exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, httpErrors: [], recentLogs: [],
+            exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, audioSession: nil, httpErrors: [], recentLogs: [],
             timeline: nil, liveTrace: (old + opens).map { .init(timestamp: at, source: "LiveTVGlassTrace", message: $0) }
         )
         let decoder = JSONDecoder()
@@ -108,6 +108,30 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         XCTAssertLessThan(trace.count, old.count + opens.count)
         XCTAssertEqual(Array(trace.prefix(3)), old)
         XCTAssertEqual(trace.last, opens.last)
+    }
+
+    /// 2.4.1 T3: beside a live trace the release's sound lines go first, so they never cost a trace line.
+    func testSoundLinesGoBeforeTheTrace() throws {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let opens = (0..<20).map { stored("open site=player-zap \($0)") }
+        func report(sound: Int) -> PlaybackDiagnosticsExportReport {
+            PlaybackDiagnosticsExportReport(
+                exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, audioSession: nil, httpErrors: [],
+                bitstreamLogs: sound == 0 ? nil : (0..<sound).map { _ in
+                    .init(timestamp: at, source: "AetherEngine", message: "output ready " + String(repeating: "z", count: 100))
+                },
+                recentLogs: [], timeline: nil,
+                liveTrace: opens.map { .init(timestamp: at, source: "LiveTVGlassTrace", message: $0) }
+            )
+        }
+        let room = try XCTUnwrap(report(sound: 0).encoded()).count
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let kept = try decoder.decode(
+            PlaybackDiagnosticsExportReport.self, from: XCTUnwrap(report(sound: 80).encoded(maxBytes: room))
+        )
+        XCTAssertEqual(kept.liveTrace?.map(\.message), opens)
+        XCTAssertNil(kept.bitstreamLogs)
     }
 
     func testTheEdgeReading() {
@@ -135,7 +159,7 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         }
         let opens = (0..<542).map { stored("open site=player-zap ch=My TV number \(1_000 + $0) u=807281 " + String(repeating: "y", count: 20)) }
         let report = PlaybackDiagnosticsExportReport(
-            exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, httpErrors: [],
+            exportedAt: at, appVersion: "1", build: "1", osVersion: "1", playback: nil, audioSession: nil, httpErrors: [],
             recentLogs: (0..<120).map { _ in .init(timestamp: at, source: "AetherEngine", message: String(repeating: "z", count: 500)) },
             timeline: nil,
             liveTrace: (opens + details).map { .init(timestamp: at, source: "LiveTVGlassTrace", message: $0) }

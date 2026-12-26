@@ -8,7 +8,8 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
               nativeSubsIndex: Int? = nil, startPosition: Double? = nil,
               audioDelayMs: Int = 0, iFrames: Bool = false,
               objectAudioRendering: ObjectAudioRendering = .off, audioStreamIndex: Int32? = nil,
-              stereo: StereoPresentation? = nil, untaggedColor: UntaggedVideoColor = .standard) -> Never {
+              stereo: StereoPresentation? = nil, untaggedColor: UntaggedVideoColor = .standard,
+              pictureArea: CGRect? = nil) -> Never {
     EngineLog.handler = { line in
         let timestamp = ISO8601DateFormatter.string(
             from: Date(),
@@ -34,6 +35,7 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
     if let audioStreamIndex { flagSuffix += " [--audio-index \(audioStreamIndex)]" }
     if let stereo { flagSuffix += " [--stereo \(stereo)]" }
     if untaggedColor != .standard { flagSuffix += " [--untagged-color \(untaggedColor)]" }
+    if let pictureArea { flagSuffix += " [--picture-area \(pictureArea)]" }
     print(EngineLog.redacted("aetherctl serve: \(url.absoluteString)\(flagSuffix)"))
     print("")
 
@@ -49,6 +51,7 @@ func runServe(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = fal
         objectAudioRendering: objectAudioRendering,
         // nil (no flag) is the session as this system gets it; a flag resolves it as visionOS would.
         stereoPresentation: stereo ?? .automatic,
+        declaredPictureArea: pictureArea,
         stereoOnAnySystem: stereo != nil,
         untaggedVideoColor: untaggedColor
     )
@@ -171,4 +174,38 @@ func runValidate(url: URL, dvModeAvailable: Bool, forceDVWithoutDisplay: Bool = 
     print("")
     print("mediastreamvalidator exit code: \(process.terminationStatus)")
     return process.terminationStatus
+}
+
+// MARK: - picture area survey
+
+/// AE#1260: `serve --detect-picture-area [--picture-area-budget S]` runs the survey a load runs for
+/// `LoadOptions.declaresDetectedPictureArea`, prints it, and serves with the area it would declare.
+func surveyPictureArea(url: URL, budgetSeconds: Double) -> CGRect? {
+    EngineLog.handler = { print($0) }
+    let duration: Double
+    do {
+        duration = try AetherEngine.probe(url: url).durationSeconds
+    } catch {
+        print("ERROR: --detect-picture-area could not probe the source: \(error)")
+        exit(1)
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = UncheckedBox<PictureAreaDetection?>(nil)
+    Task.detached {
+        let extractor = FrameExtractor(url: url, httpHeaders: [:])
+        box.value = await PictureAreaSurvey.run(
+            source: extractor, duration: duration,
+            budget: .milliseconds(Int64(min(max(0, budgetSeconds.isNaN ? 0 : budgetSeconds), 60) * 1000)))
+        semaphore.signal()
+        await extractor.shutdown()
+    }
+    semaphore.wait()
+    switch box.value {
+    case .settled(let area)?:
+        print("picture area survey: settled \(area.rect)" + (area.isFullFrame ? " (full frame, nothing to declare)" : ""))
+        return area.isFullFrame ? nil : area.rect
+    default:
+        print("picture area survey: unsettled, nothing declared")
+        return nil
+    }
 }

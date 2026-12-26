@@ -192,6 +192,7 @@ struct IPTVSourceStore {
         IPTVSportsPreferencesStore.removeAll(defaults: settings, profileID: profileID)
         LiveTVGlassStores.removeAll(defaults: settings)
         Task { @MainActor in LiveTVGlassLockSession.shared.hide(profileID: profileID) }
+        IPTVPDCDartsAPIKeyStore.remove(profileID: profileID)
         IPTVHomeLiveSnapshotStore.shared.removeProfile(profileID, defaults: settings)
         IPTVVODLibraryIndex.shared.removeProfile(profileID)
         IPTVLineupDiskCache.shared.removeProfile(profileID)

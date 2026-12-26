@@ -185,6 +185,7 @@ struct HLSLiveIngestRefusalTests {
         #expect(reader.terminalError == nil)
         #expect(got == expected)
         #expect(origin.requestCount("/media.m3u8") == refusals + 2)
+        #expect(reader.refreshRetryBudgetInForce == HLSLiveIngestReader.refreshRetryBudget)
         // The refusals were not charged to the origin, so nothing after them waits on a pacer.
         #expect(!OriginRequestBudget.shared.isPaced(url))
     }
@@ -334,17 +335,18 @@ struct HLSLiveIngestRefusalTests {
         let reader = HLSLiveIngestReader(playlistURL: origin.url("/media.m3u8"))
         defer { reader.close() }
 
-        let startedAt = Date()
         let joined = (1..<8).map(Self.segment).reduce(Data(), +)
         _ = try await drain(reader, expectedBytes: joined.count + 1)
         #expect(reader.terminalError == .playlistUnreachable(status: 502))
+        // The budget the reader gave up under, not the elapsed time: a starved runner stretches the
+        // wall clock past any bound even when the reader chose right (AetherEngine#1291).
+        #expect(reader.refreshRetryBudgetInForce == HLSLiveIngestReader.unreachableRetryBudget)
         // Refreshes are paced at a fixed interval and the deadline is wall time, so a starved runner
         // can only lower this count; the minute a refusal gets would roughly quintuple it.
         let failedRefreshes = origin.requestCount("/media.m3u8") - 1
         let shortBudgetAttempts = Int(HLSLiveIngestReader.unreachableRetryBudget
             / HLSLiveIngestReader.refusedRefreshRetryInterval) + 1
         #expect(failedRefreshes <= shortBudgetAttempts)
-        #expect(Date().timeIntervalSince(startedAt) < HLSLiveIngestReader.refreshRetryBudget)
     }
 
     @Test("only a refusal gets the long retry budget")
@@ -356,6 +358,35 @@ struct HLSLiveIngestRefusalTests {
             #expect(HLSLiveIngestReader.retryBudget(forStatus: status) == HLSLiveIngestReader.unreachableRetryBudget)
         }
         #expect(HLSLiveIngestReader.unreachableRetryBudget < HLSLiveIngestReader.refreshRetryBudget)
+    }
+
+    @Test("a link-outage error after the first delivered segment gets the network-loss budget, and only then")
+    func issue1241MidStreamNetworkLossBudget() {
+        // A link outage mid-stream is usually the viewer's network (a satellite handover goes
+        // silent for 10 to 15 s); at tune it is a dead channel that should fail over fast.
+        for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                                    .cannotFindHost, .dnsLookupFailed] {
+            let err = URLError(code)
+            #expect(HLSLiveIngestReader.retryBudget(forStatus: nil, error: err, afterDelivery: true)
+                    == HLSLiveIngestReader.midStreamNetworkLossRetryBudget)
+            #expect(HLSLiveIngestReader.retryBudget(forStatus: nil, error: err, afterDelivery: false)
+                    == HLSLiveIngestReader.unreachableRetryBudget)
+        }
+        // Origin-side transport errors (refused connection, TLS failure) stay on the 12 s failover budget.
+        for code: URLError.Code in [.cannotConnectToHost, .serverCertificateUntrusted, .secureConnectionFailed] {
+            #expect(HLSLiveIngestReader.retryBudget(forStatus: nil, error: URLError(code), afterDelivery: true)
+                    == HLSLiveIngestReader.unreachableRetryBudget)
+        }
+        // An HTTP answer is not a lost network: a 5xx keeps the short budget, a refusal the long one.
+        for status in [500, 502, 504] {
+            #expect(HLSLiveIngestReader.retryBudget(forStatus: status, afterDelivery: true)
+                    == HLSLiveIngestReader.unreachableRetryBudget)
+        }
+        #expect(HLSLiveIngestReader.retryBudget(forStatus: 509, afterDelivery: true)
+                == HLSLiveIngestReader.refreshRetryBudget)
+        #expect(HLSLiveIngestReader.midStreamNetworkLossRetryBudget > 15,
+                "must outlast a 10 to 15 s handover")
+        #expect(HLSLiveIngestReader.midStreamNetworkLossRetryBudget < HLSLiveIngestReader.refreshRetryBudget)
     }
 
     @Test("the wait between retries is a second, or what the origin asks for up to five")

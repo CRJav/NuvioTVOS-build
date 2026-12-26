@@ -16,6 +16,9 @@ public struct Profile: Equatable, Hashable, Identifiable {
     public var usesPrimaryPlugins: Bool
     public var profileBackgroundId: String?
     public var profileBackgroundUrl: String?
+    /// Chosen on other Nuvio clients. tvOS draws its own color and only
+    /// carries this one so a profile push hands it back unchanged.
+    public var avatarColorHex: String?
 
     public init(
         id: String,
@@ -26,7 +29,8 @@ public struct Profile: Equatable, Hashable, Identifiable {
         usesPrimaryAddons: Bool = false,
         usesPrimaryPlugins: Bool = false,
         profileBackgroundId: String? = nil,
-        profileBackgroundUrl: String? = nil
+        profileBackgroundUrl: String? = nil,
+        avatarColorHex: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -37,6 +41,7 @@ public struct Profile: Equatable, Hashable, Identifiable {
         self.usesPrimaryPlugins = usesPrimaryPlugins
         self.profileBackgroundId = profileBackgroundId
         self.profileBackgroundUrl = profileBackgroundUrl
+        self.avatarColorHex = avatarColorHex
     }
 }
 
@@ -227,6 +232,7 @@ public class ProfileManager {
         try? ProfilePinStore.removePin(for: id)
         ProfileAccountLogins.remove(for: id)
         IPTVSourceStore.removeProfile(id)
+        WatchSessionLogStore.removeProfile(id)
     }
 
     public func updateProfileAvatar(id: String, avatarId: String) throws {
@@ -306,6 +312,7 @@ public class ProfileManager {
             // any login still waiting for it.
             ProfileAccountLogins.remove(for: removedId)
             IPTVSourceStore.removeProfile(removedId)
+            WatchSessionLogStore.removeProfile(removedId)
         }
         if let activeId = UserDefaults.standard.string(forKey: Self.activePinKey),
            profiles.contains(where: { $0.id == activeId }) {
@@ -376,7 +383,8 @@ public class ProfileManager {
                 usesPrimaryAddons: profile.usesPrimaryAddons,
                 usesPrimaryPlugins: profile.usesPrimaryPlugins,
                 profileBackgroundId: profile.profileBackgroundId,
-                profileBackgroundUrl: profile.profileBackgroundUrl
+                profileBackgroundUrl: profile.profileBackgroundUrl,
+                avatarColorHex: profile.avatarColorHex
             )
         }
     }
@@ -524,6 +532,7 @@ struct StoredProfile: Codable {
     var usesPrimaryPlugins: Bool?
     var profileBackgroundId: String?
     var profileBackgroundUrl: String?
+    var avatarColorHex: String?
 
     init(from profile: Profile) {
         self.id = profile.id
@@ -535,6 +544,7 @@ struct StoredProfile: Codable {
         self.usesPrimaryPlugins = profile.usesPrimaryPlugins
         self.profileBackgroundId = profile.profileBackgroundId
         self.profileBackgroundUrl = profile.profileBackgroundUrl
+        self.avatarColorHex = profile.avatarColorHex
     }
 
     func toProfile() -> Profile {
@@ -547,7 +557,8 @@ struct StoredProfile: Codable {
             usesPrimaryAddons: usesPrimaryAddons ?? false,
             usesPrimaryPlugins: usesPrimaryPlugins ?? false,
             profileBackgroundId: profileBackgroundId,
-            profileBackgroundUrl: profileBackgroundUrl
+            profileBackgroundUrl: profileBackgroundUrl,
+            avatarColorHex: avatarColorHex
         )
     }
 }
@@ -691,16 +702,20 @@ public class ProfileViewModel: ObservableObject {
 
         #if os(tvOS) && !targetEnvironment(simulator)
         // Physical tvOS containers typically deny writes to Application Support
-        // (NSCocoaErrorDomain Code=513 / EPERM). Keep using an existing
-        // Application Support store if present, otherwise probe Library/Nuvio
-        // and Caches first to avoid noisy launch failures.
+        // and Library/Nuvio (NSCocoaErrorDomain Code=513 / EPERM). Keep using
+        // an existing store if present, otherwise probe Caches first to avoid
+        // noisy launch failures.
         if let appSupportURL,
            fileManager.fileExists(atPath: appSupportURL.appendingPathComponent("profiles.json").path) {
             candidates.append(appSupportURL)
         }
-        candidates.append(libraryNuvioURL)
+        if fileManager.fileExists(atPath: libraryNuvioURL.appendingPathComponent("nuvio-profiles.json").path)
+            || fileManager.fileExists(atPath: libraryNuvioURL.appendingPathComponent("profiles.json").path) {
+            candidates.append(libraryNuvioURL)
+        }
         if let cachesURL { candidates.append(cachesURL) }
         candidates.append(homeCachesURL)
+        candidates.append(libraryNuvioURL)
         if let appSupportURL { candidates.append(appSupportURL) }
         candidates.append(homeAppSupportURL)
         if let documentsURL { candidates.append(documentsURL) }

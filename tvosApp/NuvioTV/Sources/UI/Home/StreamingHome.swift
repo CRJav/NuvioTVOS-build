@@ -13,6 +13,15 @@ enum StreamingHome {
         enabled && homeLayout == requiredLayout
     }
 
+    /// `isActive` from the current profile's stored values, for code outside a view that observes them.
+    static var isActiveInCurrentProfile: Bool {
+        let settings = ProfileSettings.current
+        return isActive(
+            enabled: settings.bool(forKey: SettingsKey.streamingHome),
+            homeLayout: settings.string(forKey: SettingsKey.homeLayout) ?? requiredLayout
+        )
+    }
+
     /// The top bar is always on while Streaming Home is active; the stored value is never written.
     static func effectiveTopNavigation(stored: Bool, active: Bool) -> Bool {
         active || stored

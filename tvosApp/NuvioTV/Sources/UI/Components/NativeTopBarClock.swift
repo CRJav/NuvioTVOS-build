@@ -44,6 +44,7 @@ struct NativeTopBarProfilePlaceholder: View {
             needsReauth: needsReauth,
             tabItemsSignature: tabItemsSignature,
             selectable: selectable && isEnabled,
+            keepsAccessoryHost: selectable,
             onSelect: onSelect
         )
         .frame(width: 0, height: 0)
@@ -64,31 +65,47 @@ enum TVTabBarAppearanceConfigurator {
         appearance.compactInlineLayoutAppearance.focused.iconColor = .black
         appearance.compactInlineLayoutAppearance.focused.titleTextAttributes = [.foregroundColor: UIColor.black]
 
-        tabBar.standardAppearance = appearance
-        tabBar.scrollEdgeAppearance = appearance
+        // Avoid reassigning an identical appearance on every tab switch/attach, which
+        // causes UIKit's tvOS tab bar to refresh and blink.
+        if tabBar.standardAppearance != appearance {
+            tabBar.standardAppearance = appearance
+        }
+        if tabBar.scrollEdgeAppearance != appearance {
+            tabBar.scrollEdgeAppearance = appearance
+        }
 
         if let items = tabBar.items {
             for item in items {
-                if item.standardAppearance != nil {
+                if let current = item.standardAppearance, current != appearance {
                     item.standardAppearance = appearance
                 }
-                if item.scrollEdgeAppearance != nil {
+                if let current = item.scrollEdgeAppearance, current != appearance {
                     item.scrollEdgeAppearance = appearance
                 }
-                if let image = item.image, image.renderingMode != .alwaysTemplate {
-                    item.image = templateImage(from: image)
+                // Normalize SF Symbols to monochrome templates so focused tabs tint black,
+                // while keeping bitmap artwork (e.g. circular collection/studio logos) in
+                // .alwaysOriginal so UITabBar does not tint them into solid circles.
+                if let image = item.image {
+                    let normalized = templateImage(from: image)
+                    if normalized != image {
+                        item.image = normalized
+                    }
                 }
-                if let selected = item.selectedImage, selected.renderingMode != .alwaysTemplate {
-                    item.selectedImage = templateImage(from: selected)
+                if let selected = item.selectedImage {
+                    let normalized = templateImage(from: selected)
+                    if normalized != selected {
+                        item.selectedImage = normalized
+                    }
                 }
             }
         }
     }
 
-    private static func templateImage(from image: UIImage) -> UIImage {
-        let base = image.isSymbolImage
-            ? (image.applyingSymbolConfiguration(.preferringMonochrome()) ?? image)
-            : image
+    static func templateImage(from image: UIImage) -> UIImage {
+        guard image.isSymbolImage else {
+            return image.withRenderingMode(.alwaysOriginal)
+        }
+        let base = image.applyingSymbolConfiguration(.preferringMonochrome()) ?? image
         return base.withRenderingMode(.alwaysTemplate)
     }
 }
@@ -101,6 +118,9 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
     let needsReauth: Bool
     let tabItemsSignature: String
     let selectable: Bool
+    /// Keeps the icon in `leadingAccessoryView`. The caller's raw `selectable`: a prompt, which only
+    /// turns `isEnabled` off, must not move the icon to another host.
+    let keepsAccessoryHost: Bool
     let onSelect: (() -> Void)?
 
     func makeUIView(context: Context) -> Marker { Marker() }
@@ -114,6 +134,7 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
             needsReauth: needsReauth,
             tabItemsSignature: tabItemsSignature,
             selectable: selectable,
+            keepsAccessoryHost: keepsAccessoryHost,
             onSelect: onSelect
         )
     }
@@ -154,10 +175,14 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
             return tap
         }()
         private var onSelect: (() -> Void)?
+        private var keepsAccessoryHost = false
+        private weak var hostView: UIView?
         private weak var accessory: UIView?
+        private var attachedConstraints: [NSLayoutConstraint] = []
         private weak var observedTabBar: UITabBar?
         private var tabItemsObservation: NSKeyValueObservation?
         private var lastTabItemsSignature = ""
+        private var lastAvatarKey = ""
         private var wantsPlaceholder = false
         private var retryGeneration = 0
         private var isRetrying = false
@@ -244,8 +269,14 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
             needsReauth: Bool,
             tabItemsSignature: String,
             selectable: Bool,
+            keepsAccessoryHost: Bool,
             onSelect: (() -> Void)?
         ) {
+            if self.keepsAccessoryHost != keepsAccessoryHost {
+                // The host changes with it: take the icon out, so it attaches again below.
+                self.keepsAccessoryHost = keepsAccessoryHost
+                removePlaceholder()
+            }
             self.onSelect = onSelect
             if container.selectable != selectable {
                 container.selectable = selectable
@@ -254,13 +285,19 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
                 if !selectable { applyFocusLook(false) }
                 container.setNeedsFocusUpdate()
             }
-            nameLabel.text = title
-            if needsReauth {
-                avatarImageView.image = UIImage(systemName: "person.crop.circle.badge.exclamationmark")
-            } else if let avatar {
-                avatarImageView.image = avatar
-            } else {
-                avatarImageView.image = UIImage(systemName: avatarSymbol)
+            if nameLabel.text != title {
+                nameLabel.text = title
+            }
+            let avatarKey = "\(needsReauth)|\(avatar.map { ObjectIdentifier($0).hashValue } ?? 0)|\(avatarSymbol)"
+            if lastAvatarKey != avatarKey {
+                lastAvatarKey = avatarKey
+                if needsReauth {
+                    avatarImageView.image = UIImage(systemName: "person.crop.circle.badge.exclamationmark")
+                } else if let avatar {
+                    avatarImageView.image = avatar
+                } else {
+                    avatarImageView.image = UIImage(systemName: avatarSymbol)
+                }
             }
 
             if wantsPlaceholder != enabled {
@@ -277,8 +314,10 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
         }
 
         private var isAttached: Bool {
-            guard let accessory else { return false }
-            return container.superview === accessory && container.window != nil
+            guard let hostView, let accessory else { return false }
+            return container.superview === hostView
+                && container.window != nil
+                && (hostView === accessory || accessory.isDescendant(of: hostView))
         }
 
         override func layoutSubviews() {
@@ -301,7 +340,10 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
             retryGeneration += 1
             tabItemsObservation = nil
             observedTabBar = nil
+            NSLayoutConstraint.deactivate(attachedConstraints)
+            attachedConstraints = []
             container.removeFromSuperview()
+            hostView = nil
             accessory = nil
         }
 
@@ -343,16 +385,27 @@ private struct NativeTopBarProfileMarker: UIViewRepresentable {
                 TVTabBarAppearanceConfigurator.configure(tabBar: bar)
                 observeTabBarItemsIfNeeded(for: bar)
                 let target = bar.leadingAccessoryView
-                if container.superview !== target || container.window == nil {
+                // SwiftUI empties bar.leadingAccessoryView's subviews on every tab switch,
+                // which made the profile blink out and reattach. Pinning directly to the
+                // UITabBar anchored to leadingAccessoryView keeps it stable across tabs.
+                // Not with Streaming Home: there the icon takes focus, which is proven on the TV
+                // only inside the accessory view (2.4 T52), so it stays in it.
+                let host: UIView = !keepsAccessoryHost && target.isDescendant(of: bar) ? bar : target
+                if container.superview !== host || accessory !== target || container.window == nil {
+                    NSLayoutConstraint.deactivate(attachedConstraints)
+                    attachedConstraints = []
                     applyFocusLook(false) // 2.4 review 11 C11-5
                     container.removeFromSuperview()
-                    target.addSubview(container)
+                    host.addSubview(container)
                     container.translatesAutoresizingMaskIntoConstraints = false
-                    NSLayoutConstraint.activate([
+                    let constraints = [
                         container.leadingAnchor.constraint(equalTo: target.leadingAnchor, constant: 14),
                         container.centerYAnchor.constraint(equalTo: target.centerYAnchor),
                         container.trailingAnchor.constraint(lessThanOrEqualTo: target.trailingAnchor)
-                    ])
+                    ]
+                    NSLayoutConstraint.activate(constraints)
+                    attachedConstraints = constraints
+                    hostView = host
                     accessory = target
                 }
                 isRetrying = false
@@ -397,7 +450,9 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
 
     final class Marker: UIView {
         private let clockLabel = ClockLabel()
+        private weak var hostView: UIView?
         private weak var accessory: UIView?
+        private var attachedConstraints: [NSLayoutConstraint] = []
         private var wantsClock = false
         private var retryGeneration = 0
 
@@ -425,8 +480,10 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
         }
 
         func configure(text: String, enabled: Bool) {
-            clockLabel.text = text
-            clockLabel.accessibilityLabel = text
+            if clockLabel.text != text {
+                clockLabel.text = text
+                clockLabel.accessibilityLabel = text
+            }
             if wantsClock != enabled {
                 wantsClock = enabled
                 if !enabled { removeClock(); return }
@@ -434,12 +491,13 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
             if enabled && !isAttached { scheduleAttach() }
         }
 
-        /// The system can rebuild or empty the bar's accessory area (the bar hiding while
-        /// content scrolls, a tab change), which takes the label out of the window while the
-        /// weak reference to the old accessory may still be set. Attached means on screen.
+        /// The system can rebuild the bar across profile switches, which takes the label
+        /// out of the window while weak references may still be set. Attached means on screen.
         private var isAttached: Bool {
-            guard let accessory else { return false }
-            return clockLabel.superview === accessory && clockLabel.window != nil
+            guard let hostView, let accessory else { return false }
+            return clockLabel.superview === hostView
+                && clockLabel.window != nil
+                && (hostView === accessory || accessory.isDescendant(of: hostView))
         }
 
         private var isRetrying = false
@@ -464,7 +522,10 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
 
         func removeClock() {
             retryGeneration += 1
+            NSLayoutConstraint.deactivate(attachedConstraints)
+            attachedConstraints = []
             clockLabel.removeFromSuperview()
+            hostView = nil
             accessory = nil
         }
 
@@ -483,16 +544,25 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
             if bars.count == 1, let bar = bars.first {
                 TVTabBarAppearanceConfigurator.configure(tabBar: bar)
                 let target = bar.trailingAccessoryView
-                if clockLabel.superview !== target || clockLabel.window == nil {
+                // SwiftUI empties bar.trailingAccessoryView's subviews on every tab switch,
+                // which made the clock blink out and reattach. Pinning directly to the
+                // UITabBar anchored to trailingAccessoryView keeps it stable across tabs.
+                let host: UIView = target.isDescendant(of: bar) ? bar : target
+                if clockLabel.superview !== host || accessory !== target || clockLabel.window == nil {
+                    NSLayoutConstraint.deactivate(attachedConstraints)
+                    attachedConstraints = []
                     clockLabel.removeFromSuperview()
-                    target.addSubview(clockLabel)
+                    host.addSubview(clockLabel)
                     clockLabel.translatesAutoresizingMaskIntoConstraints = false
-                    NSLayoutConstraint.activate([
+                    let constraints = [
                         clockLabel.centerXAnchor.constraint(equalTo: target.centerXAnchor),
                         clockLabel.centerYAnchor.constraint(equalTo: target.centerYAnchor),
                         clockLabel.leadingAnchor.constraint(greaterThanOrEqualTo: target.leadingAnchor),
                         clockLabel.trailingAnchor.constraint(lessThanOrEqualTo: target.trailingAnchor)
-                    ])
+                    ]
+                    NSLayoutConstraint.activate(constraints)
+                    attachedConstraints = constraints
+                    hostView = host
                     accessory = target
                 }
                 isRetrying = false
@@ -525,5 +595,277 @@ private struct NativeTopBarClockMarker: UIViewRepresentable {
             visit(root)
             return result
         }
+    }
+}
+
+/// Observes `UIFocusSystem` transitions from the native tvOS top `UITabBar`
+/// downward into a tab's content so split sidebar views can redirect focus
+/// into their left rail instead of dropping into the right-hand content pane.
+struct TopBarEntryFocusObserver: UIViewRepresentable {
+    let isEnabled: Bool
+    let onEnterFromTopBar: () -> Void
+
+    static func shouldRedirect(
+        previousIsTabBar: Bool,
+        nextIsTabBar: Bool,
+        hasNextFocusItem: Bool,
+        focusHeading: UIFocusHeading,
+        isEnabled: Bool
+    ) -> Bool {
+        isEnabled
+            && previousIsTabBar
+            && !nextIsTabBar
+            && hasNextFocusItem
+            && focusHeading.contains(.down)
+    }
+
+    func makeUIView(context: Context) -> TopBarEntryFocusObserverView {
+        let view = TopBarEntryFocusObserverView()
+        view.isUserInteractionEnabled = false
+        view.isEnabled = isEnabled
+        view.onEnterFromTopBar = onEnterFromTopBar
+        return view
+    }
+
+    func updateUIView(_ uiView: TopBarEntryFocusObserverView, context: Context) {
+        uiView.isEnabled = isEnabled
+        uiView.onEnterFromTopBar = onEnterFromTopBar
+        uiView.syncObserver()
+    }
+}
+
+final class TopBarEntryFocusObserverView: UIView {
+    var isEnabled = false
+    var onEnterFromTopBar: (() -> Void)?
+    private var focusObserver: NSObjectProtocol?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncObserver()
+    }
+
+    deinit {
+        stopObserving()
+    }
+
+    func syncObserver() {
+        if isEnabled, window != nil {
+            guard focusObserver == nil else { return }
+            focusObserver = NotificationCenter.default.addObserver(
+                forName: UIFocusSystem.didUpdateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
+                MainActor.assumeIsolated {
+                    self?.handleFocusUpdate(context)
+                }
+            }
+        } else {
+            stopObserving()
+        }
+    }
+
+    private func stopObserving() {
+        if let focusObserver {
+            NotificationCenter.default.removeObserver(focusObserver)
+            self.focusObserver = nil
+        }
+    }
+
+    private func handleFocusUpdate(_ context: UIFocusUpdateContext?) {
+        guard isEnabled,
+              window?.isKeyWindow == true,
+              let context,
+              TopBarEntryFocusObserver.shouldRedirect(
+                  previousIsTabBar: Self.isInsideTabBar(context.previouslyFocusedItem),
+                  nextIsTabBar: Self.isInsideTabBar(context.nextFocusedItem),
+                  hasNextFocusItem: context.nextFocusedItem != nil,
+                  focusHeading: context.focusHeading,
+                  isEnabled: isEnabled
+              ) else { return }
+        onEnterFromTopBar?()
+    }
+
+    private static func isInsideTabBar(_ item: UIFocusItem?) -> Bool {
+        var env: UIFocusEnvironment? = item
+        while let current = env {
+            if current is UITabBar { return true }
+            env = current.parentFocusEnvironment
+        }
+        return false
+    }
+}
+
+/// Pure policy deciding whether an upward focus transition out of a vertical
+/// scroll view should be blocked until focus reaches the top row and scroll offset.
+enum TopBarUpwardScrollPolicy {
+    static let defaultTopOffsetTolerance: CGFloat = 8
+    static let defaultTopRowMaxY: CGFloat = 48
+
+    static func shouldBlockUpwardExit(
+        isEnabled: Bool,
+        isUpwardHeading: Bool,
+        previousInScrollView: Bool,
+        nextOutsideScrollView: Bool,
+        isScrollViewVerticallyScrollable: Bool,
+        scrollOffsetFromTop: CGFloat,
+        previousMinYInContent: CGFloat?,
+        topOffsetTolerance: CGFloat = defaultTopOffsetTolerance,
+        topRowMaxY: CGFloat = defaultTopRowMaxY
+    ) -> Bool {
+        guard isEnabled,
+              isUpwardHeading,
+              previousInScrollView,
+              nextOutsideScrollView,
+              isScrollViewVerticallyScrollable else {
+            return false
+        }
+        if scrollOffsetFromTop > topOffsetTolerance {
+            return true
+        }
+        if let previousMinYInContent, previousMinYInContent > topRowMaxY {
+            return true
+        }
+        return false
+    }
+}
+
+/// Wraps a top-bar tab's SwiftUI content in a `UIHostingController` so fast Up
+/// holds and double-taps cannot leap past unbuilt `LazyVGrid`/`LazyVStack` rows
+/// straight to filters or the native top `UITabBar` before reaching the top row.
+struct TopBarUpwardScrollGuard<Content: View>: View {
+    let isEnabled: Bool
+    let profileID: String?
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.cardAppearance) private var cardAppearance
+    @Environment(\.isEnabled) private var viewIsEnabled
+    @Environment(\.tvTopBarScrollEnabled) private var tvTopBarScrollEnabled
+    @Environment(\.onGlassPanel) private var onGlassPanel
+
+    var body: some View {
+        TopBarUpwardScrollGuardHost(
+            isGuardEnabled: isEnabled,
+            content: content()
+                .environment(\.cardAppearance, cardAppearance)
+                .environment(\.isEnabled, viewIsEnabled)
+                .environment(\.tvTopBarScrollEnabled, tvTopBarScrollEnabled)
+                .environment(\.onGlassPanel, onGlassPanel)
+                .defaultAppStorage(ProfileSettings.store(for: profileID))
+                .appliesAppLocale()
+        )
+        .ignoresSafeArea()
+    }
+}
+
+private struct TopBarUpwardScrollGuardHost<Content: View>: UIViewControllerRepresentable {
+    let isGuardEnabled: Bool
+    let content: Content
+
+    func makeUIViewController(context: Context) -> TopBarUpwardScrollGuardController<Content> {
+        TopBarUpwardScrollGuardController(rootView: content, isGuardEnabled: isGuardEnabled)
+    }
+
+    func updateUIViewController(
+        _ controller: TopBarUpwardScrollGuardController<Content>,
+        context: Context
+    ) {
+        controller.update(rootView: content, isGuardEnabled: isGuardEnabled)
+    }
+}
+
+private final class TopBarUpwardScrollGuardController<Content: View>: UIHostingController<Content> {
+    private var isGuardEnabled: Bool
+    private var lastBlockedScrollTime: CFTimeInterval = 0
+
+    init(rootView: Content, isGuardEnabled: Bool) {
+        self.isGuardEnabled = isGuardEnabled
+        super.init(rootView: rootView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+    }
+
+    func update(rootView: Content, isGuardEnabled: Bool) {
+        self.isGuardEnabled = isGuardEnabled
+        self.rootView = rootView
+    }
+
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
+        if isGuardEnabled,
+           context.focusHeading.contains(.up),
+           let previous = context.previouslyFocusedItem,
+           let next = context.nextFocusedItem,
+           let scrollView = Self.enclosingScrollView(of: previous),
+           scrollView.isDescendant(of: view),
+           scrollView.contentSize.height > scrollView.bounds.height + 1 {
+            let nextOutsideScrollView = !Self.isDescendantFocusItem(next, of: scrollView)
+            let scrollOffsetFromTop = max(0, scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+            let previousMinY = Self.minYInContent(of: previous, in: scrollView)
+            if TopBarUpwardScrollPolicy.shouldBlockUpwardExit(
+                isEnabled: isGuardEnabled,
+                isUpwardHeading: true,
+                previousInScrollView: true,
+                nextOutsideScrollView: nextOutsideScrollView,
+                isScrollViewVerticallyScrollable: true,
+                scrollOffsetFromTop: scrollOffsetFromTop,
+                previousMinYInContent: previousMinY
+            ) {
+                nudgeScrollUpIfNeeded(scrollView, scrollOffsetFromTop: scrollOffsetFromTop)
+                return false
+            }
+        }
+        return super.shouldUpdateFocus(in: context)
+    }
+
+    private func nudgeScrollUpIfNeeded(_ scrollView: UIScrollView, scrollOffsetFromTop: CGFloat) {
+        guard scrollOffsetFromTop > TopBarUpwardScrollPolicy.defaultTopOffsetTolerance,
+              !scrollView.isDragging else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastBlockedScrollTime >= 0.10 else { return }
+        lastBlockedScrollTime = now
+        let minOffsetY = -scrollView.adjustedContentInset.top
+        let step = min(max(140, scrollView.bounds.height * 0.28), scrollOffsetFromTop)
+        let targetY = max(minOffsetY, scrollView.contentOffset.y - step)
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: true)
+    }
+
+    private static func enclosingScrollView(of item: UIFocusItem?) -> UIScrollView? {
+        var env: UIFocusEnvironment? = item
+        while let current = env {
+            if let scrollView = current as? UIScrollView {
+                return scrollView
+            }
+            env = current.parentFocusEnvironment
+        }
+        return nil
+    }
+
+    private static func isDescendantFocusItem(_ item: UIFocusItem, of container: UIFocusEnvironment) -> Bool {
+        var env: UIFocusEnvironment? = item
+        while let current = env {
+            if current === container { return true }
+            env = current.parentFocusEnvironment
+        }
+        return false
+    }
+
+    private static func minYInContent(of item: UIFocusItem, in scrollView: UIScrollView) -> CGFloat? {
+        if let view = item as? UIView, let superview = view.superview {
+            let y = scrollView.convert(view.frame, from: superview).minY
+            return y.isFinite ? y : nil
+        }
+        guard let coordSpace = item.parentFocusEnvironment?.focusItemContainer?.coordinateSpace else {
+            return nil
+        }
+        let y = scrollView.convert(item.frame, from: coordSpace).minY
+        return y.isFinite ? y : nil
     }
 }

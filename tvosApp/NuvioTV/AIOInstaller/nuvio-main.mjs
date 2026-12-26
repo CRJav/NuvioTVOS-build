@@ -45,6 +45,7 @@ import zlib from 'node:zlib';
 import v8 from 'node:v8';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { installChildProcessGuard } from './child-process-guard.mjs';
 import { installFfprobeBridge } from './ffprobe-bridge.mjs';
 import { createAIOConfigurationProxy, validKeptToken } from './aio-setup-gate.mjs';
 
@@ -174,23 +175,33 @@ net.Server.prototype.listen = function (...args) {
 // into cached/uncached when it has a service, so it dropped every such
 // stream: whatever the filters, none was shown, and only Result Passthrough
 // brought them back. Such a stream is typed as AIOStreams' own Usenet add-ons
-// type theirs (StreamNZB): Stremio NNTP, cached. Nuvio Usenet plays it with
-// its own servers, or the stream's. Parsers with rules of their own
-// (AIOStreams' built-in add-ons, TorBox, StreamNZB…) keep them.
+// type theirs (StreamNZB): NNTP, cached. Nuvio Usenet plays it with its own
+// servers, or the stream's. Parsers with rules of their own (AIOStreams'
+// built-in add-ons, TorBox, StreamNZB…) keep them.
+//
+// AIOStreams 2.39 keeps stream types without a deduplicator mode, so it no
+// longer drops these streams; typing them still keeps a service read from the
+// stream's name off them, and shows them, sorts them and filters them as NNTP.
+// 2.39 also renamed the service: `stremio_nntp` (STREMIO_NNTP_SERVICE) became
+// `nntp` (NNTP_SERVICE). It maps the old id only in saved configurations, so a
+// stream typed with the old one had a service 2.39 doesn't know: no service
+// name for the formatter (no "UN"), last in the services' order, and outside
+// filters and limits by service.
 function typeUsenetStreams(core) {
   const parser = core.StreamParser && core.StreamParser.prototype;
   if (!parser || typeof parser.getService !== 'function' || typeof parser.getStreamType !== 'function') {
     log('Usenet streams of add-ons stay as AIOStreams types them: no StreamParser in this AIOStreams');
     return;
   }
-  const nntpService = (core.constants && core.constants.STREMIO_NNTP_SERVICE) || 'stremio_nntp';
+  const constants = core.constants || {};
+  const nntpService = constants.NNTP_SERVICE || constants.STREMIO_NNTP_SERVICE || 'stremio_nntp';
   const usenetOnly = (stream) => Boolean(stream && stream.nzbUrl && !stream.url);
   const getService = parser.getService;
   parser.getService = function (stream, current) {
     const service = getService.call(this, stream, current);
     if (!usenetOnly(stream)) return service;
     // A service read from the stream's name ("TB", "RD"…) can't play a stream
-    // without a url: only Stremio NNTP can.
+    // without a url: only NNTP can.
     return service && service.id === nntpService ? service : { id: nntpService, cached: true };
   };
   const getStreamType = parser.getStreamType;
@@ -710,11 +721,33 @@ function startControl() {
 }
 
 function markReady() {
-  if (!aioHome || !process.env.NUVIO_AIO_CURRENT) return;
+  const current = process.env.NUVIO_AIO_CURRENT;
+  if (!aioHome || !current) return;
   installer().then((tools) => {
     const versions = tools.readVersions(aioHome);
-    if (versions.lastReady === process.env.NUVIO_AIO_CURRENT) return;
-    versions.lastReady = process.env.NUVIO_AIO_CURRENT;
+    if (versions.lastReady === current && versions.stoppedBeforeReady !== current) return;
+    versions.lastReady = current;
+    if (versions.stoppedBeforeReady === current) delete versions.stoppedBeforeReady;
+    tools.saveVersions(aioHome, versions);
+  }).catch((error) => log(`versions: ${error.message}`));
+}
+
+// AIOStreams stopped (or failed to load) before it answered: this version
+// can't run as things are, often for good (an older AIOStreams on a database
+// a newer one has migrated). The next start goes back to the other version
+// (bootstrap.mjs) instead of trying this one again and again.
+let stoppedBeforeReady = false;
+let answered = false;
+
+function markStoppedBeforeReady() {
+  const current = process.env.NUVIO_AIO_CURRENT;
+  if (answered || stoppedBeforeReady) return;
+  stoppedBeforeReady = true;
+  if (!aioHome || !current) return;
+  installer().then((tools) => {
+    const versions = tools.readVersions(aioHome);
+    if (versions.stoppedBeforeReady === current) return;
+    versions.stoppedBeforeReady = current;
     tools.saveVersions(aioHome, versions);
   }).catch((error) => log(`versions: ${error.message}`));
 }
@@ -733,8 +766,9 @@ function healthy() {
 /** Asks the moment AIOStreams listens (every 0.5 s in case that goes unseen). */
 async function waitUntilReady() {
   const deadline = Date.now() + 5 * 60000;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !stoppedBeforeReady) {
     if (!listening) await Promise.race([listeningNow, sleep(500)]);
+    if (stoppedBeforeReady) break;
     if (await healthy()) return true;
     if (listening) await sleep(50);
   }
@@ -879,6 +913,7 @@ if (embedded) {
   process.exit = (code) => {
     log(`AIOStreams asked to exit (${code ?? 0}); Nuvio keeps running`);
     writeState({ status: 'stopped', exitCode: code ?? 0 });
+    markStoppedBeforeReady();
     return undefined;
   };
 }
@@ -899,6 +934,9 @@ log(`starting AIOStreams from ${aioRoot} (node ${process.version}, ${process.arc
 // iterators: without them segment() crashes the app. Node.js for tvOS keeps them since
 // node-tvos-v24.20.0-0-r2; asking which locales it supports doesn't make one.
 log(`Intl.Segmenter: ${Intl.Segmenter.supportedLocalesOf(['en']).length > 0 ? 'ICU break iterators present' : 'no ICU break iterators: segment() would crash Nuvio'}`);
+if (process.platform === 'ios' || process.versions.mobile) {
+  installChildProcessGuard(undefined, { log });
+}
 try {
   installFfprobeBridge(process.env.NUVIO_FFPROBE_URL, log);
 } catch (error) {
@@ -911,20 +949,29 @@ try {
 } catch (error) {
   log(`AIOStreams failed to load: ${error && error.stack ? error.stack : error}`);
   writeState({ status: 'failed', error: String(error && error.message ? error.message : error) });
+  markStoppedBeforeReady();
   throw error;
 }
 const ready = await waitUntilReady();
-if (ready) mark('ready');
+if (ready) {
+  answered = true;
+  mark('ready');
+}
 const seconds = sinceStart().toFixed(1);
 const memory = Math.round(process.memoryUsage().rss / 1048576);
-writeState({ status: ready ? 'running' : 'not answering', startupSeconds: Number(seconds), rssMB: memory });
+// A stop keeps its state ("stopped"): "running" over it would hide it from Nuvio.
+if (!stoppedBeforeReady) {
+  writeState({ status: ready ? 'running' : 'not answering', startupSeconds: Number(seconds), rssMB: memory });
+}
 if (ready) {
   markReady();
   watchForWakeUps();
   reportStartup('answering');
   void runHeldRefreshes();
 }
-log(ready ? `AIOStreams is ready in ${seconds} s, ${memory} MB` : `AIOStreams did not answer within 5 minutes`);
+log(stoppedBeforeReady
+  ? `AIOStreams stopped before it answered (${seconds} s): the next start goes back to the other version, if there is one`
+  : ready ? `AIOStreams is ready in ${seconds} s, ${memory} MB` : `AIOStreams did not answer within 5 minutes`);
 setInterval(() => {
   writeState({ rssMB: Math.round(process.memoryUsage().rss / 1048576), heapMB: Math.round(process.memoryUsage().heapUsed / 1048576) });
 }, 60000).unref();

@@ -493,7 +493,7 @@ private enum LiveTVGlassProbeAttempt {
 
     /// The preview's live options (IPTVLiveView.swift:7055-7077), one source connection, mounted paused.
     private static func loadOptions(headers: [String: String]) -> LoadOptions {
-        LoadOptions(
+        var options = LoadOptions(
             displayCriteriaOwner: .host,
             httpHeaders: headers,
             matchContentEnabled: false,
@@ -516,6 +516,9 @@ private enum LiveTVGlassProbeAttempt {
             autoplay: false,
             nativeVideoFrameRecovery: true
         )
+        options.deinterlaceDecomb = false // 2.4.1 T3: a probe shows no picture
+        options.rejoinsLiveEdgeAfterStall = false // 2.4.1 T3: the release's default is true; our own catch-up rules decide
+        return options
     }
 
     /// The engine is stopped before `running` turns false.
