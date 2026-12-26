@@ -12458,8 +12458,8 @@ private struct TvDetailsEpisodes: View {
     @AppStorage(SettingsKey.smartStreamSelection) private var smartStreamSelection = false
     @AppStorage(SettingsKey.reuseLastLink) private var reuseLastLink = false
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
-    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = true
-    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = true
+    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = false // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = false // 2.4.1 T6: was true in the release
     @State private var revealableNextEpisodeKey: String?
     @State private var completedLedgerEpisodeKeysByContentID: [String: Set<String>] = [:]
     @State private var hasCachedCompletedLedgerEvidence = false
@@ -14149,8 +14149,8 @@ private struct TvStreamPickerOverlay: View {
     @AppStorage(SettingsKey.preferAV1Sources) private var preferAV1Sources = false
     @AppStorage(SettingsKey.hideUnwatchedEpisodeTitles) private var hideUnwatchedEpisodeTitles = false
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
-    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = true
-    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = true
+    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = false // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = false // 2.4.1 T6: was true in the release
     @State private var revealableNextEpisodeKey: String?
     @State private var strictWatchedEpisodeKeys: Set<String> = []
     @State private var completedLedgerEpisodeKeysByContentID: [String: Set<String>] = [:]
@@ -14168,7 +14168,7 @@ private struct TvStreamPickerOverlay: View {
     @AppStorage(SettingsKey.streamListHideTitle) private var streamListHideTitle = false
     @AppStorage(SettingsKey.streamListHideDescription) private var streamListHideDescription = false
     @AppStorage(SettingsKey.streamListSymbolIcons) private var streamListSymbolIcons = false
-    @AppStorage(SettingsKey.streamListFilterCounts) private var streamListFilterCounts = true
+    @AppStorage(SettingsKey.streamListFilterCounts) private var streamListFilterCounts = false // 2.4.1 T6: was true in the release
     @AppStorage(SettingsKey.streamListTitleSize) private var streamListTitleSize = StreamListStyle.TitleSize.standard.rawValue
     @AppStorage(SettingsKey.streamListTitleWeight) private var streamListTitleWeight = StreamListStyle.TitleWeight.standard.rawValue
     @AppStorage(SettingsKey.streamListDetailSize) private var streamListDetailSize = StreamListStyle.Step.standard.rawValue

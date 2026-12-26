@@ -415,13 +415,13 @@ final class OpeningSoundTests: XCTestCase {
         XCTAssertEqual(OpeningSound.adding(sound, to: [kept]), [sound])
     }
 
-    func testItIsOnUnlessTurnedOff() throws {
+    func testItIsOffUnlessTurnedOn() throws {
         let name = "OpeningSoundTests"
         let settings = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { settings.removePersistentDomain(forName: name) }
-        XCTAssertTrue(OpeningSound.isEnabled(in: settings))
-        settings.set(false, forKey: SettingsKey.openingBySound)
         XCTAssertFalse(OpeningSound.isEnabled(in: settings))
+        settings.set(true, forKey: SettingsKey.openingBySound)
+        XCTAssertTrue(OpeningSound.isEnabled(in: settings))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.openingBySound))
     }
 

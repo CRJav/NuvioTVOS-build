@@ -72,7 +72,7 @@ final class AnnouncementService: ObservableObject {
         self.defaults = defaults
         self.session = session
         self.now = now
-        isEnabled = (defaults.object(forKey: Self.enabledKey) as? Bool) ?? true
+        isEnabled = (defaults.object(forKey: Self.enabledKey) as? Bool) ?? false // 2.4.1 T6: was true in the release
 
         if let cached = Self.validatedCachedFeed(in: defaults) {
             allAnnouncements = cached

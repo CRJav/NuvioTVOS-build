@@ -89,10 +89,10 @@ final class NuvioBrandingTests: XCTestCase {
         XCTAssertFalse(NuvioSeason.showsHat(enabled: true, date: february))
     }
 
-    func testSeasonalEffectsIsOnUntilTurnedOff() {
+    func testSeasonalEffectsIsOffUntilTurnedOn() {
         withSavedValue(for: NuvioSeason.key) { defaults in
             defaults.removeObject(forKey: NuvioSeason.key)
-            XCTAssertTrue(NuvioSeason.isEnabled(in: defaults))
+            XCTAssertFalse(NuvioSeason.isEnabled(in: defaults))
             defaults.set(false, forKey: NuvioSeason.key)
             XCTAssertFalse(NuvioSeason.isEnabled(in: defaults))
             defaults.set(true, forKey: NuvioSeason.key)

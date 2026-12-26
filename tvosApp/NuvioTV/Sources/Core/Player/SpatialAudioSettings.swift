@@ -5,7 +5,7 @@ import AetherEngine
 /// switches and disabling it take effect on the next playback. Codec, sample-rate and route eligibility
 /// remain engine decisions.
 enum SpatialAudioSettings {
-    static let defaultLayout: SpatialSpeakerLayout = .l714
+    static let defaultLayout: SpatialSpeakerLayout = .l916 // 2.4.1 T6: as on build 110; .l714 in the release
     static let defaultEnabled = true
 
     static var isSupported: Bool {

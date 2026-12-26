@@ -12,6 +12,7 @@ final class ReleaseUpdateServiceTests: XCTestCase {
         suiteName = "ReleaseUpdateServiceTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(true, forKey: ReleaseUpdateService.enabledKey) // 2.4.1 T6: off by default here.
         ReleaseUpdateURLProtocolStub.reset()
     }
 
@@ -239,6 +240,14 @@ final class ReleaseUpdateServiceTests: XCTestCase {
         XCTAssertNil(ReleaseChangeLog(markdown: nil))
         XCTAssertNil(ReleaseChangeLog(markdown: "  \n\n"))
         XCTAssertNil(ReleaseChangeLog(markdown: "## tvOS Beta 3.4.10\n\n> **Install:** see the release page."))
+    }
+
+    func testWithNothingStoredItIsOffAndNoRequestLeaves() async {
+        defaults.removeObject(forKey: ReleaseUpdateService.enabledKey)
+        let service = makeService()
+        XCTAssertFalse(service.isEnabled)
+        await service.checkIfNeeded()
+        XCTAssertEqual(ReleaseUpdateURLProtocolStub.requestCount, 0)
     }
 
     private func makeService(

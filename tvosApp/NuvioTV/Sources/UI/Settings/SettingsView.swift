@@ -2642,7 +2642,8 @@ struct SettingsView: View {
     }
     @AppStorage(SettingsKey.useDesktopSettingsLayout) private var useDesktopSettingsLayout = false
     @AppStorage(SettingsKey.essentialModeEnabled) private var essentialModeEnabled = false
-    @AppStorage(WhatsNewSettings.dismissedVersionKey, store: .standard) private var whatsNewDismissedVersion = ""
+    // 2.4.1 T6: was "" in the release
+    @AppStorage(WhatsNewSettings.dismissedVersionKey, store: .standard) private var whatsNewDismissedVersion = WhatsNewSettings.currentVersion
     private var isWhatsNewDismissed: Bool { whatsNewDismissedVersion == WhatsNewSettings.currentVersion }
     private var visibleCategories: [SettingsCategory] {
         WhatsNewSettings.visibleCategories(isDismissed: isWhatsNewDismissed)
@@ -5716,7 +5717,8 @@ private struct AppearanceSettingsView: View {
     @AppStorage(SettingsKey.cardSize) private var cardSize = AppCardStyle.defaultCardSizeRaw
     @AppStorage(SettingsKey.liquidGlassCards) private var liquidGlassCards = true
     @AppStorage(SettingsKey.showCalendarTab) private var showCalendarTab = true
-    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = false
     @AppStorage(SettingsKey.useTopNavigation) private var storedUseTopNavigation = false
     @AppStorage(SettingsKey.streamingHome) private var streamingHome = false
     @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
@@ -7204,7 +7206,8 @@ private struct StreamListStyleEditor: View {
     @AppStorage(SettingsKey.streamListHideTitle) private var hideTitle = false
     @AppStorage(SettingsKey.streamListHideDescription) private var hideDescription = false
     @AppStorage(SettingsKey.streamListSymbolIcons) private var symbolIcons = false
-    @AppStorage(SettingsKey.streamListFilterCounts) private var filterCounts = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.streamListFilterCounts) private var filterCounts = false
 
     @State private var streamBadgeSettingsRevision = 0
     @State private var showingBadgeManager = false
@@ -8540,7 +8543,8 @@ private struct LayoutDiscoverySettingsView: View {
     @AppStorage(SettingsKey.discoverLocation) private var discoverLocation = "Search"
     @AppStorage(SettingsKey.searchStyle) private var searchStyle = "Netflix"
     @State private var showingVoiceShortcuts = false
-    @AppStorage(VoiceSettings.modeKey) private var voiceMode = VoiceSettings.commands
+    // 2.4.1 T6: was commands in the release
+    @AppStorage(VoiceSettings.modeKey) private var voiceMode = VoiceSettings.searchOnly
     @AppStorage(VoiceSettings.sameNameKey) private var voiceSameName = VoiceSettings.bestKnown
     @AppStorage(SettingsKey.preferAddonArtworkInSearch) private var preferAddonArtworkInSearch = true
     @AppStorage(SettingsKey.continueWatchingVisible) private var continueWatchingVisible = true
@@ -11455,9 +11459,11 @@ private struct AnimeIntegrationsSheet: View {
     @AppStorage(SettingsKey.aniListEnabled) private var aniListEnabled = false
     @AppStorage(SettingsKey.malEnabled) private var malEnabled = false
     @AppStorage(SettingsKey.kitsuEnabled) private var kitsuEnabled = false
-    @AppStorage(SettingsKey.animeFillerTags) private var fillerTags = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.animeFillerTags) private var fillerTags = false
     @AppStorage(SettingsKey.animeSkipFillerEpisodes) private var skipFillerEpisodes = false
-    @AppStorage(SettingsKey.animeRecapTags) private var recapTags = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.animeRecapTags) private var recapTags = false
     @AppStorage(SettingsKey.animeSkipRecapEpisodes) private var skipRecapEpisodes = false
     @State private var showingAniList = false
     @State private var showingMAL = false
@@ -14398,7 +14404,8 @@ private struct SettingsAssistantSheet: View {
     @State private var previousProvider = SurpriseMeAIProvider.off.rawValue
     @State private var guidesStatus = ""
     @State private var updatingGuides = false
-    @AppStorage(SettingsKey.settingsGuidesInSearch, store: .standard) private var guidesInSearch = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.settingsGuidesInSearch, store: .standard) private var guidesInSearch = false
 
     private var selectedProvider: SurpriseMeAIProvider { SurpriseMeAIProvider(rawValue: provider) ?? .off }
     /// No key of its own here, but Surprise Me's or AI Subtitles' is used.
@@ -17372,7 +17379,8 @@ private struct PlaybackSettingsView: View {
     @AppStorage(SettingsKey.autoPlayNext) private var autoPlayNext = true
     @AppStorage(SettingsKey.stillWatchingPromptEnabled) private var stillWatchingPromptEnabled = false
     @AppStorage(SettingsKey.autoSkipIntro) private var autoSkipIntro = false
-    @AppStorage(SettingsKey.openingBySound) private var openingBySound = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.openingBySound) private var openingBySound = false
     @AppStorage(SettingsKey.openingAhead) private var openingAhead = false
     @AppStorage(SettingsKey.shareOpenings) private var shareOpenings = false
     @State private var sharingWay: OpeningShare.Way?
@@ -17444,8 +17452,10 @@ private struct PlaybackSettingsView: View {
     @AppStorage(SettingsKey.playerShowEngineSwitch) private var playerShowEngineSwitch = false
     @AppStorage(SettingsKey.playerShowCurrentTime) private var playerShowCurrentTime = true
     @AppStorage(SettingsKey.playerShowFinishTime) private var playerShowFinishTime = true
-    @AppStorage(SettingsKey.playerShowDownloads) private var playerShowDownloads = true
-    @AppStorage(SettingsKey.playerShowParentalGuide) private var playerShowParentalGuide = true
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.playerShowDownloads) private var playerShowDownloads = false
+    // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.playerShowParentalGuide) private var playerShowParentalGuide = false
     @AppStorage(SettingsKey.shuffleAllSeries) private var shuffleAllSeries = false
     @AppStorage(SettingsKey.sceneFeatureEnabled) private var sceneFeatureEnabled = true
 

@@ -481,7 +481,7 @@ struct DownloadCorner: View {
 /// The same in the player, only to look at, while the video stands still.
 struct PausedDownloads: View {
     let isPaused: Bool
-    @AppStorage(SettingsKey.playerShowDownloads) private var isOn = true
+    @AppStorage(SettingsKey.playerShowDownloads) private var isOn = false // 2.4.1 T6: was true in the release
     @AppStorage(SettingsKey.playerShowCurrentTime) private var showsTime = true
     @AppStorage(SettingsKey.playerShowFinishTime) private var showsFinishTime = true
     @ObservedObject private var manager = DownloadManager.shared

@@ -13,6 +13,7 @@ final class AnnouncementServiceTests: XCTestCase {
         suiteName = "AnnouncementServiceTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(true, forKey: AnnouncementService.enabledKey) // 2.4.1 T6: off by default here.
         AnnouncementURLProtocolStub.reset()
     }
 
@@ -287,6 +288,14 @@ final class AnnouncementServiceTests: XCTestCase {
         XCTAssertNil(service.firstAvailableAnnouncement)
         XCTAssertTrue(service.skippedAnnouncementIDs.contains("first-note"))
         XCTAssertEqual(AnnouncementURLProtocolStub.requestCount, 1)
+    }
+
+    func testWithNothingStoredItIsOffAndNoRequestLeaves() async {
+        defaults.removeObject(forKey: AnnouncementService.enabledKey)
+        let service = makeService()
+        XCTAssertFalse(service.isEnabled)
+        await service.checkIfNeeded()
+        XCTAssertEqual(AnnouncementURLProtocolStub.requestCount, 0)
     }
 
     private func makeService(now: @escaping () -> Date = Date.init) -> AnnouncementService {

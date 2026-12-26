@@ -71,6 +71,18 @@ final class TraktKeychainMissingStringTests: XCTestCase {
         XCTAssertEqual(keychain.reads, 1)
     }
 
+    func testAppCredentialsAreMissingOnlyWhenTheKeychainConfirmsIt() {
+        let keychain = InMemoryProviderCredentialKeychain()
+        let storage = TraktKeychainStorage(keychain: keychain)
+
+        keychain.readResponses = [.failed]
+        XCTAssertFalse(storage.appCredentialsAreMissing(for: scope))
+        XCTAssertTrue(storage.appCredentialsAreMissing(for: scope))
+
+        XCTAssertTrue(storage.setClientSecret("test-secret", for: scope))
+        XCTAssertFalse(storage.appCredentialsAreMissing(for: scope))
+    }
+
     func testMissingTraktSessionIsNotLookedForAgainAndSuccessfulSaveClearsMiss() {
         let keychain = InMemoryProviderCredentialKeychain()
         let storage = TraktKeychainStorage(keychain: keychain)

@@ -409,6 +409,8 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(SettingsPageGroup.allCases.first, .whatsNew)
         XCTAssertEqual(SettingsPageGroup.allCases.dropFirst().first, .you)
 
+        XCTAssertTrue(WhatsNewSettings.isDismissed(defaults: defaults)) // 2.4.1 T6: hidden with nothing stored.
+        defaults.set("", forKey: WhatsNewSettings.dismissedVersionKey)
         XCTAssertFalse(WhatsNewSettings.isDismissed(defaults: defaults))
         XCTAssertTrue(WhatsNewSettings.visibleCategories(isDismissed: false).contains(.whatsNew))
         XCTAssertTrue(WhatsNewSettings.visibleGroups(isDismissed: false).contains(.whatsNew))

@@ -468,9 +468,9 @@ struct LaunchSplashOverlay: View {
 
 enum NuvioSeason {
     static let key = "nuvio.tv.device.seasonalEffects"
-    static let defaultEnabled = true
+    static let defaultEnabled = false // 2.4.1 T6: was true in the release
 
-    /// Reads the switch like `@AppStorage(wrappedValue: defaultEnabled)`: on until turned off,
+    /// Reads the switch like `@AppStorage(wrappedValue: defaultEnabled)`: off until turned on,
     /// while still honouring `-nuvio.tv.device.seasonalEffects NO`.
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: key) != nil else { return defaultEnabled }

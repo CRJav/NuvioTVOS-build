@@ -389,7 +389,7 @@
    "subtitleText": "Movies, episodes and IPTV recordings saved on this Apple TV or a NAS. When hidden, the progress in the corner still opens them.",
    "title": "nav_downloads",
    "titleText": "Downloads",
-   "valueDefault": true,
+   "valueDefault": false,
    "valueKey": "nuvio.tv.settings.layout.showDownloadsTab"
   },
   {
@@ -959,7 +959,7 @@
    "subtitleText": "Show how many streams each add-on returned in the filters, e.g. Torrentio (393)",
    "title": "tvos_settings_stream_list_filter_counts",
    "titleText": "Show Result Counts",
-   "valueDefault": true,
+   "valueDefault": false,
    "valueKey": "nuvio.tv.settings.playback.streamListFilterCounts"
   },
   {
@@ -5672,7 +5672,7 @@
    "subtitleText": "Show the progress of running downloads in the corner of the player while playback is paused.",
    "title": "player_show_downloads",
    "titleText": "Show downloads while paused",
-   "valueDefault": true,
+   "valueDefault": false,
    "valueKey": "nuvio.tv.settings.playback.showDownloads"
   },
   {
@@ -5697,7 +5697,7 @@
    "subtitleText": "Show content advisories (violence, profanity, nudity, alcohol & drugs) when playback starts.",
    "title": "player_show_parental_guide",
    "titleText": "Show parental guide",
-   "valueDefault": true,
+   "valueDefault": false,
    "valueKey": "nuvio.tv.settings.playback.showParentalGuide"
   },
   {
@@ -5818,7 +5818,7 @@
    "subtitleText": "When nobody has marked them: an anime's from AnimeThemes, other openings from the episodes you watch",
    "title": "tvos_settings_opening_by_sound",
    "titleText": "Recognize Openings and Endings by Sound",
-   "valueDefault": true,
+   "valueDefault": false,
    "valueKey": "nuvio.tv.settings.playback.openingBySound"
   },
   {

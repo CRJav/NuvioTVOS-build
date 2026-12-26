@@ -12,7 +12,7 @@ enum VoiceSettings {
     static let modes = [commands, searchOnly]
     static let sameNameActions = [bestKnown, chooseInSearch]
 
-    static var mode: String { ProfileSettings.current.string(forKey: modeKey) ?? commands }
+    static var mode: String { ProfileSettings.current.string(forKey: modeKey) ?? searchOnly } // 2.4.1 T6: was commands in the release
     static var picksBestKnown: Bool { ProfileSettings.current.string(forKey: sameNameKey) != chooseInSearch }
 }
 

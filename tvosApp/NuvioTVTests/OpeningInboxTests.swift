@@ -83,6 +83,8 @@ final class OpeningInboxTests: XCTestCase {
         let settings = try XCTUnwrap(UserDefaults(suiteName: profile))
         settings.removePersistentDomain(forName: profile)
         defer { settings.removePersistentDomain(forName: profile) }
+        settings.set(true, forKey: SettingsKey.openingBySound) // 2.4.1 T6: off by default here.
+        XCTAssertNil(OpeningInbox.site) // 2.4.1 T6: no inbox, so neither question is ever asked.
         let asks = { OpeningShare.shouldAsk(profile: self.profile, settings: settings, site: $0) }
         XCTAssertFalse(OpeningShare.isEnabled(in: settings))
         XCTAssertTrue(asks(site))
@@ -106,7 +108,8 @@ final class OpeningInboxTests: XCTestCase {
     /// The Keychain keeps a login of an app that was deleted.
     func testALoginLeftFromBeforeIsAskedAboutAndNotUsedWithoutAnAccount() throws {
         let settings = ProfileSettings.store(for: profile)
-        defer { [SettingsKey.shareOpenings, SettingsKey.askedToShareOpenings].forEach(settings.removeObject) }
+        defer { [SettingsKey.shareOpenings, SettingsKey.askedToShareOpenings, SettingsKey.openingBySound].forEach(settings.removeObject) }
+        settings.set(true, forKey: SettingsKey.openingBySound) // 2.4.1 T6: off by default here.
         settings.removeObject(forKey: SettingsKey.askedToShareOpenings)
         settings.set(false, forKey: SettingsKey.shareOpenings)
         OpeningGitHub.Store.keychain.write(.init(userName: "viewer", token: "none", refreshToken: nil, expiresAt: nil), profile)

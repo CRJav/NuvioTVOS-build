@@ -124,8 +124,8 @@ struct PlayerEpisodesPanel: View {
     @AppStorage(SettingsKey.blurUnwatchedEpisodes) private var blurUnwatchedEpisodes = false
     @AppStorage(SettingsKey.hideUnwatchedEpisodeTitles) private var hideUnwatchedEpisodeTitles = false
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
-    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = true
-    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = true
+    @AppStorage(SettingsKey.animeFillerTags) private var showFillerTags = false // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.animeRecapTags) private var showRecapTags = false // 2.4.1 T6: was true in the release
 
     private var rowCornerRadius: CGFloat {
         AppCardStyle.cornerRadius(for: cardCornerRadiusSetting, fallback: 18)

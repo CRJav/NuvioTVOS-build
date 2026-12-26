@@ -181,6 +181,7 @@ final class OpeningSamplesTests: XCTestCase {
     func testReadingDuringPlaybackIsOffUnlessTurnedOn() {
         let name = "OpeningSamplesTests", settings = UserDefaults(suiteName: name)!
         defer { settings.removePersistentDomain(forName: name) }
+        settings.set(true, forKey: SettingsKey.openingBySound) // 2.4.1 T6: off by default here.
         XCTAssertFalse(OpeningSound.readsAhead(in: settings))
         settings.set(true, forKey: SettingsKey.openingAhead)
         XCTAssertTrue(OpeningSound.readsAhead(in: settings))

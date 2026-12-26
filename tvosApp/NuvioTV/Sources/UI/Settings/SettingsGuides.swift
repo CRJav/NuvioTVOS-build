@@ -315,9 +315,9 @@ enum SettingsGuideSearch {
     ]
 
     /// Settings → Integrations → Settings Assistant → Guides in Search: the Settings search
-    /// shows the guides' chapters too (on unless turned off). For the whole Apple TV.
+    /// shows the guides' chapters too (off unless turned on; 2.4.1 T6: on in the release). For the whole Apple TV.
     static func isShownInSearch(defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: SettingsKey.settingsGuidesInSearch) as? Bool ?? true
+        defaults.object(forKey: SettingsKey.settingsGuidesInSearch) as? Bool ?? false
     }
 
     static func hits(for query: String, in guides: [SettingsGuide], limit: Int = 3) -> [Hit] {
@@ -504,6 +504,8 @@ final class SettingsGuideLibrary: ObservableObject {
     /// Asks GitHub whether the guides changed, at most every ten minutes.
     func refreshIfDue() {
         load()
+        // 2.4.1 T6: nothing is asked while the search doesn't show the guides.
+        guard SettingsGuideSearch.isShownInSearch() else { return }
         if let lastCheck, Date().timeIntervalSince(lastCheck) < Self.checkInterval { return }
         guard checking == nil else { return }
         lastCheck = Date()

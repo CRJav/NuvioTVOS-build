@@ -507,6 +507,11 @@ enum ProviderCredentialStore {
 /// debrid sign-in stores a device token that can expire, which must neither
 /// be replaced by nor sent to the account as an API key.
 ///
+/// Trakt and Simkl app credentials also come in only when this profile has none:
+/// a sync never replaces a stored one. Trakt's three values are one set, so a
+/// single stored value keeps all of the account's out (an ID is never paired
+/// with another app's secret).
+///
 /// Trakt (`client_id`, `client_secret`, `redirect_uri`) and Simkl (`client_id`)
 /// stay in `SettingsKey.deviceLocal` and keep their existing `TraktConfig` /
 /// `SimklConfig` local storage rather than moving into `ProviderCredentialStore`.
@@ -657,8 +662,37 @@ enum ProviderCredentialSync {
         }
     }
 
+    /// Whether this profile has, or may have, any app credential of the tracker
+    /// `remoteProvider` ("trakt" or "simkl"). A Trakt Keychain that can't be
+    /// read counts as having one, so a passing failure never lets the account's
+    /// values replace stored ones.
+    private static func hasStoredTrackerCredential(
+        remoteProvider: String,
+        in store: UserDefaults,
+        profileScope: String?,
+        keychain: ProviderCredentialKeychain
+    ) -> Bool {
+        let providers = providersByRemoteName[remoteProvider] ?? []
+        let hasValue = providers.contains {
+            !localValue(for: $0, in: store, profileScope: profileScope, keychain: keychain).isEmpty
+        }
+        if hasValue { return true }
+        guard remoteProvider == "trakt", keychain === SystemProviderCredentialKeychain.shared else { return false }
+        // The primary profile still uses values kept in the standard defaults (`TraktConfig`).
+        if ProfileSettings.isPrimaryProfileStore(store),
+           providers.contains(where: { !localValue(for: $0, in: .standard, profileScope: profileScope).isEmpty }) {
+            return true
+        }
+        let passedScope = profileScope?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let scope = passedScope.isEmpty ? TraktConfig.profileScope(in: store) : passedScope
+        return !TraktConfig.candidateScopes(for: scope).allSatisfy {
+            TraktKeychainStorage.shared.appCredentialsAreMissing(for: $0)
+        }
+    }
+
     /// Writes the pulled values that differ from the stored ones and returns
-    /// the providers that changed.
+    /// the providers that changed. Trakt and Simkl values are written only when
+    /// the profile has none of that tracker's.
     @discardableResult
     static func apply(
         rows: [[String: Any]],
@@ -667,7 +701,18 @@ enum ProviderCredentialSync {
         keychain: ProviderCredentialKeychain = SystemProviderCredentialKeychain.shared
     ) -> [Provider] {
         var changed: [Provider] = []
-        for (provider, value) in remoteKeys(in: rows).sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+        let pulledKeys = remoteKeys(in: rows)
+        // Decided before the first write, so a set taken from the account arrives whole.
+        let keptTrackers = Set(pulledKeys.keys.filter { !$0.usesProviderCredentialStore }.map(\.remoteProvider))
+            .filter {
+                hasStoredTrackerCredential(
+                    remoteProvider: $0,
+                    in: store,
+                    profileScope: profileScope,
+                    keychain: keychain
+                )
+            }
+        for (provider, value) in pulledKeys.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             if provider.usesProviderCredentialStore {
                 guard ProviderCredentialStore.keychainReadIsAvailable(
                     forKey: provider.localKey,
@@ -693,13 +738,7 @@ enum ProviderCredentialSync {
                 ) else { continue }
                 changed.append(provider)
             } else {
-                let current = localValue(
-                    for: provider,
-                    in: store,
-                    profileScope: profileScope,
-                    keychain: keychain
-                )
-                guard current != value else { continue }
+                guard !keptTrackers.contains(provider.remoteProvider) else { continue }
                 if keychain === SystemProviderCredentialKeychain.shared {
                     switch provider {
                     case .traktClientID:

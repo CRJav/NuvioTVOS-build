@@ -584,6 +584,7 @@ final class OpeningDatabaseTests: XCTestCase {
     func testSharingIsOffUntilTurnedOn() throws {
         let settings = try XCTUnwrap(UserDefaults(suiteName: folder.lastPathComponent))
         defer { settings.removePersistentDomain(forName: folder.lastPathComponent) }
+        settings.set(true, forKey: SettingsKey.openingBySound) // 2.4.1 T6: off by default here.
         XCTAssertFalse(OpeningShare.isEnabled(in: settings))
         settings.set(true, forKey: SettingsKey.shareOpenings)
         XCTAssertTrue(OpeningShare.isEnabled(in: settings))

@@ -141,47 +141,80 @@ final class ICloudSettingsSyncTests: XCTestCase {
         XCTAssertTrue(changed.isEmpty)
     }
 
-    func testICloudPayloadRoundTripsHomeCatalogOrderAndSkipsOversizedOrder() throws {
-        let sourceID = "icloud-order-src-\(UUID().uuidString)"
-        let targetID = "icloud-order-dst-\(UUID().uuidString)"
-        let source = ProfileSettings.store(for: sourceID)
-        let target = ProfileSettings.store(for: targetID)
-        defer {
-            HomeCatalogPayloadStore.removeAll(in: source, profileID: sourceID)
-            HomeCatalogPayloadStore.removeAll(in: target, profileID: targetID)
-            source.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(sourceID)")
-            target.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(targetID)")
+    /// Replaces the release's round trip test: the Home row order stays on this Apple TV.
+    func testHomeCatalogOrderIsNotSentToICloud() throws {
+        let (profileID, defaults) = makeProfile()
+        defer { removeProfile(profileID, defaults) }
+        let order = try JSONEncoder().encode(["example.addon_series_two", "example.addon_movie_one"])
+        XCTAssertTrue(writeOrder(order, defaults, profileID))
+        XCTAssertNotNil(defaults.data(forKey: HomeCatalogPayloadStore.durableBackupKey))
+        defaults.set("Ocean", forKey: SettingsKey.theme)
+
+        for enabled in [false, true] {
+            UserDefaults.standard.set(enabled, forKey: SettingsKey.iCloudSyncEnabled)
+            let payload = ICloudSettingsSyncManager.shared.extractSettingsPayload(from: defaults, profileID: profileID)
+
+            XCTAssertNil(payload[SettingsKey.homeCatalogOrder])
+            XCTAssertNil(payload[HomeCatalogPayloadStore.durableBackupKey])
+            XCTAssertEqual(payload[SettingsKey.theme] as? String, "Ocean")
         }
+        XCTAssertEqual(storedOrder(defaults, profileID), order)
+    }
 
-        let orderData = try JSONEncoder().encode(["example.addon_series_two", "example.addon_movie_one"])
-        XCTAssertTrue(HomeCatalogPayloadStore.write(
-            orderData,
-            forKey: SettingsKey.homeCatalogOrder,
-            in: source,
-            profileID: sourceID
+    func testICloudNeverReplacesTheStoredHomeCatalogOrder() throws {
+        let (profileID, defaults) = makeProfile()
+        defer { removeProfile(profileID, defaults) }
+        let local = try JSONEncoder().encode(["example.addon_series_two", "example.addon_movie_one"])
+        let remote = try JSONEncoder().encode(["example.addon_movie_one", "example.addon_series_two"])
+        XCTAssertTrue(writeOrder(local, defaults, profileID))
+
+        // Every start applies what iCloud holds again, so later passes must not take it either.
+        for (enabled, theme) in [(false, "Ocean"), (true, "Crimson"), (true, "Ocean")] {
+            UserDefaults.standard.set(enabled, forKey: SettingsKey.iCloudSyncEnabled)
+            XCTAssertTrue(ICloudSettingsSyncManager.shared.applySettingsPayload(
+                [SettingsKey.homeCatalogOrder: remote, SettingsKey.theme: theme],
+                to: defaults,
+                profileID: profileID
+            ))
+            XCTAssertEqual(defaults.string(forKey: SettingsKey.theme), theme)
+
+            // Read back from storage, as after a new start.
+            HomeCatalogPayloadStore.resetInMemoryCacheForTesting()
+            XCTAssertEqual(storedOrder(defaults, profileID), local)
+        }
+    }
+
+    func testICloudHomeCatalogOrderIsNotTakenWhenNoneIsStored() throws {
+        let (profileID, defaults) = makeProfile()
+        defer { removeProfile(profileID, defaults) }
+        let remote = try JSONEncoder().encode(["example.addon_movie_one", "example.addon_series_two"])
+
+        XCTAssertFalse(ICloudSettingsSyncManager.shared.applySettingsPayload(
+            [SettingsKey.homeCatalogOrder: remote],
+            to: defaults,
+            profileID: profileID
         ))
 
-        let extracted = ICloudSettingsSyncManager.shared.extractSettingsPayload(from: source, profileID: sourceID)
-        XCTAssertEqual(extracted[SettingsKey.homeCatalogOrder] as? Data, orderData)
+        XCTAssertNil(storedOrder(defaults, profileID))
+        XCTAssertNil(defaults.object(forKey: SettingsKey.homeCatalogOrder))
+        XCTAssertNil(defaults.data(forKey: HomeCatalogPayloadStore.durableBackupKey))
+    }
 
-        let didChange = ICloudSettingsSyncManager.shared.applySettingsPayload(extracted, to: target, profileID: targetID)
-        XCTAssertTrue(didChange)
-        XCTAssertEqual(
-            HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogOrder, in: target, profileID: targetID),
-            orderData
-        )
-        XCTAssertFalse(ICloudSettingsSyncManager.shared.applySettingsPayload(extracted, to: target, profileID: targetID))
+    private func makeProfile() -> (String, UserDefaults) {
+        let profileID = "icloud-order-\(UUID().uuidString)"
+        return (profileID, ProfileSettings.store(for: profileID))
+    }
 
-        let oversizedOrder = (0..<1_000).map { "oversized.addon_\($0)_movie_catalog_\($0)" }
-        let oversizedData = try JSONEncoder().encode(oversizedOrder)
-        XCTAssertGreaterThan(oversizedData.count, ICloudSettingsSyncManager.maxCatalogOrderPayloadBytes)
-        XCTAssertTrue(HomeCatalogPayloadStore.write(
-            oversizedData,
-            forKey: SettingsKey.homeCatalogOrder,
-            in: source,
-            profileID: sourceID
-        ))
-        let oversizedPayload = ICloudSettingsSyncManager.shared.extractSettingsPayload(from: source, profileID: sourceID)
-        XCTAssertNil(oversizedPayload[SettingsKey.homeCatalogOrder])
+    private func removeProfile(_ profileID: String, _ defaults: UserDefaults) {
+        HomeCatalogPayloadStore.removeAll(in: defaults, profileID: profileID)
+        defaults.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profileID)")
+    }
+
+    private func writeOrder(_ order: Data, _ defaults: UserDefaults, _ profileID: String) -> Bool {
+        HomeCatalogPayloadStore.write(order, forKey: SettingsKey.homeCatalogOrder, in: defaults, profileID: profileID)
+    }
+
+    private func storedOrder(_ defaults: UserDefaults, _ profileID: String) -> Data? {
+        HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogOrder, in: defaults, profileID: profileID)
     }
 }

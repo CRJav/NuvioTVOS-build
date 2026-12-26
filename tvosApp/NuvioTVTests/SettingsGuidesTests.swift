@@ -102,14 +102,14 @@ final class SettingsGuidesTests: XCTestCase {
         XCTAssertTrue(SettingsGuideSearch.hits(for: "jellyfin", in: guides).isEmpty)
     }
 
-    func testTheSearchShowsGuidesUntilTheyAreTurnedOff() throws {
+    func testTheSearchShowsGuidesOnlyWhenTurnedOn() throws {
         let suite = "SettingsGuidesTests.guidesInSearch"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertTrue(SettingsGuideSearch.isShownInSearch(defaults: defaults))
-        defaults.set(false, forKey: SettingsKey.settingsGuidesInSearch)
         XCTAssertFalse(SettingsGuideSearch.isShownInSearch(defaults: defaults))
+        defaults.set(true, forKey: SettingsKey.settingsGuidesInSearch)
+        XCTAssertTrue(SettingsGuideSearch.isShownInSearch(defaults: defaults))
     }
 
     func testTheBundledGuidesAnswerCommonQuestions() throws {

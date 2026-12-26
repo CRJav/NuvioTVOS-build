@@ -196,6 +196,75 @@ final class ProviderCredentialSyncTests: XCTestCase {
         XCTAssertEqual(store.string(forKey: SettingsKey.simklClientID), "local-simkl-id")
     }
 
+    private var accountTrackerRows: [[String: Any]] {
+        [
+            row("trakt", [
+                "client_id": "account-trakt-id",
+                "client_secret": "account-trakt-secret",
+                "redirect_uri": "https://account.example/callback"
+            ]),
+            row("simkl", ["client_id": "account-simkl-id"])
+        ]
+    }
+
+    func testPullNeverReplacesAStoredTraktSetOrSimklID() {
+        store.set("local-trakt-id", forKey: SettingsKey.traktClientID)
+        store.set("local-trakt-secret", forKey: SettingsKey.traktClientSecret)
+        store.set("https://local.example/callback", forKey: SettingsKey.traktRedirectURI)
+        store.set("local-simkl-id", forKey: SettingsKey.simklClientID)
+
+        XCTAssertTrue(apply(accountTrackerRows).isEmpty)
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktClientID), "local-trakt-id")
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktClientSecret), "local-trakt-secret")
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktRedirectURI), "https://local.example/callback")
+        XCTAssertEqual(store.string(forKey: SettingsKey.simklClientID), "local-simkl-id")
+    }
+
+    func testPullLeavesAPartlyStoredTraktSetAsItIs() {
+        let traktKeys = [SettingsKey.traktClientID, SettingsKey.traktClientSecret, SettingsKey.traktRedirectURI]
+        for storedKey in traktKeys {
+            traktKeys.forEach { store.removeObject(forKey: $0) }
+            store.removeObject(forKey: SettingsKey.simklClientID)
+            store.set("local-value", forKey: storedKey)
+
+            // Trakt and Simkl are decided apart: the empty Simkl slot is still filled.
+            XCTAssertEqual(apply(accountTrackerRows), [.simklClientID], storedKey)
+            XCTAssertEqual(store.string(forKey: storedKey), "local-value")
+            for key in traktKeys where key != storedKey {
+                XCTAssertNil(store.object(forKey: key), "\(key) with \(storedKey) stored")
+            }
+        }
+    }
+
+    func testStoredSimklIDDoesNotKeepTheTraktSetOut() {
+        store.set("local-simkl-id", forKey: SettingsKey.simklClientID)
+
+        XCTAssertEqual(Set(apply(accountTrackerRows)), [.traktClientID, .traktClientSecret, .traktRedirectURI])
+        XCTAssertEqual(store.string(forKey: SettingsKey.simklClientID), "local-simkl-id")
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktClientID), "account-trakt-id")
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktClientSecret), "account-trakt-secret")
+        XCTAssertEqual(store.string(forKey: SettingsKey.traktRedirectURI), "https://account.example/callback")
+    }
+
+    func testPullNeverReplacesATraktIDStoredOnlyInTheKeychain() throws {
+        guard TraktKeychainStorage.shared.setClientID("keychain-trakt-id", for: profileScope) else {
+            throw XCTSkip("The test host cannot seed durable Trakt Keychain credentials.")
+        }
+        store.set(profileScope, forKey: "nuvio.tv.profile.settings.profileID")
+
+        let changed = ProviderCredentialSync.apply(
+            rows: [accountTrackerRows[0]],
+            to: store,
+            profileScope: profileScope
+        )
+
+        XCTAssertTrue(changed.isEmpty)
+        XCTAssertEqual(TraktKeychainStorage.shared.clientID(for: profileScope), "keychain-trakt-id")
+        XCTAssertNil(TraktKeychainStorage.shared.clientSecret(for: profileScope))
+        XCTAssertNil(TraktKeychainStorage.shared.redirectURI(for: profileScope))
+        XCTAssertNil(store.object(forKey: SettingsKey.traktClientSecret))
+    }
+
     func testLocalValueDoesNotInferUnsetTraktRedirectURI() {
         store.set("pkce-id", forKey: SettingsKey.traktClientID)
         XCTAssertEqual(

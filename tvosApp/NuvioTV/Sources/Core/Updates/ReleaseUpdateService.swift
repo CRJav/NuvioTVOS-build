@@ -205,7 +205,7 @@ final class ReleaseUpdateService: ObservableObject {
         self.session = session
         self.now = now
         self.runningVersion = NumericReleaseVersion(tag: runningVersion)
-        isEnabled = (defaults.object(forKey: Self.enabledKey) as? Bool) ?? true
+        isEnabled = (defaults.object(forKey: Self.enabledKey) as? Bool) ?? false // 2.4.1 T6: was true in the release
         latestRelease = Self.cachedRelease(in: defaults)
     }
 

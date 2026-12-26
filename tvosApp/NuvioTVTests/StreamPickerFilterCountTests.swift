@@ -26,12 +26,12 @@ final class StreamPickerFilterCountTests: XCTestCase {
         XCTAssertEqual(StreamPickerListBuilder.filterTitle("MediaFusion", count: 12, isLoading: true, showsCount: false), "MediaFusion…")
     }
 
-    func testCountsAreOnUnlessTurnedOffInSettings() {
+    func testCountsAreOffUnlessTurnedOnInSettings() {
         let settings = UserDefaults(suiteName: "StreamPickerFilterCountTests")!
         settings.removePersistentDomain(forName: "StreamPickerFilterCountTests")
-        XCTAssertTrue(StreamListStyle.current(in: settings).showFilterCounts)
-        settings.set(false, forKey: SettingsKey.streamListFilterCounts)
         XCTAssertFalse(StreamListStyle.current(in: settings).showFilterCounts)
+        settings.set(true, forKey: SettingsKey.streamListFilterCounts)
+        XCTAssertTrue(StreamListStyle.current(in: settings).showFilterCounts)
         settings.removePersistentDomain(forName: "StreamPickerFilterCountTests")
     }
 

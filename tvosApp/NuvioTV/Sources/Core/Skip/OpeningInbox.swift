@@ -7,7 +7,7 @@ import Foundation
 /// the Apple TV, isn't published, and is there to take back everything one sender made up.
 struct OpeningInbox: Sendable {
     /// `cloudflare/worker.js` of the database's repository. With nil sharing works only with a GitHub account.
-    private static let published: String? = "https://inbox.nuvio-openings.workers.dev"
+    private static let published: String? = nil // 2.4.1 T6: the release has the inbox's address here; nil: never asked, never sent
 
     static var site: URL? { OpeningDatabase.address("nuvio.openings.inbox", published: published) }
 

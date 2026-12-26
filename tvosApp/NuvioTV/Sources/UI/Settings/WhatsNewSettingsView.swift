@@ -5,7 +5,8 @@ enum WhatsNewSettings {
     static let currentVersion = "3.6.1"
 
     static func isDismissed(defaults: UserDefaults = .standard) -> Bool {
-        defaults.string(forKey: dismissedVersionKey) == currentVersion
+        // 2.4.1 T6: hidden with nothing stored; shown in the release.
+        (defaults.string(forKey: dismissedVersionKey) ?? currentVersion) == currentVersion
     }
 
     static func dismiss(defaults: UserDefaults = .standard) {
@@ -44,8 +45,8 @@ struct WhatsNewSettingsView: View {
     @AppStorage(NuvioSeason.key, store: .standard) private var seasonalEffects = NuvioSeason.defaultEnabled
     @AppStorage(NuvioBranding.appIconKey, store: .standard) private var appIcon = NuvioAppIcon.classic.rawValue
 
-    @AppStorage(SettingsKey.openingBySound) private var openingBySound = true
-    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = true
+    @AppStorage(SettingsKey.openingBySound) private var openingBySound = false // 2.4.1 T6: was true in the release
+    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = false // 2.4.1 T6: was true in the release
     @AppStorage(SettingsKey.useDesktopSettingsLayout) private var useDesktopSettingsLayout = false
     @AppStorage(SettingsKey.nativeIPTVEnabled) private var nativeIPTVEnabled = false
     @AppStorage(SettingsKey.essentialModeEnabled) private var essentialModeEnabled = false

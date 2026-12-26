@@ -38,9 +38,9 @@ enum MALSettings {
     /// Each anime episode's MAL score (1–5) on episode cards. Works with MyAnimeList off too.
     static var showsEpisodeRatings: Bool { followingMAL(SettingsKey.malEpisodeRatings) }
 
-    /// Show a Filler badge on anime filler episodes in Details and the player. On by default.
+    /// Show a Filler badge on anime filler episodes in Details and the player. Off by default (2.4.1 T6: on in the release).
     static func showsFillerTags(in store: UserDefaults = ProfileSettings.current) -> Bool {
-        bool(SettingsKey.animeFillerTags, default: true, in: store)
+        bool(SettingsKey.animeFillerTags, default: false, in: store)
     }
 
     static var showsFillerTags: Bool { showsFillerTags(in: ProfileSettings.current) }
@@ -52,9 +52,9 @@ enum MALSettings {
 
     static var skipsFillerEpisodes: Bool { skipsFillerEpisodes(in: ProfileSettings.current) }
 
-    /// Show a Recap badge on anime recap episodes in Details and the player. On by default.
+    /// Show a Recap badge on anime recap episodes in Details and the player. Off by default (2.4.1 T6: on in the release).
     static func showsRecapTags(in store: UserDefaults = ProfileSettings.current) -> Bool {
-        bool(SettingsKey.animeRecapTags, default: true, in: store)
+        bool(SettingsKey.animeRecapTags, default: false, in: store)
     }
 
     static var showsRecapTags: Bool { showsRecapTags(in: ProfileSettings.current) }

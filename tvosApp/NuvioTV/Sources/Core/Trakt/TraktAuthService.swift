@@ -63,6 +63,27 @@ final class TraktKeychainStorage {
         writeString(value, accountType: "redirectURI", profileScope: profileScope)
     }
 
+    /// Whether the Keychain has confirmed that `profileScope` has no client ID,
+    /// secret or redirect URI. A failed read is not a confirmation.
+    func appCredentialsAreMissing(for profileScope: String) -> Bool {
+        Self.lock.withLock {
+            ["clientID", "clientSecret", "redirectURI"].allSatisfy { accountType in
+                let cacheKey = "\(accountType):\(profileScope)"
+                if let cached = Self.stringCache[cacheKey], !cached.isEmpty { return false }
+                if Self.missingStrings.contains(cacheKey) { return true }
+                switch keychain.read(service: Self.service, account: "\(accountType).\(profileScope)") {
+                case .missing:
+                    Self.missingStrings.insert(cacheKey)
+                    return true
+                case .value(let value):
+                    return value.isEmpty
+                case .failed:
+                    return false
+                }
+            }
+        }
+    }
+
     func session(for profileScope: String) -> TraktStoredSession? {
         Self.lock.withLock {
             if let cached = Self.sessionCache[profileScope] { return cached }

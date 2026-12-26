@@ -252,7 +252,7 @@ struct StreamListStyle: Equatable {
             hideTitle: bool(SettingsKey.streamListHideTitle, false),
             hideDescription: bool(SettingsKey.streamListHideDescription, false),
             symbolIcons: bool(SettingsKey.streamListSymbolIcons, false),
-            showFilterCounts: bool(SettingsKey.streamListFilterCounts, true),
+            showFilterCounts: bool(SettingsKey.streamListFilterCounts, false), // 2.4.1 T6: was true in the release
             titleSize: string(SettingsKey.streamListTitleSize),
             titleWeight: string(SettingsKey.streamListTitleWeight),
             detailSize: string(SettingsKey.streamListDetailSize),

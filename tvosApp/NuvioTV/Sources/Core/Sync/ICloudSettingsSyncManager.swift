@@ -18,6 +18,11 @@ final class ICloudSettingsSyncManager: ObservableObject {
 
     static let maxCatalogOrderPayloadBytes = 16 * 1024
 
+    /// Whether the Home row order travels through iCloud Settings Sync. Off: the order
+    /// belongs to this Apple TV, so it is neither sent nor taken from iCloud, and an order
+    /// another Apple TV left there never replaces the local one.
+    static let syncsHomeCatalogOrder = false // the release sends and takes it
+
     private static let profileSettingsPrefix = "nuvio.icloud.profile.settings."
     private static let globalSettingsKey = "nuvio.icloud.global.settings"
     private static let cloudTimestampKey = "nuvio.icloud.lastModified"
@@ -329,7 +334,7 @@ final class ICloudSettingsSyncManager: ObservableObject {
                 }
             }
         }
-        if let orderData = HomeCatalogPayloadStore.data(
+        if Self.syncsHomeCatalogOrder, let orderData = HomeCatalogPayloadStore.data(
             forKey: SettingsKey.homeCatalogOrder,
             in: defaults,
             profileID: profileID
@@ -365,7 +370,8 @@ final class ICloudSettingsSyncManager: ObservableObject {
             }
         }
 
-        if let orderData = safePayload[SettingsKey.homeCatalogOrder] as? Data,
+        if Self.syncsHomeCatalogOrder,
+           let orderData = safePayload[SettingsKey.homeCatalogOrder] as? Data,
            orderData.count <= Self.maxCatalogOrderPayloadBytes,
            (try? JSONDecoder().decode([String].self, from: orderData)) != nil {
             let currentOrderData = HomeCatalogPayloadStore.data(

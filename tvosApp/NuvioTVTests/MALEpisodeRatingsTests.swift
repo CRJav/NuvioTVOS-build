@@ -138,18 +138,18 @@ final class MALEpisodeRatingsTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertTrue(MALSettings.showsFillerTags(in: defaults))
+        XCTAssertFalse(MALSettings.showsFillerTags(in: defaults))
         XCTAssertFalse(MALSettings.skipsFillerEpisodes(in: defaults))
-        XCTAssertTrue(MALSettings.showsRecapTags(in: defaults))
+        XCTAssertFalse(MALSettings.showsRecapTags(in: defaults))
         XCTAssertFalse(MALSettings.skipsRecapEpisodes(in: defaults))
 
-        defaults.set(false, forKey: SettingsKey.animeFillerTags)
+        defaults.set(true, forKey: SettingsKey.animeFillerTags)
         defaults.set(true, forKey: SettingsKey.animeSkipFillerEpisodes)
-        defaults.set(false, forKey: SettingsKey.animeRecapTags)
+        defaults.set(true, forKey: SettingsKey.animeRecapTags)
         defaults.set(true, forKey: SettingsKey.animeSkipRecapEpisodes)
-        XCTAssertFalse(MALSettings.showsFillerTags(in: defaults))
+        XCTAssertTrue(MALSettings.showsFillerTags(in: defaults))
         XCTAssertTrue(MALSettings.skipsFillerEpisodes(in: defaults))
-        XCTAssertFalse(MALSettings.showsRecapTags(in: defaults))
+        XCTAssertTrue(MALSettings.showsRecapTags(in: defaults))
         XCTAssertTrue(MALSettings.skipsRecapEpisodes(in: defaults))
     }
 

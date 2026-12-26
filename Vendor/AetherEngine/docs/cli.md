@@ -79,6 +79,7 @@ Thirty subcommands plus the bare-URL `serve` alias.
 | [`dualsubs <file>`](#dualsubs) | Render two subtitle tracks at once and print both cue lists. |
 | [`audio <url>`](#audio) | Play through the audio-only pipeline. |
 | [`audiotap <url>`](#audiotap) | Decode the PCM audio tap headless and write a mono 48 kHz WAV. |
+| [`gapless <url1> <url2>`](#gapless) | Measure the join between an audio track and its preloaded successor. |
 | [`bgaudio <url>`](#bgaudio) | Check the software path's background-audio mode (the iOS keepalive). |
 | [`customio <path>`](#customio) | Play a file through a custom `IOReader`, including a live-spool shape. |
 | [`smbtest <smb-url>`](#smbtest) | Read a file off an SMB share (SMB 2.0.2 / 2.1) through the `AetherEngineSMB` reader. |
@@ -1565,6 +1566,20 @@ The dialogue WAV must carry the 440 Hz tone and none of the 220 Hz one.
 | 0 | The tap was decoded and the WAV written. |
 | 1 | An error (load, reader, or routing in `--software` mode). |
 | 3 | `--software` only: no buffers at all, or buffers of digital silence. |
+
+## gapless
+
+Plays the last seconds of one audio track with the next one preloaded, records what reaches the speakers and measures the join (AE#1288). `Scripts/gapless-fixtures.sh` makes the pairs.
+
+**Usage:** `aetherctl gapless [--path auto|software] [--lead S] [--capture S] [--out PATH.wav] <url1> <url2>`, or `aetherctl gapless --analyze <file.wav>`
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--path auto\|software` | The decode path of the session. | `auto` |
+| `--lead S` | Seconds of the first track to play before the join, 1 to 60. A lead past its length plays it from the start. | 3 |
+| `--capture S` | Seconds to record, 1 to 120. | 6 |
+| `--out PATH.wav` | Also write the recording. | off |
+| `--analyze <file.wav>` | Run the same check on a WAV file instead of playing. | off |
 
 ## bgaudio
 

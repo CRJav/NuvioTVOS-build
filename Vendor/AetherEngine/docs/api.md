@@ -1160,6 +1160,7 @@ A rebuild consumes no new stream. Anything a host sets up at the moment it hands
 | `maxSupportedRate` | 2.0 for video, 3.0 audio-only. Query after load; returns 2.0 while idle. Size a speed picker against it. |
 | `audioDelaySeconds`, `setAudioDelay(_:)` | Lip-sync correction. See [Audio delay](#audio-delay). |
 | `volume` | Pass 0.0 to 1.0 (not clamped). A write before a session exists is remembered and applied at load. |
+| `setVODSteadyStateForwardBufferDuration(_:)` | Changes how many seconds AVPlayer keeps buffered during steady playback of the loaded title. Start and seeks keep the target from the load. Does nothing on live, for a value that is not above 0, and when the load set no such target. |
 | `selectTitle(id:)`, `selectTitle(playlist:)`, `selectChapter(id:)` | Disc titles and chapters. See the note below. |
 
 **`play()` during a load.** A `play()` while a `load()` is still running does not reach AVPlayer and does not change `state` (AE#1117). The engine holds it, and only the end of the load acts on it.
@@ -1311,6 +1312,7 @@ Failures:
 | `hasRenderedVideoFrame()` | Asynchronous point read of local presentation evidence. See [First frame](#first-frame). |
 | `$startupProgress` | `StartupProgress?` for a determinate loading bar. See [Startup progress](#startup-progress). |
 | `$isAwaitingDisplaySwitch` | True while a loaded session holds its start for the display: the post-load play gate waits for a mode switch (Match Content, a dynamic-range change) to settle. Cleared when the gate ends and at every `load()` / `stop()` (AE#1000). See the note below. |
+| `$isConfirmedVODPlaylist` | True when a session opened with `LoadOptions.isLive` turned out, on the first playlist fetch, to be a finished HLS playlist and went on as on-demand over `nativeRemoteHLS`. That load returns no `SourceProbe`. Cleared on stop and on every other load. |
 | `softwarePathEscalations`, `SoftwarePathEscalationEvent` | A native session AVPlayer refused, rebuilt on the software path, with the failure it absorbed. See [The engine moves a refused session onto the software path](#the-engine-moves-a-refused-session-onto-the-software-path). |
 
 - **`$isBuffering`.** On the AVPlayer paths, a wait while AVPlayer evaluates its buffering rate (every resume from pause, a frame or two) is not a rebuffer. One that moves on to minimizing stalls is (Sodalite#168).
@@ -1646,6 +1648,7 @@ A settings screen reads `AetherEngine.displayCapabilities` instead of guessing f
 | `currentExternalAudio`, `setExternalAudio(_:)`, `selectExternalAudioTrack(index:)`, `setExternalAudioOffset(_:)` | Read, attach, replace or detach the separate audio source, pick a track in it, and shift it in time. See [A separate audio source](#a-separate-audio-source). |
 | `selectAudioTrack(index:)` | Session-preserving reload, or an in-place switch on a software live session with a ring. `index` is `TrackInfo.id`. See [Switching audio tracks](#switching-audio-tracks). |
 | `audioShaping`, `setAudioShaping(_:)`, `$audioShapingState` | Shape the session's audio before it reaches the output (AE#923). See [Audio shaping](#audio-shaping). |
+| `isAudioShapingRebuildInFlight` | True while the rebuild for an audio-shaping change has the session in `.loading`, so a host can tell it from a new load. |
 | `normalizationGainDB`, `setNormalizationGain(_:)`, `normalizationGainReport` | Per-track loudness gain on audio-only sessions, lift included. See [Track loudness on audio-only sessions](#track-loudness-on-audio-only-sessions). |
 | `makeAudioSampler(reader:)`, `AudioSampler` | Short stretches of the playing audio track from anywhere in the title, without moving playback. See [sound from elsewhere](#sound-from-elsewhere-in-the-title). |
 | `installAudioTap(channels:leadSeconds:)`, `removeAudioTap()`, `audioTapHasDeliverySource`, `AetherEngine.audioTapFormat` | Opt-in decoded PCM, mono Float32 48 kHz with source-PTS stamps, off the render path. `channels` is an `AudioTapChannels`: `.downmix` (default) or `.dialogue` (the centre channel alone). See [the audio tap contract](#the-audio-tap-ends-with-its-session). |
@@ -3585,7 +3588,7 @@ Off by default. The session's own open then passes over a Matroska source's atta
 - **It follows the session's requests.** It uses the session's header store, so a token rotated through `updateRequestHeaders(_:)` reaches it, and it does not start on an origin that has dropped to one request at a time since the load (`[Attachments] skipped: ...`).
 - **Turn this on** for a host that reads `fontAttachments` once at load and cannot follow the publisher. The read then happens at open, as before, and the list is complete when `load()` returns.
 - **The engine reads at open by itself where a second reader is not possible:** live sources, a custom reader without an independent cursor, `sequentialOrigin`, `heldSourceConnection`, and an origin already limited to one request at a time. The log says why with `[Attachments] read at open: <reason>`.
-- **`$attachmentReadState` says when the read is over (AE#1226).** `fontAttachments` publishes nothing for a file without fonts or a read that failed, so a host that holds its ASS lines until the fonts are there ends the hold on this instead:
+- **`$attachmentReadState` (an `AttachmentReadState`) says when the read is over (AE#1226).** `fontAttachments` publishes nothing for a file without fonts or a read that failed, so a host that holds its ASS lines until the fonts are there ends the hold on this instead:
 
   | State | Meaning |
   | --- | --- |

@@ -467,9 +467,9 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         ProfileSettings.current.object(forKey: SettingsKey.showCalendarTab) as? Bool ?? true
     }
 
-    /// Settings → Appearance → Sidebar → Downloads (on unless turned off).
+    /// Settings → Appearance → Sidebar → Downloads (off unless turned on; 2.4.1 T6: on in the release).
     static var isDownloadsShown: Bool {
-        ProfileSettings.current.object(forKey: SettingsKey.showDownloadsTab) as? Bool ?? true
+        ProfileSettings.current.object(forKey: SettingsKey.showDownloadsTab) as? Bool ?? false
     }
 
     /// Settings → Appearance → Sidebar → Watch Party (on unless turned off).
@@ -7372,7 +7372,7 @@ private struct TVMainTabSettings: Equatable {
             bodyColor: defaults.string(forKey: SettingsKey.bodyColor) ?? SettingsBackground.charcoal.rawValue,
             discoverLocation: defaults.string(forKey: SettingsKey.discoverLocation) ?? "Search",
             showCalendarTab: defaults.object(forKey: SettingsKey.showCalendarTab) as? Bool ?? true,
-            showDownloadsTab: defaults.object(forKey: SettingsKey.showDownloadsTab) as? Bool ?? true,
+            showDownloadsTab: defaults.object(forKey: SettingsKey.showDownloadsTab) as? Bool ?? false,
             showSurpriseMeTab: defaults.object(forKey: SettingsKey.showSurpriseMeTab) as? Bool ?? false,
             useTopNavigation: defaults.object(forKey: SettingsKey.useTopNavigation) as? Bool ?? false,
             streamingHomeActive: StreamingHome.isActive(
@@ -7413,7 +7413,7 @@ private struct TVMainTabSettingsObserver: View {
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
     @AppStorage(SettingsKey.discoverLocation) private var discoverLocation = "Search"
     @AppStorage(SettingsKey.showCalendarTab) private var showCalendarTab = true
-    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = true
+    @AppStorage(SettingsKey.showDownloadsTab) private var showDownloadsTab = false // 2.4.1 T6: was true in the release
     @AppStorage(SettingsKey.showSurpriseMeTab) private var showSurpriseMeTab = false
     @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
     @AppStorage(SettingsKey.streamingHome) private var streamingHome = false

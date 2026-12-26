@@ -47,9 +47,9 @@ enum OpeningSound {
     /// Times closer than this are the same.
     static let sameTimes: Double = 2
 
-    /// On unless turned off.
+    /// Off unless turned on (2.4.1 T6: on in the release).
     static func isEnabled(in settings: UserDefaults) -> Bool {
-        settings.object(forKey: SettingsKey.openingBySound) as? Bool ?? true
+        settings.object(forKey: SettingsKey.openingBySound) as? Bool ?? false
     }
 
     /// Whether the rest of the file may be read over a second connection for them. Off unless turned on.

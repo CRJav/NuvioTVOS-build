@@ -318,6 +318,7 @@ final class AtvloadlyServiceTests: XCTestCase {
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AtvloadlyURLProtocolStub.self]
+        defaults.set(true, forKey: ReleaseUpdateService.enabledKey) // 2.4.1 T6: off by default here.
         let updates = ReleaseUpdateService(
             defaults: defaults,
             session: URLSession(configuration: configuration),
