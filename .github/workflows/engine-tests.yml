@@ -21,7 +21,7 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: Vendor/AetherEngine
@@ -40,13 +40,35 @@ jobs:
           git checkout ${{ github.sha }} -- Vendor/AetherEngine/Tests/AetherEngineTests/ProducerMarchCoverageTests.swift
           git status --short | head -20
       - name: Build tests
-        run: swift build --build-tests
+        run: |
+          sw_vers; xcodebuild -version; swift --version
+          swift build --build-tests
       - name: Run tests
         env:
           FILTER: ${{ inputs.filter }}
+          X: ${{ runner.temp }}/xunit
         run: |
+          mkdir -p "$X"
           if [ -n "$FILTER" ]; then
-            swift test --skip-build --filter "$FILTER"
+            swift test --skip-build --filter "$FILTER" --xunit-output "$X/filter.xml"
+          elif [ -f Scripts/test-tiers.py ]; then
+            # The two groups of Scripts/ci-test-tiers.sh, each with its own result file. Both always run.
+            python3 Scripts/test-tiers.py check
+            tier=$(python3 Scripts/test-tiers.py filter); gate=0; integration=0
+            bash Scripts/ci-hang-watchdog.sh 15 swift test --skip-build --skip "$tier" --xunit-output "$X/gate.xml" || gate=$?
+            bash Scripts/ci-hang-watchdog.sh 30 swift test --skip-build --filter "$tier" --experimental-maximum-parallelization-width 4 --xunit-output "$X/integration.xml" || integration=$?
+            echo "gate exit $gate, integration exit $integration"
+            [ "$gate" = 0 ] && [ "$integration" = 0 ]
           else
-            bash Scripts/ci-hang-watchdog.sh 10 swift test --skip-build
+            bash Scripts/ci-hang-watchdog.sh 10 swift test --skip-build --xunit-output "$X/all.xml"
           fi
+      - name: Print every test
+        if: always()
+        env:
+          X: ${{ runner.temp }}/xunit
+        run: |
+          ruby -rrexml/document -e 'Dir[ENV["X"] + "/*.xml"].sort.each { |f|
+            puts "FILE #{File.basename(f)}"
+            REXML::Document.new(File.read(f)).elements.each("//testcase") { |t|
+              r = t.elements["failure"] || t.elements["error"] ? "Failed" : t.elements["skipped"] ? "Skipped" : "Passed"
+              puts "TEST #{r} #{t.attributes["classname"]}/#{t.attributes["name"]}" } }'

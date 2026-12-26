@@ -47,3 +47,10 @@ jobs:
             ruby -rjson -e 'r = JSON.parse(STDIN.read)
               puts "RESULT #{r["result"]} total=#{r["totalTestCount"]} passed=#{r["passedTests"]} failed=#{r["failedTests"]} skipped=#{r["skippedTests"]}"
               (r["testFailures"] || []).each { |f| puts "FAILED #{f["targetName"]} #{f["testIdentifierString"] || f["testName"]}: #{f["failureText"].to_s.gsub("\n", " ")[0, 300]}" }'
+          xcrun xcresulttool get test-results tests --path "$B" --format json |
+            ruby -rjson -e 'walk = lambda { |n|
+                puts "TEST #{n["result"]} #{n["nodeIdentifier"] || n["name"]}" if n["nodeType"] == "Test Case"
+                (n["children"] || []).each(&walk) }
+              r = JSON.parse(STDIN.read)
+              (r["devices"] || []).each { |d| puts "DEVICE #{d["deviceName"]} #{d["osVersion"]} #{d["osBuildNumber"]}" }
+              (r["testNodes"] || []).each(&walk)'
