@@ -673,21 +673,6 @@ enum LiveTVGlassHeldUp {
         // a new press is a new object, so `claim` lets it act once anyway.
         LiveTVGlassUpConsumer.claimedPress = nil
     }
-
-    // DEBUG lock 2.2.1 T22 — shared readout label; remove with the lock line
-    static var debugRefresh: (() -> Void)? // DEBUG lock 2.2.1 T22 — remove in 2.3
-    static var debugPromptUp = false, debugEnabled = false, debugFieldSet = false // DEBUG lock 2.2.1 T22 — remove in 2.3
-    static var debugReclaims = 0 // DEBUG lock 2.2.1 T22 — remove in 2.3
-    static var debugUIFocus = "nil" // DEBUG lock 2.2.1 T22 — remove in 2.3
-
-    // DEBUG lock 2.2.1 T22 — remove in 2.3
-    static var debugText: String {
-        let lines = [
-            "LOCK 2.2.1 debug",
-            "lock en fld ui rc \(debugPromptUp ? 1 : 0) \(debugEnabled ? 1 : 0) \(debugFieldSet ? 1 : 0) \(debugUIFocus) \(debugReclaims)", // DEBUG lock 2.2.1 T22 — remove in 2.3
-        ]
-        return lines.joined(separator: "\n") // DEBUG lock 2.2.1 T22 — remove in 2.3
-    }
 }
 
 /// Marks the focus environment that hosts the guide rows (2.2.1 T10): the boundary's Up fallback and readout read it
@@ -1062,9 +1047,6 @@ final class LiveTVGlassGuideFocusHostingController<Content: View>: UIHostingCont
     private var leftPressRecognizer: UITapGestureRecognizer?
     private var upPressRecognizer: LiveTVGlassGuideUpPressRecognizer?
     private var topRowPressRecognizer: LiveTVGlassTopRowPressRecognizer? // 2.2.2 T2
-    private let debugLabel = UILabel() // DEBUG lock 2.2.1 T22 — remove in 2.3
-    /// One readout refresh is queued at a time (2.2.1 T31).
-    private var debugRefreshPending = false // DEBUG lock 2.2.1 T22 — remove in 2.3
 
     init(
         rootView: Content,
@@ -1124,46 +1106,6 @@ final class LiveTVGlassGuideFocusHostingController<Content: View>: UIHostingCont
         topRowRecognizer.delegate = self
         topRowPressRecognizer = topRowRecognizer
         view.addGestureRecognizer(topRowRecognizer)
-
-        debugLabel.numberOfLines = 0 // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugLabel.font = UIFont.monospacedSystemFont(ofSize: 22, weight: .regular) // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugLabel.textColor = .white // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugLabel.backgroundColor = UIColor.black.withAlphaComponent(0.7) // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugLabel.isUserInteractionEnabled = false // DEBUG lock 2.2.1 T22 — remove in 2.3
-        view.addSubview(debugLabel) // DEBUG lock 2.2.1 T22 — remove in 2.3
-        view.bringSubviewToFront(debugLabel) // DEBUG lock 2.2.1 T22 — remove in 2.3
-        LiveTVGlassHeldUp.debugRefresh = { [weak self] in self?.refreshDebugLabel() } // DEBUG lock 2.2.1 T22 — remove in 2.3
-        refreshDebugLabel() // DEBUG lock 2.2.1 T22 — remove in 2.3
-    }
-
-    // DEBUG lock 2.2.1 T22 — remove in 2.3
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutDebugLabel() // DEBUG lock 2.2.1 T22 — remove in 2.3
-    }
-
-    // DEBUG lock 2.2.1 T22 — remove in 2.3: right edge inset 60 pt, top 150 pt, 600 wide. Frame only: no view-tree
-    // change, as it runs inside viewDidLayoutSubviews (2.2.1 T31).
-    private func layoutDebugLabel() {
-        let width: CGFloat = 600 // DEBUG lock 2.2.1 T22 — remove in 2.3
-        let fitted = debugLabel.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)) // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugLabel.frame = CGRect(x: view.bounds.width - 60 - width, y: 150, width: width, height: fitted.height) // DEBUG lock 2.2.1 T22 — remove in 2.3
-    }
-
-    // DEBUG lock 2.2.1 T22 — remove in 2.3
-    /// Coalesced (2.2.1 T31): callers run inside focus updates, presses and layout, which must not change the view
-    /// tree; one main-queue turn later the text is set, the label laid out and brought front once.
-    private func refreshDebugLabel() {
-        guard !debugRefreshPending else { return } // 2.2.1 T31
-        debugRefreshPending = true // 2.2.1 T31
-        DispatchQueue.main.async { [weak self] in // 2.2.1 T31
-            guard let self else { return } // 2.2.1 T31
-            self.debugRefreshPending = false // 2.2.1 T31
-            self.debugLabel.text = LiveTVGlassHeldUp.debugText // DEBUG lock 2.2.1 T22 — remove in 2.3
-            guard self.isViewLoaded else { return } // 2.2.1 T31
-            self.layoutDebugLabel() // DEBUG lock 2.2.1 T22 — remove in 2.3
-            self.view.bringSubviewToFront(self.debugLabel) // 2.2.1 T31
-        } // 2.2.1 T31
     }
 
     func update(

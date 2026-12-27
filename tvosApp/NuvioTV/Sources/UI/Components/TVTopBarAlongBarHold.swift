@@ -10,9 +10,11 @@ import UIKit
 /// 2.4 T67 (review 12, 2 and 4): they receive a press only while `entryByPress` (Streaming Home on, the glass Live TV
 /// tab shown) and a tab item has focus (was: while held, which one entry clears, so a Menu press back to the bar left
 /// Down and Select dead). Down and Select act at key-down, so a held press enters too. Switch off: never set.
+/// 2.4.1 T21 (build 111, fault 1): when it holds is `TVTopBarHoldRule`, now also for a moment with nothing focused; a claim
+/// asks `holdsBack`, which logs it.
 @MainActor
 enum TVTopBarAlongBarHold {
-    private static var held = false
+    private static var rule = TVTopBarHoldRule()
     private static var observer: NSObjectProtocol?
     static let released = PassthroughSubject<Void, Never>()
     /// Down, Select or a swipe down on the Live TV tab (2.4 T56, T67); the screen claims its entry focus if it has none.
@@ -53,13 +55,46 @@ enum TVTopBarAlongBarHold {
     static func noteSelection() {
         installObserverIfNeeded()
         installRecognizersIfNeeded()
-        held = isInTabBar(focusedItem())
+        rule.noteTabChange(focus: currentFocus())
         // 2.4 review 11 C11-7: in Export Diagnostics, why a tab kept or took the highlight.
-        PlaybackDiagnosticLogStore.shared.append(source: "TopBarHold", message: "selection held=\(held)")
+        PlaybackDiagnosticLogStore.shared.append(source: "TopBarHold", message: "selection held=\(rule.held)")
     }
 
+    /// 2.4.1 T21: also for at most 0.8 s with nothing focused (was: only with focus in the bar).
     static var isHeld: Bool {
-        held && isInTabBar(focusedItem())
+        guard rule.held else { return false }
+        return rule.isHeld(focus: currentFocus(), now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// 2.4.1 T21: asked by a screen that is about to claim focus: true means stand down. One line in Export Diagnostics for
+    /// each claim made or held back, with where the focus was. `once`: for a claim read on every render.
+    static func holdsBack(_ claim: String, once: Bool = false) -> Bool {
+        guard rule.tabChanged else { return false }
+        let focus = currentFocus()
+        let now = ProcessInfo.processInfo.systemUptime
+        let heldBack = rule.isHeld(focus: focus, now: now)
+        if heldBack { rule.noteHeldBack(claim) }
+        if let line = rule.claimLine(claim, heldBack: heldBack, focus: focus, now: now, once: once) {
+            PlaybackDiagnosticLogStore.shared.append(source: "TopBarHold", message: line)
+        }
+        return heldBack
+    }
+
+    /// 2.4.1 T24: Live TV's one more try after its last was held back; true once per tab change.
+    static func takeLateRetry() -> Bool { rule.takeLateRetry() }
+
+    /// 2.4.1 T24: asked by a page that was just left: its claim was held back and the highlight stayed in the bar. Always
+    /// false with Streaming Home off.
+    static func takeEndedVisitHeldBack(_ claim: String) -> Bool { rule.takeEndedVisitHeldBack(claim) }
+
+    /// 2.4.1 T21: Streaming Home is off: nothing is held and no claim is logged.
+    static func forget() {
+        rule = TVTopBarHoldRule()
+    }
+
+    private static func currentFocus() -> TVTopBarHoldRule.Focus {
+        guard let item = focusedItem() else { return .none }
+        return isInTabBar(item) ? .bar : .elsewhere
     }
 
     /// queue nil: runs synchronously on the posting main thread, so the release lands before the next render.
@@ -75,8 +110,8 @@ enum TVTopBarAlongBarHold {
                 if isInTabBar(next), !isInTabBar(previous) { enteredBarAt = ProcessInfo.processInfo.systemUptime }
                 // 2.4 T67: Live TV shown at launch, before the window was key.
                 if entryByPress, entryTarget == nil { installRecognizersIfNeeded() }
-                guard held, next != nil, !isInTabBar(next) else { return }
-                held = false
+                guard rule.held, next != nil, !isInTabBar(next) else { return }
+                rule.release()
                 PlaybackDiagnosticLogStore.shared.append(source: "TopBarHold", message: "released")
                 released.send(())
             }

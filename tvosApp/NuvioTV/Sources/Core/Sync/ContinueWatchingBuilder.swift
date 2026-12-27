@@ -7,6 +7,39 @@ private func cwLog(_ message: @autoclosure () -> String) {
     #endif
 }
 
+/// Titles of films and series that come from a TV provider (`iptv-vod:` ids).
+///
+/// Only the provider's list knows them, and that list is in memory only. Until
+/// it is loaded, a metadata lookup can offer nothing but a title invented from
+/// the end of the id: a number.
+enum ContinueWatchingProviderTitles {
+    /// The loaded list does not hold this provider id, so a lookup would invent its title.
+    static func isUnlisted(_ id: String) -> Bool {
+        IPTVVODItem.isPortalVODContentID(id) && listedTitle(forId: id) == nil
+    }
+
+    /// `name` is only the invented title of this provider id, not the list's own.
+    static func isInvented(id: String, name: String) -> Bool {
+        IPTVVODItem.isPortalVODContentID(id)
+            && name == CinemetaCatalogRepository.fallbackTitle(forId: id)
+            && listedTitle(forId: id) != name
+    }
+
+    /// The row holds an invented title and the loaded list has another one. A
+    /// series whose real title is its number is never one of these.
+    static func needsRepair(_ meta: NuvioMeta) -> Bool {
+        listedTitle(forId: meta.id) != nil && isInvented(id: meta.id, name: meta.name)
+    }
+
+    private static func listedTitle(forId id: String) -> String? {
+        guard IPTVVODItem.isPortalVODContentID(id),
+              let name = IPTVVODLibraryIndex.shared.item(forContentID: id)?.name
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        return name
+    }
+}
+
 /// Builds the Continue Watching row from the raw `WatchProgressLedger`.
 ///
 /// Metadata resolution lives here rather than in the sync pull, and it is
@@ -40,6 +73,7 @@ enum ContinueWatchingBuilder {
     private static var rebuildTask: Task<Void, Never>?
     private static var generation: UInt = 0
     private static var attemptedArtworkRepairKeys: Set<String> = []
+    private static var titleRepairAskedFor: (profileId: String, listRevision: Int)?
 
     static func needsArtwork(_ meta: NuvioMeta?) -> Bool {
         guard let meta else { return false }
@@ -249,7 +283,41 @@ enum ContinueWatchingBuilder {
         rebuildTask?.cancel()
         rebuildTask = nil
         generation &+= 1
+        titleRepairAskedFor = nil
         lock.unlock()
+    }
+
+    /// True once per profile and list revision: a card the rebuild cannot repair (a kept Up Next card whose episodes
+    /// do not load) would otherwise ask again at every return to Home.
+    static func shouldAskForTitleRepair(profileId: String, listRevision: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let asked = titleRepairAskedFor, asked.profileId == profileId, asked.listRevision == listRevision {
+            return false
+        }
+        titleRepairAskedFor = (profileId, listRevision)
+        return true
+    }
+
+    /// Asks for one rebuild if a card still shows an invented provider title that
+    /// the loaded list can replace, once per state of that list. Does nothing otherwise.
+    static func repairProviderTitlesIfNeeded(reason: String) {
+        let requested = currentGen()
+        Task.detached(priority: .utility) {
+            // A rebuild asked for since then sees the same list and repairs the row itself.
+            guard await hasRepairableProviderTitles(), isCurrentGeneration(requested) else { return }
+            let profileId = WatchProgressLedger.activeProfileId ?? ""
+            let listRevision = IPTVVODLibraryIndex.shared.revision(for: profileId)
+            guard shouldAskForTitleRepair(profileId: profileId, listRevision: listRevision) else { return }
+            scheduleRebuild(reason: reason)
+        }
+    }
+
+    static func hasRepairableProviderTitles() async -> Bool {
+        let paged = await MainActor.run { memoryOnlyPagedItems }
+        return (ContinueWatchingStore.items() + paged).contains {
+            ContinueWatchingProviderTitles.needsRepair($0.meta)
+        }
     }
 
     static func rebuild(reason: String) async {
@@ -279,6 +347,7 @@ enum ContinueWatchingBuilder {
         // playback save that lands while it is in flight cannot be overwritten
         // by this older derived row.
         let ledgerSnapshot = WatchProgressLedger.records()
+        let providerListRevision = IPTVVODLibraryIndex.shared.revision(for: profileId ?? "")
 
         let candidates = WatchProgressLedger.continueWatchingCandidates()
         let seeds = ContinueWatchingFeatureFlags.nextUpCardsEnabled
@@ -309,8 +378,12 @@ enum ContinueWatchingBuilder {
         let existingItems = ContinueWatchingStore.items()
         cwLog("[ContinueWatchingBuilder] rebuild: plan count=\(currentPlan.count)")
 
+        // A provider list that arrived since the last build changes neither the
+        // plan nor the rows, so a row it can repair has to lift the skip itself.
+        let hasRepairableTitles = await hasRepairableProviderTitles()
         let isUnchanged = await MainActor.run {
-            materializedProfileId == profileId
+            !hasRepairableTitles
+                && materializedProfileId == profileId
                 && currentPlan == plan
                 && !materialized.isEmpty
                 && existingItems == persistedFirstPageItems
@@ -366,6 +439,10 @@ enum ContinueWatchingBuilder {
             ContinueWatchingStore.replaceAll(page.items)
             persistedFirstPageItems = ContinueWatchingStore.items()
             persistedFirstPageIDs = Set(persistedFirstPageItems.map(\.meta.id))
+        }
+        // The list's own notice came while this pass had not stored its rows yet.
+        if IPTVVODLibraryIndex.shared.revision(for: profileId ?? "") != providerListRevision {
+            repairProviderTitlesIfNeeded(reason: "provider list arrived while building")
         }
 
         TVHomeDebugTrace.log(
@@ -542,6 +619,9 @@ enum ContinueWatchingBuilder {
             let record = entry.record
             guard !requested.contains(record.contentId) else { continue }
             let cached = metaById[record.contentId]
+            // Without the provider's list a lookup could only invent a title: the stored row stays.
+            if cached != nil, ContinueWatchingProviderTitles.isUnlisted(record.contentId) { continue }
+            let needsTitle = cached.map(ContinueWatchingProviderTitles.needsRepair) ?? false
             // A seed needs a real episode guide to find the next episode, so a
             // cached entry without videos still has to be refetched. An entry
             // without a poster (e.g. a Cloud or unscraped Library file) also
@@ -550,7 +630,7 @@ enum ContinueWatchingBuilder {
             let needsArtwork = !CinemetaCatalogRepository.isLiveContentType(record.contentType)
                 && Self.needsArtwork(cached)
                 && !Self.hasAttemptedArtworkRepair(for: record.contentId, profileId: profileId)
-            let hasUsableCache = cached != nil && (!needsVideos || cached?.videos?.isEmpty == false) && !needsArtwork
+            let hasUsableCache = cached != nil && (!needsVideos || cached?.videos?.isEmpty == false) && !needsArtwork && !needsTitle
             guard !hasUsableCache else { continue }
             requested.insert(record.contentId)
             needsFetch.append((record.contentId, record.contentType, needsVideos, cached))
@@ -572,7 +652,11 @@ enum ContinueWatchingBuilder {
         }
         // Merge only successful lookups; an existing Continue Watching row
         // remains a metadata fallback when a refresh fails.
-        metaById.merge(fetched) { _, new in new }
+        // The list can go away during a lookup (a source switched off); what came back is then invented.
+        let usable = fetched.filter { id, _ in
+            metaById[id] == nil || !ContinueWatchingProviderTitles.isUnlisted(id)
+        }
+        metaById.merge(usable) { _, new in new }
 
         struct ItemSpec {
             let entry: PlanEntry
@@ -960,6 +1044,11 @@ enum ContinueWatchingBuilder {
                 || NuvioMeta.canonicalImdbID(from: id) != nil
                 || id.lowercased().hasPrefix("tmdb:")
                 || SubtitleLookupResolver.isSyntheticPlaybackID(id)
+            // A title search for an invented number finds some other film. The number stays as it is,
+            // so the provider's list can still repair the row.
+            if ContinueWatchingProviderTitles.isInvented(id: id, name: localized.name) {
+                return MetadataLookupResult(meta: localized, failureReason: nil, wasCancelled: false)
+            }
             if !needsArtwork(localized) || CinemetaCatalogRepository.isLiveContentType(type) || !shouldTryFallback {
                 return MetadataLookupResult(meta: localized, failureReason: nil, wasCancelled: false)
             }

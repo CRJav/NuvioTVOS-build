@@ -4730,7 +4730,11 @@ enum ContinueWatchingStore {
         guard current.contains(where: needsEpisodeGuideRefresh) else { return }
 
         let repository = CinemetaCatalogRepository()
-        let indices = current.indices.filter { needsEpisodeGuideRefresh(current[$0]) }
+        // Without the provider's list a lookup could only invent a title: such a row stays as it is.
+        let indices = current.indices.filter {
+            needsEpisodeGuideRefresh(current[$0])
+                && !ContinueWatchingProviderTitles.isUnlisted(current[$0].meta.id)
+        }
         guard !indices.isEmpty else { return }
 
         // Resolve missing episode guides concurrently. A row with a big series
@@ -4762,6 +4766,10 @@ enum ContinueWatchingStore {
                         id: entry.item.meta.id,
                         type: entry.item.meta.type
                     ) else {
+                        return (entry.index, nil)
+                    }
+                    // The list can go away during the lookup (a source switched off).
+                    guard !ContinueWatchingProviderTitles.isUnlisted(entry.item.meta.id) else {
                         return (entry.index, nil)
                     }
                     let latest = await TmdbDetailsService.localizedMetadata(for: raw)
@@ -4803,6 +4811,13 @@ enum ContinueWatchingStore {
         var refreshedItems = current
         for (index, item) in refreshedByIndex {
             refreshedItems[index] = item
+        }
+        // A rebuild may have repaired a provider title while these lookups ran;
+        // the copy read at the start must not put the number back.
+        let repaired = Dictionary(items().map { ($0.meta.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for index in refreshedItems.indices
+        where ContinueWatchingProviderTitles.needsRepair(refreshedItems[index].meta) {
+            refreshedItems[index] = repaired[refreshedItems[index].meta.id] ?? refreshedItems[index]
         }
         persist(refreshedItems)
         TVHomeDebugTrace.log(
@@ -5197,7 +5212,8 @@ enum ContinueWatchingStore {
                     old.season == new.season &&
                     old.episode == new.episode &&
                     abs(old.position - new.position) < 1.0 &&
-                    old.isUpNext == new.isUpNext
+                    old.isUpNext == new.isUpNext &&
+                    hasSameTitleAndPicture(old, new)
                 }
             } else {
                 isUnchanged = false
@@ -5209,6 +5225,18 @@ enum ContinueWatchingStore {
             }
             return true
         }
+    }
+
+    /// What a card shows besides its progress. A repaired title has to be announced
+    /// too, or Home keeps drawing the old card until it reads the row again.
+    private static func hasSameTitleAndPicture(_ old: ContinueWatchingItem, _ new: ContinueWatchingItem) -> Bool {
+        old.meta.name == new.meta.name
+            && old.meta.posterUrl == new.meta.posterUrl
+            && old.meta.backgroundUrl == new.meta.backgroundUrl
+            && old.meta.landscapePosterUrl == new.meta.landscapePosterUrl
+            && old.meta.logoUrl == new.meta.logoUrl
+            && old.episodeDisplayTitle == new.episodeDisplayTitle
+            && old.episodeArtworkURL == new.episodeArtworkURL
     }
 
     /// Mirrors Nuvio Sync's local Continue Watching list into the App Group.

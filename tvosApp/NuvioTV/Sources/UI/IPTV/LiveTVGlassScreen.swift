@@ -24,8 +24,6 @@ struct LiveTVGlassScreen: View {
     /// The tab's isEnabled (tvOS 27.2 sidebar, NuvioTVApp.swift:6251-6258), forwarded into the guide's hosting
     /// controller, which the environment does not cross (2.2 T10).
     @Environment(\.isEnabled) private var inheritedEnabled
-    /// The root's reminder-prompt lock flag, read only for the debug readout (2.2.1 T22). // DEBUG lock 2.2.1 T22 — remove in 2.3
-    @Environment(\.liveTVGlassReminderPromptUp) private var debugPromptUp // DEBUG lock 2.2.1 T22 — remove in 2.3
 
     @StateObject private var model: LiveTVGlassModel
     @StateObject private var preview = LiveTVGlassPreview()
@@ -190,7 +188,6 @@ struct LiveTVGlassScreen: View {
                 syncActive()
                 if isActive { beginVisit() }
                 syncPreview()
-                debugSyncLockReadout() // DEBUG lock 2.2.1 T22 — remove in 2.3
                 syncMultiviewChannelSource()
                 // 2.4 T7: the saved recording auto-delete rule, at most every 6 h (Android `LiveTvScreen.kt:222`).
                 let nowEpochMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
@@ -226,10 +223,8 @@ struct LiveTVGlassScreen: View {
             // The lock (reminder prompt, overlays: NuvioTVApp shouldDisableHomeContent) lifting re-enables the
             // tab; focus dropped meanwhile is claimed again (2.2.1 T22).
             .onChange(of: inheritedEnabled) { _, enabled in
-                debugSyncLockReadout() // DEBUG lock 2.2.1 T22 — remove in 2.3
                 if enabled { scheduleFocusReclaim() } else { cancelLanding() }
             }
-            .onChange(of: debugPromptUp) { _, _ in debugSyncLockReadout() } // DEBUG lock 2.2.1 T22 — remove in 2.3
             .onDisappear {
                 cancelLanding()
                 streamProbe.stop()
@@ -326,8 +321,7 @@ struct LiveTVGlassScreen: View {
             .onChange(of: currentFolderLabel, initial: true) { _, label in
                 if let label { lastFolderLabel = label }
             }
-            .onChange(of: focusedField) { old, field in
-                if (old == nil) != (field == nil) { debugSyncLockReadout() } // DEBUG lock 2.2.1 T22 — remove in 2.3
+            .onChange(of: focusedField) { _, field in
                 switch field {
                 case .channel(let id)?, .options(let id)?:
                     focusedChannelID = id
@@ -1483,7 +1477,7 @@ struct LiveTVGlassScreen: View {
             .focused($focusedField, equals: .addProvider)
             .onAppear {
                 // 2.4 T51: not while held in the top bar (`claimEntryFocusAfterTopBar` claims on release).
-                guard !TVTopBarAlongBarHold.isHeld else { return }
+                guard !TVTopBarAlongBarHold.holdsBack("liveAddProvider") else { return }
                 DispatchQueue.main.async { focusedField = .addProvider }
             }
         }
@@ -2232,8 +2226,9 @@ struct LiveTVGlassScreen: View {
     private func focusTopControlIfNoGuide() {
         // With a menu or lock dialog open, closing it picks the focus (`closeChannelMenu`, `closeListMenu`).
         // 2.4 T51: a tab reached along the top bar keeps the highlight there (`claimEntryFocusAfterTopBar`).
-        guard !TVTopBarAlongBarHold.isHeld else { return }
+        // 2.4.1 T21: asked last, so its log line stands for a real claim.
         guard panel == .none, !menuOrLockOpen, hasProvider, model.channels.isEmpty else { return }
+        guard !TVTopBarAlongBarHold.holdsBack("liveTopControl") else { return }
         let target = topControlField
         DispatchQueue.main.async { focusedField = target }
         // 2.4 T78: rows that vanished under the focus; a first claim of a visit stays a single one.
@@ -2261,8 +2256,8 @@ struct LiveTVGlassScreen: View {
     /// the first guide of a visit the viewer did not choose; else the first row.
     private func enterGuide() {
         // 2.4 T51: held in the top bar, before `enteredGuideKey`/`restoreChannelID`, so both stay for the entry.
-        guard !TVTopBarAlongBarHold.isHeld else { return }
         guard model.selection != nil, let first = model.channels.first else { return }
+        guard !TVTopBarAlongBarHold.holdsBack("liveGuide") else { return }
         enteredGuideKey = guideEntryKey
         guideEntryWaits = false
         guideCursor = LiveTVGlassGuideCursor.atNow(Date())
@@ -2402,18 +2397,26 @@ struct LiveTVGlassScreen: View {
     private func scheduleFocusReclaim() {
         DispatchQueue.main.async { reclaimFocusIfLost() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { reclaimFocusIfLost() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { reclaimFocusIfLost() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { reclaimFocusIfLost(isLastTry: true) }
     }
 
     /// A focus claim made while the screen was disabled under the reminder prompt or at alpha 0 under the player
     /// is dropped and never retried, leaving no focused item in the sidebar shell (2.2.1 T22). With nothing
     /// focused anywhere, focus the remembered row, else the top control, else Add provider.
-    private func reclaimFocusIfLost() {
+    /// 2.4.1 T21 (build 111, fault 1): not while the top bar holds the highlight. With nothing focused that is 0.8 s at
+    /// most, so of `scheduleFocusReclaim`'s tries the one at 1.0 s can still rescue a highlight that did not come back.
+    /// Highlight lost only after the first try: the hold's time starts later and the last try is held back too, so one
+    /// more follows when that time is over, once per tab change (code review 2, N1).
+    private func reclaimFocusIfLost(isLastTry: Bool = false) {
         let uiFocused = Self.keyWindowFocusedItem()
-        LiveTVGlassHeldUp.debugUIFocus = uiFocused.map { String(describing: type(of: $0)) } ?? "nil" // DEBUG lock 2.2.1 T22 — remove in 2.3
-        debugSyncLockReadout() // DEBUG lock 2.2.1 T22 — remove in 2.3
         guard isActive, scenePhase == .active, inheritedEnabled, panel == .none, !menuOrLockOpen,
               focusedField == nil, uiFocused == nil else { return }
+        guard !TVTopBarAlongBarHold.holdsBack("liveReclaim") else {
+            if isLastTry, TVTopBarAlongBarHold.takeLateRetry() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + TVTopBarHoldRule.lateRetryDelay) { reclaimFocusIfLost() }
+            }
+            return
+        }
         if let id = focusedChannelID, model.channels.contains(where: { $0.id == id }) {
             focusedField = .channel(id)
         } else if hasProvider {
@@ -2421,8 +2424,6 @@ struct LiveTVGlassScreen: View {
         } else {
             focusedField = .addProvider
         }
-        LiveTVGlassHeldUp.debugReclaims += 1 // DEBUG lock 2.2.1 T22 — remove in 2.3
-        LiveTVGlassHeldUp.debugRefresh?() // DEBUG lock 2.2.1 T22 — remove in 2.3
     }
 
     /// The key window's UIKit focused item (as LiveTVGlassReminders.swift updateModalUp walks to the key window).
@@ -2436,14 +2437,6 @@ struct LiveTVGlassScreen: View {
             .compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows)
             .first(where: \.isKeyWindow)
-    }
-
-    // DEBUG lock 2.2.1 T22 — remove in 2.3
-    private func debugSyncLockReadout() {
-        LiveTVGlassHeldUp.debugPromptUp = debugPromptUp // DEBUG lock 2.2.1 T22 — remove in 2.3
-        LiveTVGlassHeldUp.debugEnabled = inheritedEnabled // DEBUG lock 2.2.1 T22 — remove in 2.3
-        LiveTVGlassHeldUp.debugFieldSet = focusedField != nil // DEBUG lock 2.2.1 T22 — remove in 2.3
-        LiveTVGlassHeldUp.debugRefresh?() // DEBUG lock 2.2.1 T22 — remove in 2.3
     }
 }
 

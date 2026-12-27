@@ -222,7 +222,7 @@ struct CollectionFolderBrowseView: View {
         DispatchQueue.main.async {
             // 2.4 T54 (review 11 C11-8): a browsing tab reached along the Streaming Home top bar keeps the
             // highlight in the bar; Down or Select enters (always false with the switch off).
-            guard isLoading, !TVTopBarAlongBarHold.isHeld else { return }
+            guard isLoading, !TVTopBarAlongBarHold.holdsBack("browseLoading") else { return }
             isLoadingFocusActive = true
         }
     }
@@ -373,7 +373,7 @@ struct CollectionFolderBrowseView: View {
                 if !didPublishFirstContent && !combinedItems.isEmpty {
                     didPublishFirstContent = true
                     isLoading = false
-                    if focusedItemID == nil, !TVTopBarAlongBarHold.isHeld {
+                    if focusedItemID == nil, !TVTopBarAlongBarHold.holdsBack("browseFirstPage") {
                         focusedItemID = firstFocusID
                     }
                 }
@@ -414,7 +414,7 @@ struct CollectionFolderBrowseView: View {
         isLoading = false
 
         // Re-arm focus once the catalog has been inserted into the view hierarchy
-        if focusedItemID == nil, !TVTopBarAlongBarHold.isHeld {
+        if focusedItemID == nil, !TVTopBarAlongBarHold.holdsBack("browseLoaded") {
             await Task.yield()
             focusedItemID = firstFocusID
         }

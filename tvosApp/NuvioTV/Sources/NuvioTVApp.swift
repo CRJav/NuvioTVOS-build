@@ -4529,8 +4529,6 @@ struct ContentView: View {
         ZStack {
             mainTabView
                 .disabled(shouldDisableHomeContent)
-                // 2.2.1 T22: the glass screen's readout shows the lock flag // DEBUG lock 2.2.1 T22 — remove in 2.3
-                .environment(\.liveTVGlassReminderPromptUp, liveTVReminderPromptUp) // DEBUG lock 2.2.1 T22 — remove in 2.3
                 // `.disabled` stops the tab *content* from taking focus, but the
                 // sidebar/tab bar itself can still attract the focus engine while
                 // an overlay is settling; focus landing there un-highlights the
@@ -7684,9 +7682,12 @@ private struct TVMainTabView: View {
             initial: true
         ) { _, on in
             TVTopBarAlongBarHold.setEntryByPress(on)
+            // 2.4.1 T21: also at the first render, for a profile with Streaming Home off.
+            if !tabSettings.streamingHomeActive { TVTopBarAlongBarHold.forget() }
         }
         // Streaming Home off (flip, Layout change, profile sync): Shows/Movies leave the bar.
         .onChange(of: tabSettings.streamingHomeActive) { _, active in
+            if !active { TVTopBarAlongBarHold.forget() } // 2.4.1 T21
             if !active, selectedTab == .shows || selectedTab == .movies { selectedTab = .home }
         }
         // Settings → Appearance → Sidebar → Press Back Twice to Exit. Not
@@ -11176,6 +11177,7 @@ struct TVHomeView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: IPTVVODLibraryIndex.changedNotification).receive(on: RunLoop.main)) { _ in
             guard isActive && !isFullScreenOverlayPresented else { return }
+            requestProviderTitleRepair(reason: "provider list arrived")
             Task { await loadIPTVVODSections(triggerSync: false) }
         }
         .task(id: "\(contentIdentity.profileId):\(nativeIPTVEnabled):\(showLiveTVHomeRow):iptvLiveHome") {
@@ -11239,6 +11241,7 @@ struct TVHomeView: View {
             if collectionHome == nil, sectionFilter == nil {
                 store.refreshPlexCollectionSections()
                 if isActive {
+                    requestProviderTitleRepair(reason: "home appeared")
                     PlexSessionManager.shared.syncDueCollections()
                 }
             }
@@ -11748,11 +11751,17 @@ struct TVHomeView: View {
                         refreshWatchedTitles()
                     }
                 }
+                requestProviderTitleRepair(reason: "back on home")
             }
         }
         .onChange(of: isActive) { oldVal, active in
             if !active {
                 hasReceivedNativeHomeFocusSinceLaunch = true
+            }
+            // 2.4.1 T24 (code review 2, question 1): the first visit ended with the claim held back and the highlight in
+            // the bar. It counts as made, else every later visit asks again and could take the highlight.
+            if oldVal && !active && TVTopBarAlongBarHold.takeEndedVisitHeldBack("homeCard") {
+                didRequestInitialCardFocus = true
             }
             if !oldVal && active && !isFullScreenOverlayPresented {
                 handleMainHomePublication()
@@ -11762,6 +11771,7 @@ struct TVHomeView: View {
                 }
             }
             if active, collectionHome == nil, sectionFilter == nil { AIHomeCatalogStore.shared.refreshIfNeeded() }
+            if !oldVal && active { requestProviderTitleRepair(reason: "back on home") }
         }
         .onChange(of: homeLayout) { oldLayout, newLayout in
             focusWork.rowTops.removeAll()
@@ -14204,9 +14214,14 @@ struct TVHomeView: View {
     /// the card the user left on (persisted in the store), so focus lands back
     /// exactly where it was — the same behaviour as coming out of the menu.
     private var initialFocusCardKey: String? {
-        guard isActive, !didRequestInitialCardFocus, !store.pendingHeroFocusAfterLayoutSwitch else { return nil }
+        guard let key = wantedInitialFocusCardKey else { return nil }
         // 2.4 T51: a tab reached along the top bar keeps the highlight there; Down or Select enters.
-        if TVTopBarAlongBarHold.isHeld { return nil }
+        // 2.4.1 T21: asked last, so its log line stands for a real claim; `once`, as this is read on every render.
+        return TVTopBarAlongBarHold.holdsBack("homeCard", once: true) ? nil : key
+    }
+
+    private var wantedInitialFocusCardKey: String? {
+        guard isActive, !didRequestInitialCardFocus, !store.pendingHeroFocusAfterLayoutSwitch else { return nil }
         // Streaming Home card (R12): the card's Play takes start focus, not row 0.
         if showsStreamingHomeCard && collectionHome == nil && StreamingHomeCard.startFocusPending {
             return nil
@@ -15373,7 +15388,7 @@ struct TVHomeView: View {
             && !isProfileFocusPending
             && !isFullScreenOverlayPresented
             // 2.4 review 11 C11-2: both claim paths (launch, profile change) stand down while the bar holds.
-            && !TVTopBarAlongBarHold.isHeld
+            && !TVTopBarAlongBarHold.holdsBack("homePlay", once: true)
     }
 
     /// Streaming Home card (R12): Play takes start focus once per launch or profile load, and only
@@ -17588,6 +17603,13 @@ struct TVHomeView: View {
             refreshContinueWatching()
             TVHomeDebugTrace.log("cw.approach loadNextPage end count=\(continueWatching.count)")
         }
+    }
+
+    /// The provider list is in memory only, so a card stored without it carries a number for a title.
+    private func requestProviderTitleRepair(reason: String) {
+        // Section filter (1.2 T4): a filtered instance never loads or writes the store.
+        guard collectionHome == nil, sectionFilter == nil, !usesRemoteProgress else { return }
+        ContinueWatchingBuilder.repairProviderTitlesIfNeeded(reason: reason)
     }
 
     private func scheduleContinueWatchingRefresh() {
