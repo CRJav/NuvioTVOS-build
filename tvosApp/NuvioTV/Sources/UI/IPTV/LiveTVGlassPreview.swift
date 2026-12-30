@@ -329,18 +329,25 @@ enum LiveTVGlassStreamSettle {
         generation gen: UInt64
     ) {
         PlaybackDiagnosticsSnapshotStore.shared.setActiveTransportPreference(model.transportPreference(for: sourceID).rawValue)
-        let controller = self.controller ?? IPTVInlineAetherPreviewController()
-        guard let controller else {
+        guard let controller = openController() else {
             errorMessage = Self.unavailableText
             return
         }
-        self.controller = controller
         LiveTVGlassEdgeTrace.shared.follow(controller.engine) // 2.4 T109: trace only
         // 2.3 T9: the preview's open is a new open on the app's one sid list (Android LiveTvPreviewVideo).
         let headers = LiveTVGlassOpenSids.merged(resolved.headers, with: LiveTVGlassOpenSids.shared.nextOpenHeaders())
         let target = Target(url: resolved.url, headers: headers)
         self.target = target
         loadTarget(target, controller: controller, channelID: channelID, generation: gen)
+    }
+
+    /// This preview's controller, made at the first open and kept across channels; nil when no engine can be made.
+    /// 2.5 T3: its engine steps over a stretch the source lost. Later loads and stops leave that as it is.
+    func openController() -> IPTVInlineAetherPreviewController? {
+        guard let controller = self.controller ?? IPTVInlineAetherPreviewController() else { return nil }
+        LiveTVGlassGapJump.apply(.glassPreview, to: controller.engine)
+        self.controller = controller
+        return controller
     }
 
     /// The controller load of `target` (2.4 T29: shared by the first open and a refusal retry).
@@ -435,6 +442,7 @@ enum LiveTVGlassStreamSettle {
         controller?.stop()
         let id = returned.channelID
         self.providerName = providerName
+        LiveTVGlassGapJump.apply(.glassPreview, to: returned.engine) // 2.5 T3: on already from the player, off from Multiview
         let adopted = IPTVInlineAetherPreviewController(
             adopting: returned.engine,
             probe: returned.probe,

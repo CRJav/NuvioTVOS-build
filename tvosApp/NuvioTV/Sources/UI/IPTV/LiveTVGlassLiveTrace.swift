@@ -141,7 +141,7 @@ enum LiveTVGlassLiveTrace {
     static func noteEngineLine(_ line: String) {
         guard openStreamCount() > 0, LiveTVGlassSwitch.isOn(in: ProfileSettings.current) else { return }
         cutEdge.note(engineLine: line, nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1_000))
-        if let event = LiveTVGlassTraceDetail.event(engineLine: line) { log(event) }
+        if let event = LiveTVGlassTraceDetail.event(engineLine: line, place: LiveTVGlassGapJump.tracePlace) { log(event) }
     }
 
     /// 2.4 T95: one second of a still picture (`LiveTVGlassStillWatch.event`), with the `open=` count as `memprobe`.

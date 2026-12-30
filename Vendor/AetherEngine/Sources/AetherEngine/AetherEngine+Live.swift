@@ -93,14 +93,8 @@ extension AetherEngine {
                 case .none: continue
                 case .resume(let stood): name = "resume after \(String(format: "%.1f", stood))s"
                 case .swap(let stood):
-                    // Logged and counted only when it happened: the swap has guards of its own.
-                    guard self.reloadStalledConsumerItem(
-                        position: position, liveRejoinOverride: position > 0 ? position : nil,
-                        reason: "live picture stood still") else { continue }
-                    step.didSwap(now: now)
-                    // The #65 ladder of this stall would nudge or swap the fresh item once more.
-                    self.stallReengageTask?.cancel()
-                    self.stallReengageTask = nil
+                    guard self.swapStandingLiveItem(step: &step, now: now, stood: stood, position: position)
+                    else { continue }
                     name = "swap after \(String(format: "%.1f", stood))s"
                 case .over: name = "over, moving again"
                 }
@@ -116,6 +110,77 @@ extension AetherEngine {
                 if case .resume = action { host.resumeStandingLive() }
             }
         }
+    }
+
+    /// The swap of the standstill watch. Logged by the watch and counted only when it happened: the swap
+    /// has guards of its own. One that stays refused is said once per stop.
+    /// - Returns: whether the item was swapped.
+    func swapStandingLiveItem(step: inout LiveStandstillStep, now: Double, stood: Double,
+                              position: Double) -> Bool {
+        guard reloadStalledConsumerItem(
+            position: position, liveRejoinOverride: position > 0 ? position : nil,
+            reason: "live picture stood still") else {
+            if let refused = step.swapRefused(now: now) {
+                EngineLog.emit(
+                    "[AetherEngine] standstill: swap refused for \(String(format: "%.1f", refused))s "
+                    + "at=\(String(format: "%.1f", position))s stood=\(String(format: "%.1f", stood))s",
+                    category: .engine)
+            }
+            return false
+        }
+        step.didSwap(now: now)
+        // The #65 ladder of this stall would nudge or swap the fresh item once more.
+        stallReengageTask?.cancel()
+        stallReengageTask = nil
+        return true
+    }
+
+    /// Nuvio host patch: steps over a stretch the live source lost once the player's clock reaches it.
+    /// Called at every tick, with the item's own clock. See `LiveSourceGapJump`.
+    func jumpLiveSourceGapIfReached(itemSeconds value: Double) {
+        guard skipsLiveSourceGaps, liveSourceGapJump.hasGaps, videoRoute == .loopback,
+              nativeVideoSession != nil, let host = nativeHost else { return }
+        let position = value + liveItemAxisOffsetSeconds
+        let shift = liveSessionShiftSeconds
+        let action = liveSourceGapJump.look(
+            now: Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000,
+            position: position,
+            conditions: LiveSourceGapJump.Conditions(
+                wantsPlay: host.transportIntentIsPlaying,
+                transportIsPaused: state != .playing || host.timeControlStatus == .paused,
+                seekRunning: isSeeking || host.seekInFlight || host.isMountSeekPending
+                    || pendingPreReadySeek != nil || pendingRecoverySeekClockTarget != nil,
+                itemPlacementPending: liveItemPlacementPending,
+                pictureInPicture: pictureInPictureActive),
+            newest: { residentLiveRangeSessionSeconds().map { $0.upperBound - shift } })
+        switch action {
+        case .none:
+            return
+        case .stay(let gap, let ready, let reason):
+            Self.logLiveSourceGap(gap, ready: ready, "not jumped: \(reason.rawValue)")
+        case .jump(let gap, let target, let ready):
+            let (generation, seekGeneration, item) = (loadGeneration, currentSeekGeneration, host.itemGeneration)
+            Task { @MainActor [weak self, weak host] in
+                // Between the tick and here another seek, a pause, an item change or a stop can come first.
+                guard let self, let host, self.loadGeneration == generation,
+                      self.currentSeekGeneration == seekGeneration, host.itemGeneration == item,
+                      self.skipsLiveSourceGaps, host.transportIntentIsPlaying, self.state == .playing else {
+                    Self.logLiveSourceGap(gap, ready: ready, "not jumped: something else came first")
+                    return
+                }
+                Self.logLiveSourceGap(gap, ready: ready, "jumping to \(String(format: "%.3f", target))s")
+                // The engine's own seek: a host's is refused on a session without a rewind window.
+                await self.seek(to: target + self.liveSessionShiftSeconds, origin: .liveRejoin)
+            }
+        }
+    }
+
+    private static func logLiveSourceGap(_ gap: LiveSourceGap, ready: Double?, _ outcome: String) {
+        EngineLog.emit(
+            "[AetherEngine] live source gap from \(String(format: "%.3f", gap.from))s "
+            + "resume=\(String(format: "%.3f", gap.resume))s length=\(String(format: "%.2f", gap.length))s "
+            + "ready=\(ready.map { String(format: "%.2fs", $0) } ?? "-"); \(outcome)",
+            category: .engine)
     }
 
     private func liveStandstillReading(host: NativeAVPlayerHost, position: Double) -> LiveStandstillStep.Reading {

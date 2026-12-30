@@ -1304,6 +1304,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// (`AetherEngine.damagedStretches`).
     var onDamagedStretch: (@Sendable (_ fromSourceSeconds: Double, _ resumeSourceSeconds: Double) -> Void)?
 
+    /// Nuvio host patch: whether the host wants to know about stretches a live source lost
+    /// (`AetherEngine.skipsLiveSourceGaps`), and the report, in output seconds. Set before `start()`.
+    var notesLiveSourceGaps: (@Sendable () -> Bool)?
+    var onLiveSourceGap: (@Sendable (LiveSourceGap) -> Void)?
+
     /// Asks the host to seek to this source time at once, past a folded index AVPlayer's loader
     /// reached (`VideoSegmentProvider.foldReanchorContinuesRun`). nil keeps the #358 re-anchor.
     var onSkipPastDamage: (@Sendable (_ sourceSeconds: Double) -> Void)?
@@ -5515,6 +5520,11 @@ hasIFrameRendition: Bool = false,
             // A replaced producer's holes sit on its own shift.
             guard let self, self.isInstalledProducer(producerEpoch) else { return }
             self.noteDamagedStretch(fromItemSeconds: from, toItemSeconds: to)
+        }
+        prod.notesLiveSourceGaps = notesLiveSourceGaps
+        prod.onLiveSourceGap = { [weak self] gap in
+            guard let self, self.isInstalledProducer(producerEpoch) else { return }
+            self.onLiveSourceGap?(gap)
         }
         prod.onVideoShiftKnown = { [weak self] shiftPts, firstItemTfdtPts, normalizationShiftPts in
             self?.handleVideoShiftKnown(

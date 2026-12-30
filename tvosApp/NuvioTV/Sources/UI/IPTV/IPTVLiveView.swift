@@ -3199,6 +3199,8 @@ struct IPTVLiveView: View {
             inlinePreviewIsReady = false
             inlineAetherPreviewController?.stop()
 
+            // 2.5 T3: off, also when the glass player hands an engine back after the switch went off.
+            LiveTVGlassGapJump.apply(.switchOffPreview, to: returned.engine)
             let adopted = IPTVInlineAetherPreviewController(
                 adopting: returned.engine,
                 probe: returned.probe,

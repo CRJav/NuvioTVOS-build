@@ -16,8 +16,11 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
     case standstill = "eng-stand"
     /// 2.4 T109: where the playhead and the live edge were as the faster speed started and ended (`LiveTVGlassEdgeReading`).
     case catchUpEdge = "catch-edge"
+    /// 2.5 T3: the picture reached a stretch the source lost: jumped over it, or why not.
+    case sourceGap = "eng-gap"
 
-    /// Places in the trace, 76 together (was 66). `still` holds two whole stops.
+    /// Places in the trace, 76 together. One more line costs an oversized export 25 opens, so a new kind takes its
+    /// places from the others (2.5 T3: `sourceGap` has 2 of `standstill` and 2 of `catchUpEdge`). `still` holds two whole stops.
     var maximumKept: Int {
         switch self {
         case .still: return 2 * LiveTVGlassStillWatch.maximumLinesPerStop
@@ -26,8 +29,9 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
         case .consumer: return 6
         case .itemEnd: return 8 // was 4; two lines for one end since 2.4 T109
         case .timeStep: return 3
-        case .standstill: return 8
-        case .catchUpEdge: return 6 // three runs; more would cost the export too many opens
+        case .standstill: return 6 // was 8
+        case .catchUpEdge: return 4 // two runs; was 6
+        case .sourceGap: return 4 // four gaps
         }
     }
 
@@ -83,8 +87,8 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
         lines.firstIndex { of(traceLine: text($0))?.outlivesOthers != true } ?? lines.indices.first
     }
 
-    /// The trace event for an engine line worth keeping; nil for the rest.
-    static func event(engineLine line: String) -> String? {
+    /// The trace event for an engine line worth keeping; nil for the rest. `place`: who plays, said for a source gap only.
+    static func event(engineLine line: String, place: @autoclosure () -> String? = nil) -> String? {
         guard let kind = kind(engineLine: line) else { return nil }
         var body = Substring(line)
         if body.hasPrefix("["), let close = body.firstIndex(of: "]") { body = body[body.index(after: close)...] }
@@ -100,7 +104,9 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
             .replacingOccurrences(
                 of: #"\b\d{1,3}(\.\d{1,3}){3}\b"#, with: "[address]", options: .regularExpression
             )
-        return "\(kind.rawValue) \(text.prefix(maximumEngineTextLength))"
+        let event = "\(kind.rawValue) \(text.prefix(maximumEngineTextLength))"
+        guard kind == .sourceGap, let place = place() else { return event }
+        return "\(event) place=\(place)"
     }
 
     private static func kind(engineLine line: String) -> LiveTVGlassTraceDetail? {
@@ -108,6 +114,7 @@ enum LiveTVGlassTraceDetail: String, CaseIterable {
             let ms = LiveTVGlassCutEdge.number(after: "slow read: ", in: line) ?? 0
             return Int(ms) >= SLOW_READ_MIN_MS ? .slowRead : nil
         }
+        if line.contains("] live source gap from ") { return .sourceGap }
         if line.contains("[DISCONTINUITY]") { return .timeStep }
         if line.contains("] standstill: ") || line.contains("] live playlist timing changed; ") { return .standstill }
         if line.contains(" didPlayToEndTime") { return .itemEnd }

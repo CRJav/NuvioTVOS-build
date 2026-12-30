@@ -23,6 +23,18 @@ the public-API contract.
 
 ### Nuvio Host Patches
 
+- **A live session can step over a stretch its source lost (Nuvio host patch).** Seen in the field: a source
+  skips 6 to 8 s of pictures and sound and goes on with the later timestamps. The pieces after it are there,
+  and the picture stood for as long as the stretch would have lasted. With `skipsLiveSourceGaps` on (off by
+  default, can be set at any time, kept by `stop()`, `load()` and reloads) the engine notes such stretches of
+  1 s or more in the packets as received. When playback reaches one and at least 4 s are finished after it, it
+  seeks once to the first keyframe after it; with less it plays on as before. Never during a pause, a seek, an
+  item change or picture in picture, and not twice within 10 s. `isInsideLiveSourceGap` says whether the
+  playhead stands in one. One `live source gap` log line per stretch reached names what was ready and what was
+  done. `LiveSourceGapFinderTests`, `LiveSourceGapJumpDecisionTests`, `LiveSourceGapJumpTests`.
+- **The standstill watch says when its swap stays refused (Nuvio host patch).** A swap that a guard holds back
+  was neither logged nor counted, so an export did not show that it had been asked for. After 5 s of refusals
+  there is now one `standstill: swap refused` line per stop. `LiveStandstillSwapRefusedTests`.
 - **A live picture that stands still although enough is cut ahead goes on by itself (Nuvio host patch).**
   Seen in the field after a source gap: 12 to 18 s were cut above the playhead, AVPlayer held 2.1 s and did
   not move for 10 s, below the 2.5 s its host had set in `liveRebufferResumeSeconds` and with no closed

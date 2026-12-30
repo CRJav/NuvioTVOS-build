@@ -33,6 +33,8 @@ struct LiveStandstillStep {
     static let itemSettleSeconds: Double = 5
     /// Between two swaps of this kind, across stops.
     static let secondsBetweenSwaps: Double = 20
+    /// A swap refused for this long is worth a line in the log.
+    static let refusedSecondsToTell: Double = 5
 
     /// Everything that must be true for a step to be allowed at all.
     struct Conditions: Equatable {
@@ -70,8 +72,9 @@ struct LiveStandstillStep {
         /// Seconds cut above the playhead, nil when the producer cannot say.
         var cutAheadSeconds: Double?
         var targetDuration: Double?
-        /// The cushion the served HOLD-BACK is built from, nil when nothing raises it above three target
-        /// durations (`HLSVideoEngine.servedLiveEdgeCushionSeconds`).
+        /// The cushion the served HOLD-BACK is built from (`HLSVideoEngine.servedLiveEdgeCushionSeconds`).
+        /// The app always sets one of 3 s, so there it is 3 or more; nil only for a host that sets none
+        /// and a source that does not deliver in bursts.
         var edgeCushionSeconds: Double? = nil
     }
 
@@ -95,6 +98,9 @@ struct LiveStandstillStep {
     private var swapped = false
     private var stepTaken = false
     private var lastSwapAt = -Double.infinity
+    /// Since when the swap of this stop has been refused, and whether that was told.
+    private var refusedSince: Double?
+    private var refusalTold = false
 
     mutating func look(now: Double, reading: Reading) -> Action {
         if item != reading.item {
@@ -112,6 +118,8 @@ struct LiveStandstillStep {
         lastPosition = reading.position
         if moved {
             readySince = nil
+            refusedSince = nil
+            refusalTold = false
             let since = movingSince ?? now
             movingSince = since
             guard now - since >= Self.movingSecondsToEnd else { return .none }
@@ -153,6 +161,18 @@ struct LiveStandstillStep {
         swapped = true
         stepTaken = true
         lastSwapAt = now
+        refusedSince = nil
+        refusalTold = false
+    }
+
+    /// The swap was asked for and refused. How long it has been refused, once per stop, when that has
+    /// lasted `refusedSecondsToTell`.
+    mutating func swapRefused(now: Double) -> Double? {
+        let since = refusedSince ?? now
+        refusedSince = since
+        guard !refusalTold, now - since >= Self.refusedSecondsToTell else { return nil }
+        refusalTold = true
+        return now - since
     }
 
     /// What must be cut above the place held before this swaps. A fresh item first goes to its own live

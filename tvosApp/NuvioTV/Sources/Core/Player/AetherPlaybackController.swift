@@ -6132,6 +6132,15 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
 
     // MARK: Load
 
+    /// 2.5 T3: written at every load and every take-over, on or off: this engine plays whatever comes next, and it may
+    /// come from the preview or from Multiview.
+    private func applyLiveSourceGapJump(for request: PlaybackLoadRequest) {
+        LiveTVGlassGapJump.apply(
+            LiveTVGlassGapJump.playerPlace(isGlassPlayer: request.liveTVGlassAetherOnly, isLive: request.isLiveStream),
+            to: engine
+        )
+    }
+
     func adoptRunningLiveSession(
         _ request: PlaybackLoadRequest,
         probe: SourceProbe?,
@@ -6139,6 +6148,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
     ) {
         stopAdaptiveVODBufferMonitor()
         activePlaybackRequest = request
+        applyLiveSourceGapJump(for: request)
         didRecoverWithSequentialOrigin = false
         cancelScrubThumbnailWork()
         thumbnailSourceContext = nil
@@ -6275,6 +6285,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         stopAdaptiveVODBufferMonitor()
         adoptedLiveGeneration = nil
         activePlaybackRequest = request
+        applyLiveSourceGapJump(for: request)
         if !forceSequentialOrigin {
             didRecoverWithSequentialOrigin = false
         }

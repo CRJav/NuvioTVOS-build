@@ -800,6 +800,7 @@ final class PlaybackSessionCoordinator: ObservableObject {
               let detached = controller.detachForLivePreviewReturn() else {
             return nil
         }
+        LiveTVGlassGapJump.apply(.multiview, to: detached.engine) // 2.5 T3: off before a tile takes it
         aetherController = nil
         onAetherControllerChanged?(nil)
         let startedAt = adoptedLiveSessionStartedAt ?? Date()

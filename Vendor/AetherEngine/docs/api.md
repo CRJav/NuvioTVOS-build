@@ -1942,6 +1942,17 @@ It only moves for a real backlog. A target less than one target duration ahead i
 
 A DVR session keeps its place. Set `LoadOptions.rejoinsLiveEdgeAfterStall = false` if your app manages rewind itself or needs every frame. The software route catches up after a source pause on its own and does not read this option ([architecture-software.md › Live audio look-ahead and edge rebuffer](architecture-software.md#live-audio-look-ahead-and-edge-rebuffer)). `liveRebufferResumeSeconds` controls when playback can resume. `clampsLiveResumeToWindow` applies to a viewer pressing Play after a pause.
 
+### Stepping over a stretch the source lost
+
+A live source can lose some seconds, pictures and sound, and go on with the later timestamps. Playback then runs through the hole in real time with a still picture, even when the media after it is ready. Set `skipsLiveSourceGaps = true` on the engine to step over it (Nuvio host patch, native loopback live only).
+
+- **The switch.** Off by default. Set it at any time; `stop()`, `load()` and reloads keep it. Gaps that came in before it was switched on are unknown, and switching it off forgets them all.
+- **What it notes.** Holes of 1 s or more in the pictures where the sound is missing for at least half of the time too. A hole the sound runs through is left alone.
+- **When it jumps.** When playback reaches the gap, not before, and only if at least 4 s are finished after it. That is decided once per pass; with less, playback goes on as without the switch. It does not jump during a pause, a seek, an item change or picture in picture, nor over the same gap again within 10 s.
+- **Where to.** The first keyframe after the gap. `seekEvents` reports the seek with origin `.programmatic` and no `departure`. It also works without a DVR window, where a host's own `seek(to:)` is refused.
+
+`isInsideLiveSourceGap` is true while `currentTime` stands in a noted gap, for example to tell a source gap from a network stall. It is false while the switch is off, and it is not published: read it when you need it.
+
 ### DVR limits
 
 `setNativeLiveDVRLimits(_:availableCapacityBytes:)` takes a `LiveDVRLimits` (`windowSeconds`, `maximumBytes`, `minimumFreeBytes`, `capacityValidUntil` on the `systemUptime` clock) plus the caller's capacity sample.

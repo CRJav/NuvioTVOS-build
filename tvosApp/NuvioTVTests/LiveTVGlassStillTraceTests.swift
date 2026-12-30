@@ -66,7 +66,7 @@ final class LiveTVGlassStillTraceTests: XCTestCase {
         for kind in Detail.allCases {
             XCTAssertEqual(kept.filter { Detail.of(traceLine: $0) == kind }.count, kind.maximumKept)
         }
-        XCTAssertEqual(kept.count - opens.count, 76) // was 66 before 2.4 T109: 4 more `eng-end`, 6 `catch-edge`
+        XCTAssertEqual(kept.count - opens.count, 76) // was 66 before 2.4 T109; 2.5 T3's `eng-gap` took its 4 from two others
         XCTAssertEqual(kept.last, ring.last)
     }
 

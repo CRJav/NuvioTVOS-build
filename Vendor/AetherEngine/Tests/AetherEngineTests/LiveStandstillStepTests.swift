@@ -138,6 +138,37 @@ struct LiveStandstillStepTests {
         #expect(events == [Event(at: 8, kind: "swap")])
     }
 
+    @Test("a swap refused for 5 s is told once per stop")
+    func swapRefusedIsTold() {
+        var step = LiveStandstillStep()
+        let told = (0..<40).compactMap { step.swapRefused(now: 10 + Double($0) * 0.5) }
+        #expect(told == [5])
+        // The refusals of a real stop are half a second apart, and none came before the swap was asked for.
+        #expect(LiveStandstillStep.refusedSecondsToTell == 5)
+    }
+
+    @Test("a clock that moves, or a swap that happened, starts the count again")
+    func swapRefusedStartsAgain() {
+        var step = LiveStandstillStep()
+        func look(_ now: Double, at position: Double) {
+            _ = step.look(now: now, reading: .init(
+                conditions: Self.good, position: position, item: 1, isWaiting: true, itemIsReady: true,
+                heldSeconds: 0.4, cutAheadSeconds: 12.2, targetDuration: 3))
+        }
+        look(0, at: 100)
+        #expect(step.swapRefused(now: 0) == nil)
+        look(4, at: 100)
+        #expect(step.swapRefused(now: 4) == nil)
+        look(4.5, at: 101)
+        #expect(step.swapRefused(now: 5) == nil, "the clock moved at 4.5 s")
+        #expect(step.swapRefused(now: 9.5) == nil)
+        #expect(step.swapRefused(now: 10) == 5)
+        #expect(step.swapRefused(now: 20) == nil)
+        step.didSwap(now: 20)
+        #expect(step.swapRefused(now: 21) == nil)
+        #expect(step.swapRefused(now: 26) == 5)
+    }
+
     @Test("a fresh item that stands although it holds enough is started once, and not swapped again")
     func freshItemStands() {
         var player = Player()

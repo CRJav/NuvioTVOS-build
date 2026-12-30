@@ -1403,6 +1403,32 @@ public final class AetherEngine: ObservableObject {
     /// Off by default: the system may invalidate decoders while suspended, requiring a reload.
     /// This does not enable background playback or change the policy for a playing session.
     public var retainsVideoPipelineWhenBackgrounded = false
+
+    /// Nuvio host patch: step over a stretch that a live source lost, pictures and sound, instead of
+    /// showing a still picture for as long as it would have lasted. Off by default; native loopback live only.
+    ///
+    /// Can be set at any time and is kept by `stop()`, `load()` and every reload. While on, the engine
+    /// notes the gaps of 1 s or more as they come in; when playback reaches one and at least 4 s are
+    /// finished after it, it seeks once to the first keyframe after it (reported in `seekEvents`). Gaps from
+    /// before it was switched on are not known, and switching it off forgets them all. See
+    /// `LiveSourceGapJump`.
+    public var skipsLiveSourceGaps = false {
+        didSet {
+            liveSourceGapJump.isOn = skipsLiveSourceGaps
+            liveSourceGapMirror.set(skipsLiveSourceGaps)
+        }
+    }
+    /// Nuvio host patch: whether `currentTime` stands in a stretch the live source lost. False while
+    /// `skipsLiveSourceGaps` is off. Not published: the clock's ticks must not fire `objectWillChange`.
+    public var isInsideLiveSourceGap: Bool {
+        guard isLive, videoRoute == .loopback, nativeVideoSession != nil else { return false }
+        return liveSourceGapJump.isInside(currentTime - liveSessionShiftSeconds)
+    }
+    /// The gaps of this session, in output seconds, and the decision about each.
+    var liveSourceGapJump = LiveSourceGapJump()
+    /// Thread-safe mirror of `skipsLiveSourceGaps`, read by the producer on its pump thread.
+    let liveSourceGapMirror = AtomicBool(false)
+
     /// Set by the host from its PiP delegate (iOS: AVKit; tvOS: host-built AVPictureInPictureController);
     /// the keepalive policy + pause-safety read it.
     public var pictureInPictureActive = false {
@@ -11557,6 +11583,7 @@ resumeOverride: selection.resumePosition,
         // that item re-reports the pick that started the switch. Its watch ends with its session.
         cancelAudioMenuPicks()
         damagedStretches.removeAll()
+        liveSourceGapJump.forgetSession()
         // Bump generation to invalidate in-flight load() checkpoints.
         loadGeneration &+= 1
         clearDisplaySwitchGate()

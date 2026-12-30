@@ -180,6 +180,7 @@ extension AetherEngine {
         if isLive {
             publishLiveWindow(edgeSessionTime: nativeItemSeekableEnd + liveSessionShiftSeconds
                               + liveItemAxisOffsetSeconds)
+            jumpLiveSourceGapIfReached(itemSeconds: value)
         }
     }
 
@@ -1390,6 +1391,12 @@ extension AetherEngine {
             self?.hop(for: generation) { [weak self] in
                 self?.noteDamagedStretch(fromSourceSeconds: from, resumeSourceSeconds: resume)
             }
+        }
+        // Nuvio host patch: a stretch the live source lost, stepped over when the playhead gets there
+        // (`jumpLiveSourceGapIfReached`).
+        session.notesLiveSourceGaps = { [liveSourceGapMirror] in liveSourceGapMirror.get() }
+        session.onLiveSourceGap = { [weak self] gap in
+            self?.hop(for: generation) { [weak self] in self?.liveSourceGapJump.note(gap) }
         }
         // A folded index the loader reached: skipped at once (`HLSVideoEngine.skipPastFold`).
         session.onSkipPastDamage = { [weak self] sourceSeconds in

@@ -1655,6 +1655,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
     var onVideoShiftKnown: (@Sendable (_ shiftPts: Int64, _ firstItemTfdtPts: Int64, _ normalizationShiftPts: Int64) -> Void)?
     /// A hole in a file's audio, on the item axis in seconds, found while muxing (`fillAudioHole`).
     var onAudioHole: (@Sendable (_ fromItemSeconds: Double, _ toItemSeconds: Double) -> Void)?
+    /// Nuvio host patch: whether the host wants to know about stretches a live source lost. Asked per
+    /// packet, so it can be switched at any time; while it says no, nothing is observed.
+    var notesLiveSourceGaps: (@Sendable () -> Bool)?
+    /// Nuvio host patch: a live source lost this stretch, pictures and sound (output seconds).
+    var onLiveSourceGap: (@Sendable (LiveSourceGap) -> Void)?
+    /// Pump thread only. nil while `notesLiveSourceGaps` says no.
+    private var liveSourceGapFinder: LiveSourceGapFinder?
 
     /// Fires at live program boundary with updated videoShiftPts and seamOutputSeconds (AVPlayer clock position of the seam).
     /// Distinct from onVideoShiftKnown: the new shift is at the producer edge, AVPlayer renders it buffer+holdback later.
@@ -2146,6 +2153,36 @@ final class HLSSegmentProducer: @unchecked Sendable {
     var audioSourceTbSeconds: Double {
         guard let tb = audioConfig?.sourceTimeBase, tb.num > 0, tb.den > 0 else { return 0 }
         return Double(tb.num) / Double(tb.den)
+    }
+
+    /// Nuvio host patch: shows one live packet, already on the output axis, to the gap finder. It only
+    /// reads. The packets as received and not the written sound: a re-encoding bridge stamps live sound
+    /// from its own counter and hides a gap (`AudioBridge.fillsSourceGaps`; recorded: the sound of the
+    /// pieces went from 135.866 to 135.889 across 8 s of missing pictures).
+    private func observeForLiveSourceGap(_ packet: UnsafeMutablePointer<AVPacket>, isVideo: Bool, isAudio: Bool) {
+        guard notesLiveSourceGaps?() == true else {
+            liveSourceGapFinder = nil
+            return
+        }
+        guard isVideo || isAudio else { return }
+        let (pts, dts) = (packet.pointee.pts, packet.pointee.dts)
+        let shown = pts != Int64.min ? pts : dts
+        let tb = isVideo ? sourceVideoTbSeconds : audioSourceTbSeconds
+        guard shown != Int64.min, tb > 0 else { return }
+        var finder = liveSourceGapFinder ?? LiveSourceGapFinder(hasSound: audioConfig != nil)
+        let gap = isVideo
+            ? finder.notePicture(pts: Double(shown) * tb, dts: Double(dts != Int64.min ? dts : shown) * tb,
+                                 isKeyframe: (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0)
+            : finder.noteSound(Double(shown) * tb)
+        liveSourceGapFinder = finder
+        guard let gap else { return }
+        EngineLog.emit(
+            "[HLSSegmentProducer] live source lost "
+            + "\(String(format: "%.3f-%.3f", gap.from, gap.resume))s (output, "
+            + "\(String(format: "%.2f", gap.length))s, pictures and sound)",
+            category: .session
+        )
+        onLiveSourceGap?(gap)
     }
 
     /// AE#432: says once per pump that the source stopped carrying timestamps and what the engine
@@ -5484,6 +5521,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 if let sample = replaySample {
                     liveReplayGuard.record(sample.signature, sourceSeconds: sample.seconds)
                 }
+
+                if isLive { observeForLiveSourceGap(packet, isVideo: isVideoPkt, isAudio: isAudioPkt) }
 
                 if isVideoPkt {
                     // The metadata observer sees the packet as read, before the conversion and gap fill below.
