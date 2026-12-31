@@ -28,15 +28,33 @@ jobs:
         run: tuist generate --path tvosApp --no-open
 
       - name: Run unit tests
+        timeout-minutes: 50
         env:
           ONLY: ${{ inputs.only }}
           NUVIO_TEST_ARTIFACTS: ${{ runner.temp }}/app-tests
+          FULL: ${{ runner.temp }}/full.txt
         run: |
           xcrun simctl list devices available | grep -A4 tvOS || true
           args=(); for c in $ONLY; do args+=("-only-testing:NuvioTVTests/$c"); done
           [ ${#args[@]} -gt 0 ] || args=("-only-testing:NuvioTVTests")
+          # Without -quiet the output holds the test names and the app's printed lines; it goes to a file, not to this log.
+          sed 's/"\$@" -quiet/"$@"/' scripts/test-tvos.sh > "$RUNNER_TEMP/test-loud.sh"
+          # A test that hangs: after 6 minutes without a new test line, note what the app is doing and end the run.
+          touch "$FULL"
+          ( last=0; same=0
+            while sleep 30; do
+              n=$(grep -cE "^Test Case '|^(◇|✔|✘) Test" "$FULL" || true)
+              if [ "$n" -gt 0 ] && [ "$n" = "$last" ]; then same=$((same+1)); else same=0; fi; last=$n
+              if [ "$same" -ge 12 ]; then
+                p=$(pgrep -f 'NuvioTV.app/NuvioTV' | head -1 || true)
+                echo "WATCHDOG no new test line for 6 minutes, app pid ${p:-none}" > "$RUNNER_TEMP/hang.txt"
+                if [ -n "$p" ]; then sample "$p" 5 -file "$RUNNER_TEMP/sample.txt" > /dev/null 2>&1 || true; fi
+                pkill -INT xcodebuild || true; exit 0
+              fi
+            done ) & W=$!
           # Ad-hoc signing: without it the simulator app has no keychain, and saved API keys read back empty.
-          bash scripts/test-tvos.sh "${args[@]}" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
+          code=0; bash "$RUNNER_TEMP/test-loud.sh" "${args[@]}" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- > "$FULL" 2>&1 || code=$?
+          kill $W 2>/dev/null || true; exit $code
 
       - name: Print the result
         if: always()
@@ -57,11 +75,12 @@ jobs:
 
       - name: Print the lines the tests write
         if: always()
+        env:
+          FULL: ${{ runner.temp }}/full.txt
         run: |
-          B="${{ runner.temp }}/app-tests/Tests.xcresult"
-          test -d "$B" || { echo "no result bundle"; exit 0; }
-          O="${{ runner.temp }}/printed"; mkdir -p "$O"
-          xcrun xcresulttool get log --type console --path "$B" > "$O/console.txt" 2> "$O/err.txt" || head -3 "$O/err.txt"
-          xcrun xcresulttool export diagnostics --path "$B" --output-path "$O/diag" > /dev/null 2>&1 || echo "no diagnostics"
-          echo "console bytes: $(wc -c < "$O/console.txt"), other files: $(find "$O/diag" -type f 2>/dev/null | wc -l)"
-          grep -rhoE '(FILM-STORE FILES while building|\[ContinueWatchingBuilder\] rebuild)[^"]{0,400}' "$O" | sed 's/^/PRINTED /' | head -400 || true
+          echo "full output: $(wc -l < "$FULL") lines"
+          grep -E '^(Xcode |Build version )' "$FULL" | head -2 || true
+          grep -E ': error: ' "$FULL" | sort -u | head -200 || true
+          grep -E '(FILM-STORE FILES while building|\[ContinueWatchingBuilder\] rebuild|testAFilmListThatLandsAsksForOneRepair|vnode|libsqlite3)' "$FULL" | cut -c1-400 | sed 's/^/PRINTED /' | head -600 || true
+          echo "last test lines:"; grep -E "^Test Case '|^(◇|✔|✘) Test" "$FULL" | tail -8 | cut -c1-300 || true
+          if [ -f "$RUNNER_TEMP/hang.txt" ]; then cat "$RUNNER_TEMP/hang.txt"; head -200 "$RUNNER_TEMP/sample.txt" 2>/dev/null | cut -c1-220 || true; fi
