@@ -1,5 +1,5 @@
 #!/bin/bash
-# run.sh KIND : plain | scribble | zombie | sim. Round 3. Each "one" below is a process of its own; a crash ends only that one.
+# run.sh KIND : plain | scribble | zombie | sim. Round 4. Each "one" below is a process of its own; a crash ends only that one.
 # Today's order of calls ("app") is the control beside every candidate, on the same port kind. Controls run first and the
 # candidates last, so that the newest crash reports, which the job prints in full, are the candidates' if they have any.
 # Exit code: 0 only when nothing crashed. The controls are expected to crash, so 1 is the expected exit code.
@@ -35,20 +35,15 @@ one(){ # PORT CLOSE HOW WORKERS [PAUSE_MS] [SECONDS]
   esac
   return 1; }
 
-# 1. Today's order on a receiving connection, repeated: the number of closes until the process goes down. Several
-#    connections at a time, and one at a time with 100 ms between two connections. Ends after 4 minutes at the latest.
-i=0; while [ $i -lt 8 ] && [ $SECONDS -lt 240 ]; do i=$((i+1)); one hold mid app 4; one hold mid app 1 100; done
-# 2. Today's order under other conditions: a short answer; a silent server (a read waits, no byte arrives); every
-#    second connection refused; eight at a time.
-one open timed app 4; one quiet mid app 4; one mix mid app 4; one hold mid app 8
-# 3. Two corrections that would cost little in the app: every call on one queue; task and session kept.
-one hold mid serial 4; one hold mid keep 4
-# 4. The candidates, last: NWConnection, then closing only when no read or write is outstanding.
-one hold mid nw 1 100; one hold mid nw 4; one open timed nw 4
-one hold mid wait 1 100 "$(long 30)"; one hold mid wait 4; one hold mid wait 8; one open timed wait 4
-one mix mid wait 4; one quiet mid wait 4
-[ $SECONDS -lt 400 ] && one hold mid wait 8 0 "$(long 60)"
-[ $SECONDS -lt 470 ] && one hold mid nw 8 0 "$(long 40)"
+# The conditions round 3 left open: a silent server (a read waits, no byte arrives), and every second connection refused.
+# 1. Today's order, the control, one and four connections at a time.
+one quiet mid app 1; one quiet mid app 1; one quiet mid app 1 100; one quiet mid app 4; one mix mid app 1; one mix mid app 4
+# 2. NWConnection on the same ports.
+one quiet mid nw 1 100; one quiet mid nw 1 0 "$(long 40)"; one quiet mid nw 4 0 "$(long 60)"; one quiet mid nw 8 0 "$(long 40)"
+one mix mid nw 1; one mix mid nw 4 0 "$(long 60)"
+# 3. Closing only when nothing is outstanding, here forced after 0.25 s because the server is silent: one connection at
+#    a time, without and with a pause between two connections.
+one quiet mid wait 1 0 "$(long 60)"; one quiet mid wait 1 100 "$(long 60)"
 
 # One line per crash report of this run: which process, the kind of fault, and the first frames of the thread that
 # crashed. An address that is the time of day as a floating point number is said so.
