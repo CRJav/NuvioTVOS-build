@@ -71,7 +71,7 @@ final class LiveTVGlassGapJumpTests: XCTestCase {
             let engine = try AetherEngine()
             Jump.apply(before, to: engine)
             let preview = LiveTVGlassPreview()
-            preview.adopt(returned(engine), providerName: "My TV")
+            preview.adopt(returned(engine), providerName: "My TV", channel: nil, model: nil)
             XCTAssertTrue(preview.controller?.engine === engine)
             XCTAssertEqual(engine.skipsLiveSourceGaps, Jump.isEnabled, before.rawValue)
             preview.stop(release: true)

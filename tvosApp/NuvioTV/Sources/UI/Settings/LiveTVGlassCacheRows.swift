@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Settings > Advanced > Cache, Live TV rows (2.2.1 T8; Android DataStorageSettingsScreen.kt:225-320): the size of
-/// the profile's Live TV lineup and guide files, then "Live TV guide and channels" with one block per provider
+/// the profile's Live TV lineup, guide and (2.5 T7) film files, then "Live TV guide and channels" with one block per provider
 /// (channel count, last updates, "Update guide only" and "Update channels and guide", the page's own result line).
 /// Draws nothing unless the "Nuvio Home Live TV" switch is on for an active profile, so the Cache group is
 /// unchanged with it off. Runs go through `LiveTVGlassReloader` (which ignores them with the switch off).
@@ -109,6 +109,9 @@ private struct LiveTVGlassCacheContent: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .iptvSourcesDidChange)) { _ in
             reloadProviders()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LiveTVGlassFilmRefresher.didUpdate)) { note in
+            if note.object as? String == profileID { measure() }
         }
     }
 
@@ -255,6 +258,7 @@ private struct LiveTVGlassCacheContent: View {
         Task { @MainActor in
             let measured = await Task.detached(priority: .utility) {
                 IPTVLineupDiskCache.shared.byteCount(profileID: profileID)
+                    + IPTVFilmStore.shared.byteCount(profileID: profileID)
             }.value
             bytes = measured
         }

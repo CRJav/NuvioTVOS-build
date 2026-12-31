@@ -1888,6 +1888,11 @@ final class CinemetaCatalogRepository: CatalogRepository {
             return iptvVODMeta
         }
         let cached = cachedMetadata(for: id)
+        // 2.5 T9: a film only the stored list knows. A cached entry with a real title has more to show (the picture).
+        if cached.map({ $0.name == Self.fallbackTitle(forId: id) }) ?? true,
+           let film = ContinueWatchingProviderTitles.storedFilm(forId: id) {
+            return film
+        }
         if let cached, isCachedFullMetadata(id: id) {
             return await TmdbDetailsService.localizedMetadata(for: cached)
         }
@@ -1907,6 +1912,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
         if let iptvVODMeta = await IPTVVODLibraryIndex.shared.metaForDetails(forContentId: id) {
             return iptvVODMeta
         }
+        if let film = ContinueWatchingProviderTitles.storedFilm(forId: id) { return film } // 2.5 T9
         // A catalog can report `type: movie` while its nonempty videos prove
         // that it is a series. Keep that inference while replacing the cache,
         // otherwise refresh falls back to the wrong Cinemeta endpoint.
@@ -2691,6 +2697,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
                     forceRefresh: false
                 )
 
+                let stamped = LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
                 var lastCount = -1
                 var lastLoading = true
                 while !Task.isCancelled {
@@ -2704,7 +2711,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
                         if streams.count != lastCount || snapshot.isAnyLoading != lastLoading {
                             lastCount = streams.count
                             lastLoading = snapshot.isAnyLoading
-                            continuation.yield(streams)
+                            continuation.yield(stamped ? snapshot.handedOver(stamped: true) : streams)
                         }
                         let streamResultsResolved = snapshot.hasResolvedTargets
                             && !snapshot.groups.contains(where: \.isLoading)

@@ -70,6 +70,10 @@ enum LiveTVGlassStreamSettle {
     /// the settle role.
     @MainActor static var lastOwnStopUptime: TimeInterval?
 
+    /// 2.5 T4 (D191): the last glass stop of a stream that held a connection of the provider: an own stop whose URL was
+    /// not itself refused (Android `guidePreviewHoldsConnection`); `LiveTVGlassRefusalRetry.lateDelay`'s anchor.
+    @MainActor static var lastHeldStopUptime: TimeInterval?
+
     /// 2.3 T24 (R4-2, R4-3): records a stop that ended (or abandoned) a glass live stream. 2.4 T29: `url`'s in-flight
     /// source requests join the pending-close set (nil: every registered one); `reason` is the trace's.
     @MainActor static func noteStop(reason: String, url: URL?) {
@@ -77,7 +81,10 @@ enum LiveTVGlassStreamSettle {
         lastStopUptime = now
         let pending = LiveTVGlassLiveTrace.markPendingClose(url: url, stopUptime: now) // 2.4 T32 (R6-1, R6-2)
         // 2.4 T32 (R6-4). 2.4 T35 (R7-1): also own when the stopped URL got a source response since its latest open.
-        if pending.marked > 0 || url.map(LiveTVGlassLiveTrace.respondedSinceOpen) == true { lastOwnStopUptime = now }
+        if pending.marked > 0 || url.map(LiveTVGlassLiveTrace.respondedSinceOpen) == true {
+            lastOwnStopUptime = now
+            if url.map(LiveTVGlassLiveTrace.refusedSinceOpen) != true { lastHeldStopUptime = now } // 2.5 T4
+        }
         // 2.4 T35 (R7-1): `marked=` shows whether this stop marked anything (run 8).
         LiveTVGlassLiveTrace.log(
             "stop reason=\(reason) \(url.map(LiveTVGlassLiveTrace.urlLabel) ?? "u=-") pending=\(pending.total)"
@@ -148,11 +155,28 @@ enum LiveTVGlassStreamSettle {
     private struct RefusalChain {
         let openUptime: TimeInterval
         let lastStop: TimeInterval?
+        let lastHeldStop: TimeInterval? // 2.5 T4 (D191)
         let channelName: String
         let isLockedOut: @MainActor () -> Bool
+        /// 2.5 T4 (D191): the one late try was used, and it still waits for its time.
+        var askedLate = false
+        var waitsForLateTry = false
     }
     private var refusalChain: RefusalChain?
     private var refusalTries = 0
+    /// 2.5 T4 (D190): the channel to open again after a frozen picture; nil channel: none known, so no reopen.
+    private struct Opened {
+        let channel: IPTVBaseChannel
+        weak var model: LiveTVGlassModel?
+    }
+    private var opened: Opened?
+    private let stall = LiveTVGlassPreviewStall(enabled: LiveTVGlassGapJump.isOn(.glassPreview))
+    private let frames = LiveTVGlassFrameCounter()
+
+    /// 2.5 T6: the preview last opened, for `LiveTVGlassFilmGate`.
+    private(set) static weak var current: LiveTVGlassPreview?
+    /// 2.5 T6: a channel plays or is being opened; not one that ended as "No picture" or with an error.
+    var isChannelOpen: Bool { channelID != nil && !pictureCleared && errorMessage == nil }
 
     private static var unavailableText: String {
         L10n.string("livetv_preview_unavailable", fallback: "Preview unavailable")
@@ -211,18 +235,35 @@ enum LiveTVGlassStreamSettle {
         Task { @MainActor [weak self] in
             guard let self, self.generation == gen, self.channelID == id, self.controller === controller else { return }
             let info = controller.engine.errorInfo
+            let status = info.flatMap {
+                LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode)
+            }
             if let target = self.target,
                let delay = LiveTVGlassRefusalRetry.decide(
-                   status: info.flatMap {
-                       LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode)
-                   },
+                   status: status,
                    triesSoFar: self.refusalTries,
                    chainOpenUptime: self.refusalChain?.openUptime,
                    lastStopUptime: self.refusalChain?.lastStop,
                    url: target.url,
                    site: "preview"
                ) {
-                self.retryRefused(target, controller: controller, generation: gen, channelID: id, after: delay)
+                self.refusalTries += 1
+                self.retryRefused(
+                    target, controller: controller, generation: gen, channelID: id, after: delay, site: "preview-refusal-retry"
+                )
+                return
+            }
+            // 2.5 T4 (D191): once more when the provider has let go of the stream we stopped.
+            if let target = self.target, let chain = self.refusalChain,
+               let delay = LiveTVGlassRefusalRetry.lateDelay(
+                   status: status, alreadyAsked: chain.askedLate, lastHeldStopUptime: chain.lastHeldStop,
+                   nowUptime: LiveTVGlassStreamSettle.nowUptime
+               ) {
+                self.refusalChain?.askedLate = true
+                self.refusalChain?.waitsForLateTry = true
+                self.retryRefused(
+                    target, controller: controller, generation: gen, channelID: id, after: delay, site: "preview-refusal-late"
+                )
                 return
             }
             self.errorMessage = Self.errorWords(info, providerName: self.providerName)
@@ -236,9 +277,9 @@ enum LiveTVGlassStreamSettle {
         controller: IPTVInlineAetherPreviewController,
         generation gen: UInt64,
         channelID id: String,
-        after delay: TimeInterval
+        after delay: TimeInterval,
+        site: String
     ) {
-        refusalTries += 1
         resolveTask?.cancel()
         resolveTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -247,11 +288,12 @@ enum LiveTVGlassStreamSettle {
             guard !Task.isCancelled, self.generation == gen, self.channelID == id, self.controller === controller,
                   self.screenActive, let chain = self.refusalChain else { return }
             self.resolveTask = nil
+            self.refusalChain?.waitsForLateTry = false
             guard !chain.isLockedOut() else {
                 self.stop(release: false)
                 return
             }
-            LiveTVGlassLiveTrace.noteOpen(url: target.url, site: "preview-refusal-retry", channel: chain.channelName)
+            LiveTVGlassLiveTrace.noteOpen(url: target.url, site: site, channel: chain.channelName)
             self.loadTarget(target, controller: controller, channelID: id, generation: gen)
         }
     }
@@ -263,6 +305,13 @@ enum LiveTVGlassStreamSettle {
             stop(release: false)
             return
         }
+        stall.reset()
+        open(channel: channel, model: model, stopReason: "preview-switch", site: "preview")
+    }
+
+    /// The one open of a channel: stop, resolve, close gate, lock check, load. 2.5 T4: also a frozen picture's reopen.
+    private func open(channel: IPTVBaseChannel, model: LiveTVGlassModel, stopReason: String, site: String) {
+        Self.current = self // 2.5 T6
         generation &+= 1
         let gen = generation
         resolveTask?.cancel()
@@ -270,9 +319,10 @@ enum LiveTVGlassStreamSettle {
         // 2.3 T20: only a stop that ended a stream restarts the settle; an idle engine keeps the earlier time.
         LiveTVGlassLiveTrace.start() // 2.4 T29: a glass load site
         if let controller, controller.engine.state != .idle {
-            LiveTVGlassStreamSettle.noteStop(reason: "preview-switch", url: target?.url) // 2.3 T24 (R4-3)
+            LiveTVGlassStreamSettle.noteStop(reason: stopReason, url: target?.url) // 2.3 T24 (R4-3)
         }
         controller?.stop()
+        opened = Opened(channel: channel, model: model) // 2.5 T4
         channelID = channel.id
         hasFrame = false
         errorMessage = nil
@@ -309,10 +359,11 @@ enum LiveTVGlassStreamSettle {
                 self.stop(release: false)
                 return
             }
-            LiveTVGlassLiveTrace.noteOpen(url: resolved.url, site: "preview", channel: channel.name) // 2.4 T29
+            LiveTVGlassLiveTrace.noteOpen(url: resolved.url, site: site, channel: channel.name) // 2.4 T29
             self.refusalChain = RefusalChain( // 2.4 T29 (F4): this start's chain
                 openUptime: LiveTVGlassStreamSettle.nowUptime,
                 lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime, // 2.4 T32 (R6-4): was lastStopUptime
+                lastHeldStop: LiveTVGlassStreamSettle.lastHeldStopUptime, // 2.5 T4
                 channelName: channel.name,
                 isLockedOut: { [weak model] in model?.isChannelLockedOut(channel) ?? true }
             )
@@ -390,6 +441,7 @@ enum LiveTVGlassStreamSettle {
         if release {
             controller = nil
         }
+        opened = nil
         channelID = nil
         hasFrame = false
         errorMessage = nil
@@ -417,6 +469,7 @@ enum LiveTVGlassStreamSettle {
         resolveTask?.cancel()
         resolveTask = nil
         self.controller = nil
+        opened = nil
         channelID = nil
         hasFrame = false
         errorMessage = nil
@@ -433,8 +486,15 @@ enum LiveTVGlassStreamSettle {
         )
     }
 
-    /// IPTVLiveView.swift:3151-3182: adopts the engine fullscreen handed back.
-    func adopt(_ returned: IPTVLivePreviewHandoffStore.ReturnSession, providerName: String) {
+    /// IPTVLiveView.swift:3151-3182: adopts the engine fullscreen handed back. 2.5 T4: `channel` and `model` open it again
+    /// after a frozen picture; without a channel (no longer in the lineup) that ends as "No picture".
+    func adopt(
+        _ returned: IPTVLivePreviewHandoffStore.ReturnSession,
+        providerName: String,
+        channel: IPTVBaseChannel?,
+        model: LiveTVGlassModel?
+    ) {
+        Self.current = self // 2.5 T6
         generation &+= 1
         let gen = generation
         resolveTask?.cancel()
@@ -443,6 +503,8 @@ enum LiveTVGlassStreamSettle {
         let id = returned.channelID
         self.providerName = providerName
         LiveTVGlassGapJump.apply(.glassPreview, to: returned.engine) // 2.5 T3: on already from the player, off from Multiview
+        stall.reset(unknownGapsMs: LiveTVGlassGapJump.unknownGapsMs(of: returned.engine)) // 2.5 T4
+        opened = channel.map { Opened(channel: $0, model: model) }
         let adopted = IPTVInlineAetherPreviewController(
             adopting: returned.engine,
             probe: returned.probe,
@@ -486,7 +548,9 @@ enum LiveTVGlassStreamSettle {
         let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
         let engine = controller?.engine
         let soundOnly = engine?.state == .playing && controller?.lastProbe?.videoCodecID == 0
+        // 2.5 T4 (D191): waiting for the late try is not "no picture"; the 20 s start at its open.
         let waiting = !hasFrame && errorMessage == nil && screenActive && !soundOnly
+            && refusalChain?.waitsForLateTry != true
         if waitingWatch.sample(nowMs: nowMs, waiting: waiting) != nil {
             endAsNoPicture()
             return
@@ -494,18 +558,57 @@ enum LiveTVGlassStreamSettle {
         let ended = hasFrame && (engine?.playbackPhase == .ended || engine?.state == .ended) && errorMessage == nil
         if endedWatch.sample(nowMs: nowMs, waiting: ended) != nil {
             endAsNoPicture()
+            return
         }
+        if let engine { sampleStall(engine, nowMs: nowMs, ended: ended) }
+    }
+
+    /// 2.5 T4 (D190): a picture that froze after it had shown. Before the first picture, a reopen's too, only the 20 s
+    /// clock above counts.
+    private func sampleStall(_ engine: AetherEngine, nowMs: Int64, ended: Bool) {
+        let seconds = engine.currentTime
+        let action = stall.sample(nowMs: nowMs, LiveTVGlassPreviewStall.Reading(
+            renderedFrames: frames.sample(engine: engine, loadGeneration: generation, nowMs: nowMs),
+            positionMs: seconds.isFinite ? Int64(seconds * 1_000) : 0,
+            eligible: hasFrame && errorMessage == nil && screenActive && !ended,
+            playing: engine.playbackPhase == .playing,
+            hasVideo: engine.videoRoute != .audio && engine.videoRoute != .none,
+            insideGap: engine.isInsideLiveSourceGap,
+            seeking: engine.state == .seeking
+        ))
+        switch action {
+        case .none:
+            return
+        case .reopen(let stalledMs, let tryNumber, _, _):
+            let path = stalledMs != nil ? "frozen-sound" : "no-frames"
+            reopenStalled(stopReason: "preview-stall-\(path)-\(tryNumber)/\(LiveTVGlassStallPolicy.MAX_TRIES)")
+        case .giveUp:
+            endAsNoPicture(stopReason: "preview-stall-gave-up")
+        }
+    }
+
+    private func reopenStalled(stopReason: String) {
+        guard let opened, let model = opened.model else {
+            endAsNoPicture(stopReason: "preview-stall-no-channel")
+            return
+        }
+        guard !model.isChannelLockedOut(opened.channel) else {
+            stop(release: false)
+            return
+        }
+        stall.noteReopened()
+        open(channel: opened.channel, model: model, stopReason: stopReason, site: "preview-stall")
     }
 
     /// Android LiveTvScreen.kt endAsNoPicture: stop, clear the picture, say "No picture"; the channel
     /// stays chosen so nothing reopens until another start.
-    private func endAsNoPicture() {
+    private func endAsNoPicture(stopReason: String = "preview-nopicture") {
         generation &+= 1
         resolveTask?.cancel()
         resolveTask = nil
         // 2.3 T25 (review 5 R5-2): this teardown closes a client too, so the next open waits the shared settle.
         if let controller, controller.engine.state != .idle {
-            LiveTVGlassStreamSettle.noteStop(reason: "preview-nopicture", url: target?.url)
+            LiveTVGlassStreamSettle.noteStop(reason: stopReason, url: target?.url)
         }
         controller?.stop()
         hasFrame = false

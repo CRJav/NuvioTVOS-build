@@ -10,10 +10,16 @@ enum LiveTVGlassEntryKeys {
         .menu, .upArrow, .downArrow, .leftArrow, .rightArrow, .pageUp, .pageDown,
     ]
 
+    /// Menu leaves the source picker and never moves its highlight.
+    static let movePressTypes: [UIPress.PressType] = pressTypes.filter { $0 != .menu }
+
     private(set) static var count = 0
+    /// Only the arrows and page up/down, for the source picker (2.5 T21).
+    private(set) static var moves = 0
     private static weak var recognizer: LiveTVGlassEntryKeyRecognizer?
 
-    /// Once per window; called with each checked claim, so never with Streaming Home off.
+    /// Once per window; called with each checked claim of Live TV, so never with Streaming Home off, and by the source
+    /// picker in every profile. It takes nothing: every key works as without it.
     static func install(on window: UIWindow?) {
         guard let window, recognizer?.view !== window else { return }
         if let old = recognizer { old.view?.removeGestureRecognizer(old) }
@@ -22,7 +28,10 @@ enum LiveTVGlassEntryKeys {
         recognizer = new
     }
 
-    fileprivate static func noteKeyDown() { count &+= 1 }
+    static func noteKeyDown(_ types: [UIPress.PressType]) {
+        count &+= 1
+        if types.contains(where: movePressTypes.contains) { moves &+= 1 }
+    }
 }
 
 /// Sees the key-down and fails at once, as `ActivityGestureRecognizer` (AmbientMode.swift) does on the same window: it
@@ -38,7 +47,7 @@ private final class LiveTVGlassEntryKeyRecognizer: UIGestureRecognizer {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
-        LiveTVGlassEntryKeys.noteKeyDown()
+        LiveTVGlassEntryKeys.noteKeyDown(presses.map(\.type))
         state = .failed
     }
 

@@ -89,10 +89,12 @@ enum LiveTVGlassDvrLoginStore {
 
     /// Android `save` (`:77-89`): stores `login` with its server normalised. The stored auto-delete rule is kept only
     /// when the server is the same; a different server resets it to keep forever. `login.autoDeleteRule` is ignored.
+    /// 2.5 T6: `servers` remembers the server, also after `clear`.
     static func save(
         _ login: LiveTVGlassDvrLogin,
         profileID: String?,
-        storage: LiveTVGlassDvrLoginStorage = LiveTVGlassDvrKeychainStorage()
+        storage: LiveTVGlassDvrLoginStorage = LiveTVGlassDvrKeychainStorage(),
+        servers: IPTVFilmServerStore = .init()
     ) throws {
         guard LiveTVGlassSwitch.isOn(profileID: profileID) else { throw LiveTVGlassDvrLoginStoreError.switchOff }
         guard let server = LiveTVGlassDvr.normalizeServerUrl(login.serverUrl) else { throw LiveTVGlassDvrLoginStoreError.invalidServerUrl }
@@ -101,6 +103,7 @@ enum LiveTVGlassDvrLoginStore {
         stored.serverUrl = server
         stored.autoDeleteRule = existing?.serverUrl == server ? existing?.autoDeleteRule : nil
         try write(stored, storage: storage)
+        servers.rememberRecordingServer(server) // 2.5 T6
     }
 
     /// Android `setAutoDeleteRule` (`:105-107`); nothing happens without a saved login.

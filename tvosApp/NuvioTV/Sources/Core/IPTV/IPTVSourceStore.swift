@@ -175,7 +175,7 @@ struct IPTVSourceStore {
     /// aren't read again, and the deletion is retried
     /// on the next load and at launch. A later successful save for the id
     /// replaces the whole Keychain item, which also clears the mark.
-    static func removeProfile(_ profileID: String, defaults: UserDefaults? = nil) {
+    static func removeProfile(_ profileID: String, defaults: UserDefaults? = nil, films: IPTVFilmStore = .shared) {
         guard !profileID.isEmpty else { return }
         let storage = defaultStorage
         profileGenerations.invalidate(profileID) {
@@ -196,6 +196,7 @@ struct IPTVSourceStore {
         IPTVHomeLiveSnapshotStore.shared.removeProfile(profileID, defaults: settings)
         IPTVVODLibraryIndex.shared.removeProfile(profileID)
         IPTVLineupDiskCache.shared.removeProfile(profileID)
+        films.removeProfile(profileID) // 2.5 T6
     }
 
     /// Retries every deletion that failed earlier; called at launch.
@@ -208,7 +209,11 @@ struct IPTVSourceStore {
 
     /// Mark every retired slot before attempting the full wipe. A failed wipe
     /// leaves those slots unreadable and eligible for the normal retry path.
-    static func removeAllSources(profileIDs: [String], removeAll: () throws -> Void = IPTVKeychainStorage.removeAll) {
+    static func removeAllSources(
+        profileIDs: [String],
+        films: IPTVFilmStore = .shared,
+        removeAll: () throws -> Void = IPTVKeychainStorage.removeAll
+    ) {
         let ids = Set(profileIDs.filter { !$0.isEmpty })
         profileGenerations.invalidate(ids) {
             for id in ids { pendingRemovals.insert(id) }
@@ -220,6 +225,7 @@ struct IPTVSourceStore {
             }
         }
         IPTVLineupDiskCache.shared.removeAll()
+        films.removeAll() // 2.5 T6
         IPTVVODLibraryIndex.shared.clearAll()
         postSourcesDidChange()
     }

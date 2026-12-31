@@ -77,9 +77,11 @@ enum DetailsPlaybackPrewarmPolicy {
         usesExternalPlayer: Bool,
         isPlayableMovieOrEpisode: Bool,
         isLiveOrSports: Bool,
-        isSavedPlaybackTarget: Bool = false
+        isSavedPlaybackTarget: Bool = false,
+        isProviderFilmCopy: Bool = false // 2.5 T9: a Live TV provider's film: its one connection is the player's
     ) -> Bool {
         guard let url,
+              !isProviderFilmCopy,
               backgroundStreamPreFetchEnabled,
               smartStreamSelectionEnabled || isSavedPlaybackTarget,
               !usesExternalPlayer,

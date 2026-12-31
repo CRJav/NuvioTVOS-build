@@ -25,6 +25,7 @@ import Foundation
 
     let profileID: String
     private let store = IPTVSourceStore()
+    var films: LiveTVGlassFilmRefresher = .shared // 2.5 T6; tests put in their own
 
     init?(profileID: String) {
         guard !profileID.isEmpty, LiveTVGlassSwitch.isOn(profileID: profileID) else { return nil }
@@ -73,6 +74,11 @@ import Foundation
             }
             if !edit.renameOnly {
                 IPTVLineupDiskCache.shared.removeSource(profileID: profileID, sourceID: id)
+            }
+            // 2.5 T6: film numbers belong to an account on a server; a new name or password keeps the films.
+            let saved = list[index]
+            if saved.kind != existing.kind || saved.playlistURL != existing.playlistURL || saved.username != existing.username {
+                films.forget(profileID: profileID, sourceID: id)
             }
             return .saved(id)
         } catch {
@@ -171,6 +177,10 @@ import Foundation
         }
         // Last refresh times.
         LiveTVGlassRefreshStore(profileID: profileID)?.remove(sourceID: id)
+        // 2.5 T6: films, what is known about them, and a running or waiting refresh.
+        films.forget(profileID: profileID, sourceID: id)
+        LiveTVGlassUseVodStore(profileID: profileID)?.set(true, sourceID: id) // 2.5 T7: on is stored as nothing
+        IPTVFilmQualityStore(profileID: profileID)?.remove(sourceID: id) // 2.5 T9
         postSettingsDataChange()
         return .saved(id)
     }

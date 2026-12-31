@@ -3722,6 +3722,7 @@ struct ContentView: View {
             }
             return
         }
+        IPTVFilmStart.shared.started(url.absoluteString) // 2.5 T9
         playbackIsActionPlaybackSession = isActionPlaybackSession
         playbackIsUntrackedPlayback = isUntrackedPlayback
         // The calendar episode focus applies to the first open only.
@@ -5298,6 +5299,7 @@ struct ContentView: View {
     /// `excludingURLs` skips sources already tried this session (failover).
     /// Returns true when a stream matches the preferred binge group and is eligible
     /// for automatic selection, letting `collectStreams` return before slower add-ons finish.
+    /// Never for a Live TV provider's copy: it is only for when no other source comes (2.5 T8).
     nonisolated static func streamMatchesPreferredBingeGroup(
         _ stream: NuvioStream,
         preferredBingeGroup: String,
@@ -5306,7 +5308,7 @@ struct ContentView: View {
         cachedOnly: Bool,
         excludingURLs: Set<String> = []
     ) -> Bool {
-        guard !stream.isNotPlayable else { return false }
+        guard !stream.isNotPlayable, !stream.isProviderCopy else { return false }
         let target = preferredBingeGroup.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return false }
         guard let candidateGroup = (stream.bingeGroup ?? StreamQualityTags.syntheticBingeGroup(for: stream))?
@@ -5582,7 +5584,8 @@ struct ContentView: View {
             preserveAddonStreams: preserveAddonOrder,
             includeUnknownCacheStatus: true,
             episodeTarget: episodeTarget,
-            preferAV1Sources: preferAV1Sources
+            preferAV1Sources: preferAV1Sources,
+            ordersGroups: LiveTVGlassSwitch.isOn(in: store)
         )
     }
 

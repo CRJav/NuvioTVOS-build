@@ -12,6 +12,9 @@ private func cwLog(_ message: @autoclosure () -> String) {
 /// Only the provider's list knows them, and that list is in memory only. Until
 /// it is loaded, a metadata lookup can offer nothing but a title invented from
 /// the end of the id: a number.
+///
+/// 2.5 T9: with the profile's Live TV switch on, the stored film list (`IPTVFilmStore`) answers for a film the list in
+/// memory does not hold.
 enum ContinueWatchingProviderTitles {
     /// The loaded list does not hold this provider id, so a lookup would invent its title.
     static func isUnlisted(_ id: String) -> Bool {
@@ -28,12 +31,44 @@ enum ContinueWatchingProviderTitles {
     /// The row holds an invented title and the loaded list has another one. A
     /// series whose real title is its number is never one of these.
     static func needsRepair(_ meta: NuvioMeta) -> Bool {
-        listedTitle(forId: meta.id) != nil && isInvented(id: meta.id, name: meta.name)
+        // The name first: a row with a good title asks no list.
+        guard IPTVVODItem.isPortalVODContentID(meta.id),
+              meta.name == CinemetaCatalogRepository.fallbackTitle(forId: meta.id),
+              let listed = listedTitle(forId: meta.id) else { return false }
+        return listed != meta.name
+    }
+
+    /// What the stored film list knows about a film of one of the active profile's providers. Nil with the profile's
+    /// Live TV switch off, and on the main thread, where the store must not be asked: the film then counts as unknown,
+    /// and a stored row stays as it is.
+    static func storedFilm(forId id: String) -> NuvioMeta? {
+        guard IPTVVODItem.isPortalVODContentID(id), !Thread.isMainThread,
+              let profileID = WatchProgressLedger.activeProfileId,
+              LiveTVGlassSwitch.isOn(profileID: profileID),
+              let own = IPTVFilmPage(
+                contentID: id, type: "movie", title: nil, year: nil, tmdbID: nil, profileID: profileID
+              )?.ownFilm,
+              let film = IPTVFilmStore.shared.film(
+                streamID: own.streamID, profileID: profileID, sourceID: own.sourceID
+              ),
+              let sources = try? IPTVSourceStore().load(profileID: profileID),
+              sources.contains(where: { $0.id == own.sourceID }) else { return nil }
+        let name = IPTVFilmTitle.cleanedForDisplay(film.name)
+        guard !name.isEmpty else { return nil }
+        let year = film.year > 0 ? film.year : nil
+        return NuvioMeta(
+            id: id,
+            name: name,
+            tmdbId: film.tmdbID.flatMap { Int($0) },
+            type: "movie",
+            year: year,
+            releaseInfo: year.map { String($0) }
+        )
     }
 
     private static func listedTitle(forId id: String) -> String? {
         guard IPTVVODItem.isPortalVODContentID(id),
-              let name = IPTVVODLibraryIndex.shared.item(forContentID: id)?.name
+              let name = (IPTVVODLibraryIndex.shared.item(forContentID: id)?.name ?? storedFilm(forId: id)?.name)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty else { return nil }
         return name
@@ -73,7 +108,7 @@ enum ContinueWatchingBuilder {
     private static var rebuildTask: Task<Void, Never>?
     private static var generation: UInt = 0
     private static var attemptedArtworkRepairKeys: Set<String> = []
-    private static var titleRepairAskedFor: (profileId: String, listRevision: Int)?
+    private static var titleRepairAskedFor: (profileId: String, listRevision: Int, filmsRevision: Int)?
 
     static func needsArtwork(_ meta: NuvioMeta?) -> Bool {
         guard let meta else { return false }
@@ -287,16 +322,22 @@ enum ContinueWatchingBuilder {
         lock.unlock()
     }
 
-    /// True once per profile and list revision: a card the rebuild cannot repair (a kept Up Next card whose episodes
-    /// do not load) would otherwise ask again at every return to Home.
-    static func shouldAskForTitleRepair(profileId: String, listRevision: Int) -> Bool {
+    /// True once per profile and revision of its lists (the one in memory and the stored films): a card the rebuild
+    /// cannot repair (a kept Up Next card whose episodes do not load) would otherwise ask again at every return to Home.
+    static func shouldAskForTitleRepair(profileId: String, listRevision: Int, filmsRevision: Int = 0) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let asked = titleRepairAskedFor, asked.profileId == profileId, asked.listRevision == listRevision {
+        if let asked = titleRepairAskedFor, asked.profileId == profileId, asked.listRevision == listRevision,
+           asked.filmsRevision == filmsRevision {
             return false
         }
-        titleRepairAskedFor = (profileId, listRevision)
+        titleRepairAskedFor = (profileId, listRevision, filmsRevision)
         return true
+    }
+
+    /// Changes when the stored films of the profile do; always 0 with its Live TV switch off. Never on the main thread.
+    private static func filmsRevision(for profileId: String) -> Int {
+        LiveTVGlassSwitch.isOn(profileID: profileId) ? IPTVFilmStore.shared.revision(for: profileId) : 0
     }
 
     /// Asks for one rebuild if a card still shows an invented provider title that
@@ -308,7 +349,9 @@ enum ContinueWatchingBuilder {
             guard await hasRepairableProviderTitles(), isCurrentGeneration(requested) else { return }
             let profileId = WatchProgressLedger.activeProfileId ?? ""
             let listRevision = IPTVVODLibraryIndex.shared.revision(for: profileId)
-            guard shouldAskForTitleRepair(profileId: profileId, listRevision: listRevision) else { return }
+            guard shouldAskForTitleRepair(
+                profileId: profileId, listRevision: listRevision, filmsRevision: filmsRevision(for: profileId)
+            ) else { return }
             scheduleRebuild(reason: reason)
         }
     }
@@ -348,6 +391,7 @@ enum ContinueWatchingBuilder {
         // by this older derived row.
         let ledgerSnapshot = WatchProgressLedger.records()
         let providerListRevision = IPTVVODLibraryIndex.shared.revision(for: profileId ?? "")
+        let storedFilmsRevision = filmsRevision(for: profileId ?? "")
 
         let candidates = WatchProgressLedger.continueWatchingCandidates()
         let seeds = ContinueWatchingFeatureFlags.nextUpCardsEnabled
@@ -441,7 +485,8 @@ enum ContinueWatchingBuilder {
             persistedFirstPageIDs = Set(persistedFirstPageItems.map(\.meta.id))
         }
         // The list's own notice came while this pass had not stored its rows yet.
-        if IPTVVODLibraryIndex.shared.revision(for: profileId ?? "") != providerListRevision {
+        if IPTVVODLibraryIndex.shared.revision(for: profileId ?? "") != providerListRevision
+            || filmsRevision(for: profileId ?? "") != storedFilmsRevision {
             repairProviderTitlesIfNeeded(reason: "provider list arrived while building")
         }
 

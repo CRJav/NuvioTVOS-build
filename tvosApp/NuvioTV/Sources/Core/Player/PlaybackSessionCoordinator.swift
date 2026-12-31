@@ -152,6 +152,8 @@ final class PlaybackSessionCoordinator: ObservableObject {
             && PlaybackBackendPolicy.isRemoteHTTP(request.videoURL.absoluteString)
             && request.videoURL.pathExtension.lowercased() != "m3u8"
             && !PlaybackBackendPolicy.isDiscImage(request.videoURL.absoluteString, filename: request.filename)
+            // 2.5 T9: the cache opens connections of its own; a Live TV provider's film has one.
+            && IPTVFilmPlayedCopy.of(request.videoURL.absoluteString) == nil
     }
 
     func beginNewPlaybackCompletionSession(
@@ -418,10 +420,12 @@ final class PlaybackSessionCoordinator: ObservableObject {
     /// Re-attempts the last request after a recoverable Aether construction
     /// failure. Auto requests can simply be reloaded; explicit Aether requests
     /// use this action to retry without recreating the player view.
-    func retryLastLoad(startupBenchmarkToken: UUID? = nil) {
+    /// `resumePosition` replaces the request's own start; nil keeps it.
+    func retryLastLoad(startupBenchmarkToken: UUID? = nil, resumePosition: Double? = nil) {
         guard var request = lastRequest else { return }
         guard !userStopped else { return }
         request.startupBenchmarkToken = startupBenchmarkToken
+        if let resumePosition { request.resumePositionSeconds = resumePosition }
         lastRequest = request
         loadGeneration &+= 1
         aetherController?.onTerminalError = nil
@@ -869,6 +873,13 @@ final class PlaybackSessionCoordinator: ObservableObject {
         }
         if let request = lastRequest, !mpvSupportsRequest(request) {
             print("[PlaybackCoordinator] terminal Aether error on remote stream; suppressing MPV fallback: \(message)")
+            lastLoadError = message
+            return
+        }
+        // 2.5 T9: the provider refused its film or didn't answer: MPV would only ask it again, and Android's words be lost.
+        if let url = lastRequest?.videoURL.absoluteString, let copy = IPTVFilmPlayedCopy.of(url),
+           IPTVFilmErrorWords.message(info: aetherController?.engine.errorInfo, providerName: copy.providerName) != nil {
+            print("[PlaybackCoordinator] terminal Aether error from a film's provider; no MPV fallback")
             lastLoadError = message
             return
         }

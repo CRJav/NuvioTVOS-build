@@ -1400,7 +1400,12 @@ struct LiveTVGlassScreen: View {
             if let returnedChannel {
                 streamProbe.recordPlayback(channel: returnedChannel, sourceProbe: returned.probe, engine: returned.engine)
             }
-            preview.adopt(returned, providerName: returnedChannel.map { providerName(for: $0) } ?? "")
+            preview.adopt(
+                returned,
+                providerName: returnedChannel.map { providerName(for: $0) } ?? "",
+                channel: returnedChannel,
+                model: model
+            )
             focusReturnedChannel(channelID)
             return
         }

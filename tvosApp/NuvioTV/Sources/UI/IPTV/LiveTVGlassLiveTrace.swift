@@ -258,6 +258,11 @@ enum LiveTVGlassLiveTrace {
         return response.uptime >= opened
     }
 
+    /// 2.5 T4 (D191): the last answer to `url` since its latest open was "connections in use" or the stream limit.
+    static func refusedSinceOpen(_ url: URL) -> Bool {
+        respondedSinceOpen(url) && LiveTVGlassRefusalRetry.isRefusal(lastResponse(for: url)?.status)
+    }
+
     /// The ring (the previous file's lines first) for Export Diagnostics; empty when no trace was ever written.
     /// 2.4 T32 (R6-6): empty unless `start()` ran this process or the active profile's Live TV switch is on (no file
     /// read with the switch off; a cold return before any glass open still exports the previous process's lines, 8-8).
@@ -550,6 +555,24 @@ enum LiveTVGlassRefusalRetry {
     static let maxTries = 5
     static let windowSeconds = 5.0
     static let defaultDelay = 1.0
+    /// 2.5 T4 (D191): the provider counts a stream we stopped for about this long (measured on Android: about 17 s).
+    static let lateSeconds = 17.0
+
+    static func isRefusal(_ status: Int?) -> Bool { status == 503 || status == 429 }
+
+    /// 2.5 T4 (D191), asked when `decide` gives no retry: the wait until one last try `lateSeconds` after our own stop,
+    /// once per open; nil shows the refusal's words. Android `guidePreviewRefusalReopenDelayMs`.
+    static func lateDelay(
+        status: Int?,
+        alreadyAsked: Bool,
+        lastHeldStopUptime: TimeInterval?,
+        nowUptime: TimeInterval
+    ) -> TimeInterval? {
+        guard isRefusal(status), !alreadyAsked, let lastHeldStopUptime else { return nil }
+        let since = nowUptime - lastHeldStopUptime
+        guard since >= 0, since < lateSeconds else { return nil }
+        return lateSeconds - since
+    }
 
     /// Integer seconds clamped to 0.5...5; anything else (missing, HTTP-date form) is `defaultDelay`.
     static func retryAfterSeconds(_ header: String?) -> TimeInterval {
@@ -564,7 +587,7 @@ enum LiveTVGlassRefusalRetry {
         chainOpenUptime: TimeInterval?,
         lastStopUptime: TimeInterval?
     ) -> String? {
-        guard status == 503 || status == 429 else { return "not 503/429" }
+        guard isRefusal(status) else { return "not 503/429" }
         guard triesSoFar < maxTries else { return "tries \(maxTries)/\(maxTries)" }
         guard let chainOpenUptime else { return "no open" }
         guard let lastStopUptime else { return "no stop before" }

@@ -3990,7 +3990,10 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
 
     private func seekPreviewNetworkDecision(for purpose: SeekPreviewLane.Purpose) -> SeekPreviewNetworkPolicy.Decision {
         guard !isAwaitingEngineLoad else { return .busy }
-        if purpose == .chapter { return SeekPreviewNetworkPolicy.chapterThumbnails() }
+        // 2.5 T9: a provider film's chapter stills wait for the pause, like its seek previews.
+        if purpose == .chapter, thumbnailSourceContext?.isProviderFilmCopy != true {
+            return SeekPreviewNetworkPolicy.chapterThumbnails()
+        }
         return secondConnectionDecision(
             duringPlayback: SeekPreviewNetworkPolicy.beyondBufferEnabled,
             forwardBufferSeconds: engine.liveTelemetry?.forwardBufferSeconds)
@@ -4004,7 +4007,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         let phase = engine.playbackPhase
         let containerBitrate = engine.sourceVideoBitrate > 0 ? Double(engine.sourceVideoBitrate) / 1_000_000 : nil
         return SeekPreviewNetworkPolicy.aether(
-            beyondBuffer: duringPlayback,
+            beyondBuffer: duringPlayback && thumbnailSourceContext?.isProviderFilmCopy != true, // 2.5 T9
             isPaused: phase == .paused && !isTransportPlaying,
             pausedFor: previewPausedSince.map { Date().timeIntervalSince($0) },
             isPlaying: phase == .playing,
@@ -6359,7 +6362,8 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             isLive: request.isLiveStream,
             isKnownHLS: isRemoteHLS
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(request.httpHeaderSourceURL),
-            streamKey: streamKey
+            streamKey: streamKey,
+            isProviderFilmCopy: IPTVFilmPlayedCopy.of(request.videoURL.absoluteString) != nil
         )
         resetHybridThumbnailState(generation: generation, streamKey: streamKey)
         resetSoftwareFrameExtractor()
@@ -6613,7 +6617,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             generatesBackgroundScrubPreviews: generatesBackgroundScrubPreviews,
             confirmAtmos: !isLive,
             sequentialOrigin: forceSequentialOrigin || request.forceSequentialOrigin,
-            maxConcurrentSourceRequests: isRemote || isUsenetStream || isTorrentStream ? 1 : nil,
+            maxConcurrentSourceRequests: Self.maxConcurrentSourceRequests(
+                isRemote: isRemote,
+                isUsenetStream: isUsenetStream,
+                isTorrentStream: isTorrentStream
+            ),
             heldSourceConnection: Self.usesHeldSourceConnection(
                 isLocalPlaybackCache: isLocalPlaybackCache,
                 isRemote: isRemote,
@@ -7953,6 +7961,14 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         isTorrentStream: Bool = false
     ) -> Bool {
         (!isLocalPlaybackCache && isRemote) || isUsenetStream || isTorrentStream
+    }
+
+    nonisolated static func maxConcurrentSourceRequests(
+        isRemote: Bool,
+        isUsenetStream: Bool,
+        isTorrentStream: Bool
+    ) -> Int? {
+        isRemote || isUsenetStream || isTorrentStream ? 1 : nil
     }
 
     /// Upscaling stays enabled by default; users can opt out in Settings.

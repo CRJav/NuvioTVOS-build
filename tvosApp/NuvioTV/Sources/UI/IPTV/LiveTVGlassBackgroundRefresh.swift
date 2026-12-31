@@ -131,6 +131,8 @@ enum LiveTVGlassBackgroundRefresh {
                 if outcome.failed { failures += 1 } else { reloaded += 1 }
             }
         }
+        // 2.5 T6: the film lists that are due, after the channels.
+        failures += await LiveTVGlassFilmRefresher.shared.runDueJobs(profileID: profileID).failed
         let expired = Task.isCancelled
         var status = loadStatus()
         status.lastRunAt = Date()
@@ -207,6 +209,9 @@ struct LiveTVGlassBackgroundRefreshDriver: View {
     let profileIDs: [String]
 
     @AppStorage(LiveTVGlassSwitch.storageKey) private var on = LiveTVGlassSwitch.defaultValue
+    // 2.5 T6: a return to the foreground looks for film lists that are due.
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var wasInBackground = false
 
     var body: some View {
         Color.clear
@@ -220,9 +225,24 @@ struct LiveTVGlassBackgroundRefreshDriver: View {
             }
             .onChange(of: on) { _, _ in sync() }
             .onChange(of: profileIDs) { _, _ in sync() }
+            .onChange(of: scenePhase) { _, phase in // 2.5 T6
+                if phase == .background {
+                    wasInBackground = true
+                } else if phase == .active, wasInBackground {
+                    wasInBackground = false
+                    checkFilms()
+                }
+            }
     }
 
     private func sync() {
         LiveTVGlassBackgroundRefresh.sync(activeProfileID: profileID, profileIDs: profileIDs)
+        checkFilms()
+    }
+
+    /// 2.5 T6: does nothing with the switch off.
+    private func checkFilms() {
+        guard let profileID else { return }
+        LiveTVGlassFilmRefresher.shared.checkAtStart(profileID: profileID)
     }
 }

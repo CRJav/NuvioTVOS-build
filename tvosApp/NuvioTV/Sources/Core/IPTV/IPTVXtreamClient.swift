@@ -451,6 +451,16 @@ struct IPTVXtreamClient {
         return try Self.parseSeriesInfo(data: data, credentials: credentials, series: series)
     }
 
+    func loadVODInfo(credentials: IPTVXtreamCredentials, streamID: String) async throws -> IPTVFilmDetails {
+        let data = try await request(
+            credentials: credentials,
+            action: "get_vod_info",
+            extra: [URLQueryItem(name: "vod_id", value: streamID)]
+        )
+        try Task.checkCancellation()
+        return try IPTVFilmDetails.parse(data)
+    }
+
     static func parseSeriesInfo(
         data: Data,
         credentials: IPTVXtreamCredentials,

@@ -162,6 +162,15 @@ import Combine
     }
 
     private func perform(_ key: Key, runID: UUID, source: IPTVSource, mode: Mode) async -> Outcome? {
+        // 2.5 T6: never together with this provider's film refresh (Android `LiveTvProviderRefreshLock`).
+        do {
+            try await LiveTVGlassProviderLock.shared.acquire(key)
+        } catch {
+            running.remove(key)
+            if runs[key]?.runID == runID { runs[key] = nil }
+            return nil
+        }
+        defer { LiveTVGlassProviderLock.shared.release(key) }
         let started = Date()
         let outcome: Outcome?
         switch mode {

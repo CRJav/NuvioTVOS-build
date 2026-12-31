@@ -40,6 +40,12 @@ enum LiveTVGlassStores {
     static let catchUpAfterTuneInKey = "nuvio.tv.livetv.glass.catchUpAfterTuneIn.v1"
     /// Favourite key to the epoch ms it was added (`LiveTVGlassFavoriteTimesStore`).
     static let favoriteAddedAtKey = "nuvio.tv.livetv.glass.favoriteAddedAt.v1"
+    /// 2.5 T6: what is known about each provider's film list (`LiveTVGlassFilmStateStore`).
+    static let filmsKey = "nuvio.tv.livetv.glass.films.v1"
+    /// 2.5 T7: the providers with "Use VOD" off (`LiveTVGlassUseVodStore`).
+    static let useVodOffKey = "nuvio.tv.livetv.glass.useVodOff.v1"
+    /// 2.5 T9: what was seen while film copies played (`IPTVFilmQualityStore`).
+    static let filmQualityKey = "nuvio.tv.livetv.glass.filmQuality.v1"
 
     private static let allKeys = [
         groupsKey, lockedFoldersKey, pinHashKey, pinSaltKey, remindersKey,
@@ -47,7 +53,8 @@ enum LiveTVGlassStores {
         streamQualityKey,
         guideThemeKey, showCountryPrefixKey, showFpsCounterKey, openToKey, openToFolderKey,
         lastDestinationKey, previewBeforeFullScreenKey, startOnLastChannelKey, favoriteAddedAtKey,
-        backupEnabledKey, backupAfterKey, rejoinAfterColdStartKey, catchUpAfterTuneInKey
+        backupEnabledKey, backupAfterKey, rejoinAfterColdStartKey, catchUpAfterTuneInKey,
+        filmsKey, useVodOffKey, filmQualityKey // 2.5 T6, T7, T9
     ]
 
     /// Posted by `LiveTVGlassProviders` after it writes favourites or a removed provider's data;
@@ -416,6 +423,73 @@ struct LiveTVGlassRefreshStore {
 
     private func save(_ times: [String: LiveTVGlassRefreshTime]) {
         LiveTVGlassStores.saveJSON(times, isEmpty: times.isEmpty, key: LiveTVGlassStores.refreshTimesKey, defaults: defaults)
+    }
+}
+
+// MARK: - Film lists (2.5 T6)
+
+/// What is known about each provider's film list. Not in Caches, where the films are and tvOS may clear them.
+struct LiveTVGlassFilmStateStore {
+    let defaults: UserDefaults
+
+    init?(profileID: String) {
+        guard let defaults = LiveTVGlassStores.defaults(profileID: profileID) else { return nil }
+        self.defaults = defaults
+    }
+
+    /// Keyed by source UUID string.
+    func load() -> [String: IPTVFilmRemembered] {
+        LiveTVGlassStores.loadJSON(
+            [String: IPTVFilmRemembered].self, key: LiveTVGlassStores.filmsKey, defaults: defaults
+        ) ?? [:]
+    }
+
+    func save(_ remembered: IPTVFilmRemembered, sourceID: UUID) {
+        var all = load()
+        all[sourceID.uuidString] = remembered
+        save(all)
+    }
+
+    func remove(sourceID: UUID) {
+        var all = load()
+        guard all.removeValue(forKey: sourceID.uuidString) != nil else { return }
+        save(all)
+    }
+
+    private func save(_ all: [String: IPTVFilmRemembered]) {
+        LiveTVGlassStores.saveJSON(all, isEmpty: all.isEmpty, key: LiveTVGlassStores.filmsKey, defaults: defaults)
+    }
+}
+
+/// A provider's "Use VOD" (2.5 T7; Android showMoviesOnMoviePages, default on). Beside the shared provider record, never
+/// in it: only the providers that are off are stored. Off hides the provider's films and stops their refresh by itself;
+/// the provider menu's own "Refresh movie list" still runs.
+struct LiveTVGlassUseVodStore {
+    let defaults: UserDefaults
+
+    init?(profileID: String) {
+        guard let defaults = LiveTVGlassStores.defaults(profileID: profileID) else { return nil }
+        self.defaults = defaults
+    }
+
+    /// Whether this provider's films must not be shown. False with the profile's Live TV switch off. Any thread.
+    static func hidesFilms(sourceID: UUID, profileID: String) -> Bool {
+        guard LiveTVGlassSwitch.isOn(profileID: profileID), let store = Self(profileID: profileID) else { return false }
+        return !store.isOn(sourceID: sourceID)
+    }
+
+    func isOn(sourceID: UUID) -> Bool { !off.contains(sourceID.uuidString) }
+
+    func set(_ on: Bool, sourceID: UUID) {
+        var ids = off
+        if on { ids.remove(sourceID.uuidString) } else { ids.insert(sourceID.uuidString) }
+        LiveTVGlassStores.saveJSON(
+            ids.sorted(), isEmpty: ids.isEmpty, key: LiveTVGlassStores.useVodOffKey, defaults: defaults
+        )
+    }
+
+    private var off: Set<String> {
+        Set(LiveTVGlassStores.loadJSON([String].self, key: LiveTVGlassStores.useVodOffKey, defaults: defaults) ?? [])
     }
 }
 

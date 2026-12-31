@@ -433,6 +433,15 @@ class PlayerViewModel: ObservableObject {
     var liveTVGlassChangeInFlight: Bool { liveTVGlassChangeToken != nil }
     /// 2.3 T20: a glass reopen's open, held for the stream settle (`LiveTVGlassStreamSettle`); a new reopen cancels it.
     private var liveTVGlassReopenTask: Task<Void, Never>?
+    /// 2.5 T9: a provider film's load, held until the server has seen our own live stream close. Nil with the switch off.
+    private var providerFilmGateTask: Task<Void, Never>?
+    /// 2.5 T9: what the last failure of a provider's film copy says, for its own address only; nil sentence: ordinary text.
+    private var providerFilmFailure: (url: String, sentence: String?, httpStatus: Int?)?
+    /// 2.5 T9: `IPTVFilmPlayedCopy.of` the active address, asked once per address.
+    private var providerFilmLookup: (url: String, copy: IPTVFilmPlayedCopy?)?
+    /// 2.5 T9: waits for the picture of a provider's film copy to measure it, once per address (Android `recordedForUrl`).
+    private var providerFilmMeasureTask: Task<Void, Never>?
+    private var measuredProviderFilmURL: String?
     /// 2.3 T7: the 1 Hz stall watch loop (Android `startLiveStallWatch`); runs while the glass context is set.
     private var liveTVGlassWatchTask: Task<Void, Never>?
     /// 2.4 T109: reads the distance to the live edge every `CATCH_UP_LOOK_MS`; runs only while 1.05x does.
@@ -474,7 +483,9 @@ class PlayerViewModel: ObservableObject {
     /// 2.4 T29 (F4): the refusal retry chain (`LiveTVGlassRefusalRetry`): tries so far, and the uptime of the chain's
     /// first (non-retry) open with the glass stop seen then (the retries' own stops do not move it).
     private var liveTVGlassRefusalTries = 0
-    private var liveTVGlassRefusalChain: (openUptime: TimeInterval, lastStop: TimeInterval?)?
+    /// 2.5 T4 (D191): and the last stop that held a connection; `AskedLate`: this chain's one try at 17 s was used.
+    private var liveTVGlassRefusalChain: (openUptime: TimeInterval, lastStop: TimeInterval?, lastHeldStop: TimeInterval?)?
+    private var liveTVGlassRefusalAskedLate = false
     /// 2.3 T9: "Catch up after tune-in" (Android `liveTuneIn`, `P/PlayerLiveTuneIn.kt:75-170`, catch-up fields only);
     /// stepped by the T7 watch. Never touched with the switch off (the watch does not run).
     private let liveTVGlassTuneIn = LiveTVGlassTuneInRuntime()
@@ -1375,6 +1386,7 @@ class PlayerViewModel: ObservableObject {
     private func updateCoordinatorLoadError(_ error: String?) {
         let previousError = playbackStartupError
         if let error {
+            noteProviderFilmFailure() // 2.5 T9: also when no source is left and the failover below is not asked
             loadWatchdogTask?.cancel()
             loadWatchdogTask = nil
             isAwaitingStreamStart = false
@@ -1414,6 +1426,10 @@ class PlayerViewModel: ObservableObject {
         if isFailingOver || isReloadingStream || isSwitchingSource || (!hasRenderedFirstFrame && reloadCurrentStream != nil && reloadAttempts < Self.maxReloadAttempts) {
             return nil
         }
+        // 2.5 T9: a provider's film copy with Android's words (nil for every other film).
+        if let failure = providerFilmFailure, let sentence = failure.sentence, failure.url == activeStreamURL, hasPlaybackError {
+            return IPTVFilmErrorWords.diagnostic(sentence, httpStatus: failure.httpStatus)
+        }
         if let startupError = playbackStartupError {
             return PlaybackErrorDiagnostic.analyze(
                 errorMessage: startupError,
@@ -1433,7 +1449,149 @@ class PlayerViewModel: ObservableObject {
         return nil
     }
 
-    func retryPlaybackStartup() {
+    // MARK: A provider's film copy (2.5 T9)
+
+    private var hasPlaybackError: Bool {
+        if playbackStartupError != nil { return true }
+        if case .error = status { return true }
+        return false
+    }
+
+    /// Nil for every other stream, and always with the switch off.
+    private var activeProviderFilmCopy: IPTVFilmPlayedCopy? {
+        guard let url = activeStreamURL else { return nil }
+        if let known = providerFilmLookup, known.url == url { return known.copy }
+        let copy = IPTVFilmPlayedCopy.of(url)
+        providerFilmLookup = (url, copy)
+        return copy
+    }
+
+    /// The viewer picked this copy (or opened the provider's own film): its failure starts no other source.
+    private var stopsAtProviderFilmFailure: Bool {
+        guard let url = activeStreamURL else { return false }
+        return IPTVFilmStart.stopsAtFailure(
+            kind: IPTVFilmStart.shared.kind(of: url), isProviderCopy: activeProviderFilmCopy != nil
+        )
+    }
+
+    /// Reads the engine's error while it is still there. A later path of the same failure may find none: the first stays.
+    private func noteProviderFilmFailure() {
+        guard let url = activeStreamURL, let copy = activeProviderFilmCopy,
+              IPTVFilmStart.shared.kind(of: url) != .library else { return }
+        let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
+        let sentence = IPTVFilmErrorWords.message(info: info, providerName: copy.providerName)
+        guard sentence != nil || providerFilmFailure?.url != url else { return }
+        let httpStatus = info.flatMap { LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode) }
+        providerFilmFailure = (url, sentence, httpStatus)
+    }
+
+    private static let providerFilmLooks = 10
+
+    /// Records what a provider's film copy really is (Android `rememberIptvCopyQualityRecorder`). Asked once per load.
+    private func measureProviderFilm() {
+        guard !isLiveStream, let url = activeStreamURL, url != measuredProviderFilmURL,
+              let copy = activeProviderFilmCopy, let key = IPTVFilmQualityStore.key(of: copy),
+              let profileID = ProfileSettings.activeProfileID else { return }
+        providerFilmMeasureTask?.cancel()
+        providerFilmMeasureTask = Task { @MainActor [weak self] in
+            var looks = 0
+            while looks <= Self.providerFilmLooks {
+                do {
+                    guard let self, !Task.isCancelled, !self.didShutdown, self.activeStreamURL == url else { return }
+                    if case .error = self.status { return }
+                    if self.hasRenderedFirstFrame, !self.didDetectReplacementStream,
+                       self.status == .playing || self.status == .paused {
+                        if let measured = self.measuredProviderFilm() {
+                            self.measuredProviderFilmURL = url
+                            self.recordProviderFilm(measured, copy: copy, key: key, url: url, profileID: profileID)
+                            return
+                        }
+                        looks += 1
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    /// Nil while the size isn't known. The size of the coded picture: Aether's `videoFrameSize` is a display size.
+    private func measuredProviderFilm() -> IPTVFilmMeasuredQuality? {
+        let width: Int, height: Int, codec: String?
+        if activeEngineKind == .aether {
+            guard let source = aetherController?.engine else { return nil }
+            (width, height, codec) = (Int(source.sourceVideoWidth), Int(source.sourceVideoHeight), source.sourceVideoCodecName)
+        } else {
+            let decoded = playerController.videoFrameSize
+            (width, height, codec) = (Int(decoded.width), Int(decoded.height), nil)
+        }
+        guard width > 0, height > 0 else { return nil }
+        let shown = engine.playbackDebugInfo
+        return IPTVFilmMeasuredQuality.of(
+            width: width, height: height, videoCodec: codec ?? shown.videoCodec, dynamicRange: shown.hdr,
+            audioCodec: shown.audioSourceCodec, audioChannels: shown.audioSourceChannels
+        )
+    }
+
+    private func recordProviderFilm(
+        _ measured: IPTVFilmMeasuredQuality, copy: IPTVFilmPlayedCopy, key: String, url: String, profileID: String
+    ) {
+        Task { @MainActor [weak self] in
+            let notice = await Task.detached(priority: .utility) { () -> String? in
+                IPTVFilmQualityStore(profileID: profileID)?.record(measured, for: key)
+                let copies = IPTVFilmStore.shared.copies(streamID: copy.filmID, profileID: profileID, sourceID: copy.sourceID)
+                return copies.first { $0.accountID == copy.accountID && $0.streamID == copy.copyStreamID }
+                    .flatMap { measured.mismatchNotice(category: $0.category) }
+            }.value
+            // The film's page behind the player reads its list again.
+            NotificationCenter.default.post(
+                name: LiveTVGlassFilmRefresher.didUpdate, object: profileID, userInfo: ["sourceID": copy.sourceID]
+            )
+            guard let notice, let self, !self.didShutdown, self.activeStreamURL == url else { return }
+            self.showPlayerToast(notice)
+        }
+    }
+
+    /// Leaves the player as after the last source: every polled error path then only shows the error.
+    private func endAtProviderFilmFailure(reason: String) {
+        // The poll comes back here on every tick while the engine reports its error.
+        if case .error = status { return }
+        cancelPendingAdvanceResolution()
+        cancelLoadWatchdog()
+        cancelStartupBenchmark()
+        isFailingOver = false
+        isReloadingStream = false
+        isSwitchingSource = false
+        isAwaitingStreamStart = false
+        reloadAttempts = Self.maxReloadAttempts
+        if let meta = activeMeta {
+            let numbers = resolvedEpisodeNumbers
+            LastPlaybackStreamStore.remove(metaId: meta.id, season: numbers?.season, episode: numbers?.episode)
+        }
+        status = .error(reason)
+    }
+
+    /// Retry on that screen: the same copy again, where it stopped.
+    private func retryProviderFilm() {
+        let reached = lastStablePlaybackTime?.current ?? (didDetectReplacementStream ? 0 : time.current)
+        // Before the first picture there is none: the request keeps its own.
+        let resume = reached > 0 ? reached : nil
+        if let url = activeStreamURL { failedStreamURLs.remove(url) }
+        providerFilmFailure = nil
+        reloadAttempts = 0
+        isFailingOver = false
+        hasRenderedFirstFrame = false
+        didDetectReplacementStream = false
+        replacementStreamHits = 0
+        explicitSeekProgressCheckpoint = nil
+        if let resume {
+            pendingResumeSeconds = resume
+            didApplyResume = resume > 5
+        }
+        retryPlaybackStartup(resumePosition: resume)
+    }
+
+    /// `resumePosition` nil: where the failed request started.
+    func retryPlaybackStartup(resumePosition: Double? = nil) {
         guard !didShutdown else { return }
         if watchPartyPlayerBridge != nil, UIApplication.shared.applicationState == .active {
             watchPartyLifecycle.engineDidRestore()
@@ -1444,7 +1602,7 @@ class PlayerViewModel: ObservableObject {
         showPauseOverlay = false
         playbackStartupError = nil
         let startupToken = beginStartupBenchmark(title: activeMeta?.name ?? "")
-        sessionCoordinator.retryLastLoad(startupBenchmarkToken: startupToken)
+        sessionCoordinator.retryLastLoad(startupBenchmarkToken: startupToken, resumePosition: resumePosition)
         activeEngineKind = sessionCoordinator.activeBackend
         guard sessionCoordinator.lastLoadError == nil else {
             cancelStartupBenchmark(token: startupToken)
@@ -1553,6 +1711,10 @@ class PlayerViewModel: ObservableObject {
         // 2.3 T7: Retry on a glass live error screen reopens the channel (nil with the switch off).
         if liveTVGlassErrorScreen != nil {
             retryLiveTVGlassAfterGiveUp()
+            return
+        }
+        if hasPlaybackError, stopsAtProviderFilmFailure { // 2.5 T9
+            retryProviderFilm()
             return
         }
         if playbackStartupError != nil {
@@ -1874,8 +2036,45 @@ class PlayerViewModel: ObservableObject {
         streamDescription: String?,
         filename: String?,
         cacheFileIdentity: PlaybackCacheFileIdentity? = nil,
-        artworkURL: URL? = nil
+        artworkURL: URL? = nil,
+        liveCloseAwaited: Bool = false // 2.5 T9: set by the held load below only
     ) {
+        providerFilmGateTask?.cancel()
+        providerFilmGateTask = nil
+        providerFilmMeasureTask?.cancel()
+        providerFilmMeasureTask = nil
+        providerFilmFailure = nil
+        // 2.5 T9: one connection: a provider's film waits until the server has seen our own live stream close.
+        let lastLiveStop = LiveTVGlassStreamSettle.lastStopUptime
+        if !liveCloseAwaited, !isLiveStream,
+           IPTVFilmStart.waitsForLiveClose(
+               lastStop: lastLiveStop,
+               now: LiveTVGlassStreamSettle.nowUptime,
+               pending: LiveTVGlassLiveTrace.pendingCloseCount
+           ),
+           activeProviderFilmCopy != nil {
+            let heldURL = activeStreamURL
+            providerFilmGateTask = Task { @MainActor [weak self] in
+                await LiveTVGlassStreamSettle.waitRemainder(
+                    since: lastLiveStop, minimumSeconds: LiveTVGlassStreamSettle.serverCloseSeconds
+                )
+                guard !Task.isCancelled, let self, !self.didShutdown, self.activeStreamURL == heldURL else { return }
+                self.providerFilmGateTask = nil // a load cancels a held one: not this one
+                self.beginPrimaryLoad(
+                    for: url,
+                    httpHeaders: httpHeaders,
+                    streamName: streamName,
+                    streamDescription: streamDescription,
+                    filename: filename,
+                    cacheFileIdentity: cacheFileIdentity,
+                    artworkURL: artworkURL,
+                    liveCloseAwaited: true
+                )
+                // The caller's watchdog watches the load before this one.
+                self.startLoadWatchdog()
+            }
+            return
+        }
         let frameRateMode = ProfileSettings.current.string(forKey: SettingsKey.frameRateMatching) ?? "Always"
         let matchContent = frameRateMode.caseInsensitiveCompare("Off") != .orderedSame
         let contentId = activeMeta?.imdbId
@@ -3969,6 +4168,7 @@ class PlayerViewModel: ObservableObject {
     /// link reload, which resumes from `resumeFrom`).
     private func replaceStream(prepared: PreparedNextStream, episode: NuvioVideo?, resumeFrom: Double?) {
         guard let meta = activeMeta else { return }
+        IPTVFilmStart.shared.started(prepared.url.absoluteString) // 2.5 T9
         PlaybackTimelineRecorder.record(.playbackLoadRequested, engine: activeEngineKind)
         cancelSourcesFetch()
         if let episode, episode.id != currentEpisodeVideo?.id {
@@ -4196,7 +4396,9 @@ class PlayerViewModel: ObservableObject {
                 LastPlaybackStreamStore.remove(metaId: meta.id, season: numbers?.season, episode: numbers?.episode)
             }
             self.attemptFailover(
-                reason: "The source didn't start within \(elapsedTimeout) seconds. Every available source was tried.",
+                reason: self.stopsAtProviderFilmFailure // 2.5 T9: no other source was tried
+                    ? "The stream did not start within \(elapsedTimeout) seconds."
+                    : "The source didn't start within \(elapsedTimeout) seconds. Every available source was tried.",
                 toast: nil
             )
         }
@@ -4245,6 +4447,7 @@ class PlayerViewModel: ObservableObject {
         currentLoadStarted = true
         loadWatchdogTask?.cancel()
         loadWatchdogTask = nil
+        measureProviderFilm() // 2.5 T9
     }
 
     // MARK: Automatic source failover
@@ -4293,7 +4496,8 @@ class PlayerViewModel: ObservableObject {
     /// viable source (excluding failed URLs), and switch silently. The error
     /// overlay only appears when every candidate is exhausted.
     private func attemptFailover(reason: String, toast: String?) {
-        guard !isFailingOver, !didShutdown else { return }
+        // 2.5 T9: while a provider film's load is held, an error can only be the stream's before it.
+        guard !isFailingOver, !didShutdown, providerFilmGateTask == nil else { return }
         if Self.shouldSkipSourceFailoverForRenderedFrame(
             errorMessage: reason,
             hasRenderedFirstFrame: hasRenderedFirstFrame,
@@ -4304,6 +4508,12 @@ class PlayerViewModel: ObservableObject {
         // 2.3 T8: glass live never rotates silently; its open-error handler owns the error (nil context = switch off).
         if isLiveTVGlassPlayer {
             handleLiveTVGlassOpenError(reason)
+            return
+        }
+        // 2.5 T9: Android starts nothing else for a copy the viewer picked, before or after its first picture.
+        noteProviderFilmFailure()
+        if stopsAtProviderFilmFailure {
+            endAtProviderFilmFailure(reason: reason)
             return
         }
         guard !isStandalonePlaybackSession else {
@@ -4874,7 +5084,8 @@ class PlayerViewModel: ObservableObject {
         PictureInPictureManager.shared.refreshWatchPartyTimebase(for: sessionCoordinator)
         guard !didShutdown, activeEngineKind == sampledEngineKind,
               sessionCoordinator.loadGeneration == sampledLoadGeneration else { return }
-        if pendingAdvanceResolutionGeneration != nil {
+        // 2.5 T9: a held provider film has no load yet; the engine still shows the stream before it.
+        if pendingAdvanceResolutionGeneration != nil || providerFilmGateTask != nil {
             trailerEndConfirmation.reset()
             if status != .buffering { status = .buffering }
             return
@@ -5558,6 +5769,7 @@ class PlayerViewModel: ObservableObject {
            !didDetectReplacementStream {
             reloadAttempts = 0
             failedStreamURLs.removeAll()
+            providerFilmFailure = nil // 2.5 T9
         }
 
         let displayedRate = watchPartyPlayerBridge == nil ? c.currentSpeed : watchPartyControls?.canonicalRate
@@ -6241,6 +6453,10 @@ class PlayerViewModel: ObservableObject {
         detachWatchPartyPlayerBridge()
         cancelPendingAdvanceResolution()
         didShutdown = true
+        providerFilmGateTask?.cancel() // 2.5 T9
+        providerFilmGateTask = nil
+        providerFilmMeasureTask?.cancel()
+        providerFilmMeasureTask = nil
         liveTVGlassRecordingAuthRenewal?.cancel() // 2.4 T19 (R2-2)
         liveTVGlassRecordingAuthRenewal = nil
         resetOpeningSound()
@@ -8461,7 +8677,8 @@ class PlayerViewModel: ObservableObject {
         resetAudioSync()
         resetGeneratedSubtitles()
         SeekPreviewDiagnostics.shared.updateSync("")
-        guard !isTrailerPlaybackSession else {
+        // 2.5 T9: nor for a provider's film copy: its reader would be a second connection.
+        guard !isTrailerPlaybackSession, activeProviderFilmCopy == nil else {
             subtitleAutoSyncPlayback = nil
             return
         }
@@ -12011,18 +12228,27 @@ class PlayerViewModel: ObservableObject {
         if refusalStatus != nil, liveTVGlassRefusalChain == nil, let started = liveStreamStartedAt {
             liveTVGlassRefusalChain = (
                 openUptime: LiveTVGlassStreamSettle.nowUptime - Date().timeIntervalSince(started),
-                lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime // 2.4 T32 (R6-4): was lastStopUptime
+                lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime, // 2.4 T32 (R6-4): was lastStopUptime
+                lastHeldStop: LiveTVGlassStreamSettle.lastHeldStopUptime
             )
         }
-        if let delay = LiveTVGlassRefusalRetry.decide(
+        let soon = LiveTVGlassRefusalRetry.decide(
             status: refusalStatus,
             triesSoFar: liveTVGlassRefusalTries,
             chainOpenUptime: liveTVGlassRefusalChain?.openUptime,
             lastStopUptime: liveTVGlassRefusalChain?.lastStop,
             url: liveTVGlassActiveURL,
             site: "player"
-        ) {
-            liveTVGlassRefusalTries += 1
+        )
+        // 2.5 T4 (D191): else once more when the provider has let go of the stream we stopped.
+        let late = soon != nil ? nil : LiveTVGlassRefusalRetry.lateDelay(
+            status: refusalStatus,
+            alreadyAsked: liveTVGlassRefusalAskedLate,
+            lastHeldStopUptime: liveTVGlassRefusalChain?.lastHeldStop,
+            nowUptime: LiveTVGlassStreamSettle.nowUptime
+        )
+        if let delay = soon ?? late {
+            if soon != nil { liveTVGlassRefusalTries += 1 } else { liveTVGlassRefusalAskedLate = true }
             liveTVGlassErrorRetryTask?.cancel()
             liveTVGlassErrorRetryTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -12094,9 +12320,11 @@ class PlayerViewModel: ObservableObject {
     private func noteLiveTVGlassRefusalChainOpen(isRefusalRetry: Bool) {
         guard !isRefusalRetry else { return }
         liveTVGlassRefusalTries = 0
+        liveTVGlassRefusalAskedLate = false
         liveTVGlassRefusalChain = (
             openUptime: LiveTVGlassStreamSettle.nowUptime,
-            lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime // 2.4 T32 (R6-4): was lastStopUptime
+            lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime, // 2.4 T32 (R6-4): was lastStopUptime
+            lastHeldStop: LiveTVGlassStreamSettle.lastHeldStopUptime
         )
     }
 
@@ -12104,6 +12332,7 @@ class PlayerViewModel: ObservableObject {
     @MainActor
     private func resetLiveTVGlassRefusalChain() {
         liveTVGlassRefusalTries = 0
+        liveTVGlassRefusalAskedLate = false
         liveTVGlassRefusalChain = nil
     }
 
@@ -12700,6 +12929,8 @@ class PlayerViewModel: ObservableObject {
             if let meta = self.activeMeta {
                 BingeGroupStore.save(seriesId: meta.id, stream: stream)
             }
+            let address = prepared.url.absoluteString
+            if IPTVFilmPlayedCopy.of(address) != nil { IPTVFilmStart.shared.note(address, as: .picked) } // 2.5 T9
             self.replaceStream(prepared: prepared, episode: nil, resumeFrom: resume)
             if self.watchPartyPlayerBridge != nil {
                 await self.onWatchPartySourceChanged?()

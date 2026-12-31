@@ -60,6 +60,8 @@ enum PlaybackIdlePolicy {
 enum PlaybackWakeLock {
     private static var owners = Set<UUID>()
     private static var preventsIdle = true
+    /// A playback session exists, paused or in Picture in Picture too (2.5 T6, `LiveTVGlassFilmGate`).
+    static var isHeld: Bool { !owners.isEmpty }
     private static var reassertTimer: Timer?
 
     /// Reappearing views for the same session reuse its existing hold.

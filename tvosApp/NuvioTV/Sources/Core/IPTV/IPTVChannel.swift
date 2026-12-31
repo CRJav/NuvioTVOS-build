@@ -114,8 +114,16 @@ final class IPTVVODLibraryIndex: @unchecked Sendable {
 
     private let xtreamClient: IPTVXtreamClient
 
-    init(xtreamClient: IPTVXtreamClient = IPTVXtreamClient()) {
+    /// 2.5 T6: whether a source's films must not be asked for, by source and profile id. False for every source with the
+    /// profile's Live TV switch off.
+    private let skipsFilms: @Sendable (IPTVSource, String) -> Bool
+
+    init(
+        xtreamClient: IPTVXtreamClient = IPTVXtreamClient(),
+        skipsFilms: @escaping @Sendable (IPTVSource, String) -> Bool = { LiveTVGlassFilmServers.skipsFilms(of: $0, profileID: $1) }
+    ) {
         self.xtreamClient = xtreamClient
+        self.skipsFilms = skipsFilms
     }
 
     // MARK: - Profile & Cache Management
@@ -400,7 +408,8 @@ final class IPTVVODLibraryIndex: @unchecked Sendable {
             guard let self else { return }
             for source in sources {
                 if Task.isCancelled { return }
-                let needsMovies = force || self.isStale(sourceID: source.id, kind: .movie, profileID: profileID)
+                let needsMovies = (force || self.isStale(sourceID: source.id, kind: .movie, profileID: profileID))
+                    && !self.skipsFilms(source, profileID) // 2.5 T6
                 let needsSeries = force || self.isStale(sourceID: source.id, kind: .series, profileID: profileID)
                 async let moviesTask: Void = {
                     if needsMovies {
@@ -842,11 +851,14 @@ final class IPTVVODLibraryIndex: @unchecked Sendable {
         )
         guard !matches.isEmpty else { return [] }
 
+        let profileID = lock.withLock { self.profileID } ?? ""
         var streams: [NuvioStream] = []
         for item in matches {
             if Task.isCancelled { break }
             switch item.kind {
             case .movie:
+                // 2.5 T8: with the Live TV switch on, these are the providers' own groups (`IPTVFilmStreams`).
+                if item.sourceKind == .xtream, LiveTVGlassSwitch.isOn(profileID: profileID) { continue }
                 if let stream = Self.makeMovieStream(for: item) {
                     streams.append(stream)
                 }

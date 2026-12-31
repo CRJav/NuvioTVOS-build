@@ -146,6 +146,9 @@ import Combine
     @Published private(set) var guideOverrides: [String: String] = [:]
     /// Per-provider refresh state (2.2 T6), keyed by source id: this profile's `LiveTVGlassReloader` runs.
     @Published private(set) var providerRefresh: [UUID: ProviderRefresh] = [:]
+    /// This profile's film refreshes (2.5 T7, `LiveTVGlassFilmRefresher`), keyed by source id. Apart from
+    /// `providerRefresh`: both can run and show their result at the same time.
+    @Published private(set) var filmRuns: [UUID: LiveTVGlassFilmRefresher.Run] = [:]
     /// The Live TV options (2.2.1, `LiveTVGlassDisplayOptions`), reloaded when a setter posts.
     @Published private(set) var displaySettings = LiveTVGlassDisplaySettings()
 
@@ -172,6 +175,7 @@ import Combine
     /// `LiveTVGlassReloader` (2.2.1 T3): its runs mirrored into `providerRefresh`, its results applied.
     private var reloaderRunsObserver: AnyCancellable?
     private var reloaderResultObserver: AnyCancellable?
+    private var filmRunsObserver: AnyCancellable?
     /// `favoritesDidChange` (2.3 T4): a toggle here or on the glass player's star.
     private var favoritesObserver: AnyCancellable?
     /// Reloader runs whose result the provider menu has closed over (`clearRefreshResult`).
@@ -227,6 +231,11 @@ import Combine
         reloaderRunsObserver = LiveTVGlassReloader.shared.$runs.sink { [weak self] runs in
             MainActor.assumeIsolated {
                 self?.mirrorReloaderRuns(runs)
+            }
+        }
+        filmRunsObserver = LiveTVGlassFilmRefresher.shared.$runs.sink { [weak self] runs in
+            MainActor.assumeIsolated {
+                self?.mirrorFilmRuns(runs)
             }
         }
         reloaderResultObserver = NotificationCenter.default.publisher(for: LiveTVGlassReloader.didUpdate)
@@ -1230,9 +1239,38 @@ import Combine
         LiveTVGlassReloader.shared.start(profileID: profileID, source: source, mode: .channelsAndGuide)
     }
 
+    // MARK: - Film list (2.5 T7; Android LiveTvViewModel.refreshProviderMovies)
+
+    /// Only an Xtream provider has a film list.
+    func hasFilmList(sourceID: UUID) -> Bool {
+        enabledSources.contains { $0.id == sourceID && $0.kind == .xtream }
+    }
+
+    func rememberedFilms(sourceID: UUID) -> IPTVFilmRemembered? {
+        LiveTVGlassFilmStateStore(profileID: profileID)?.load()[sourceID.uuidString]
+    }
+
+    /// Also with "Use VOD" off.
+    func refreshFilms(sourceID: UUID) {
+        guard let source = enabledSources.first(where: { $0.id == sourceID }), source.kind == .xtream else { return }
+        LiveTVGlassFilmRefresher.shared.start(profileID: profileID, source: source)
+    }
+
+    /// Forgets the film result, so that the menu shows only that of a run it saw; a running one goes on.
+    func clearFilmResult(sourceID: UUID) {
+        LiveTVGlassFilmRefresher.shared.clearResult(profileID: profileID, sourceID: sourceID)
+    }
+
+    private func mirrorFilmRuns(_ runs: [LiveTVGlassFilmRefresher.Key: LiveTVGlassFilmRefresher.Run]) {
+        var mirrored: [UUID: LiveTVGlassFilmRefresher.Run] = [:]
+        for (key, run) in runs where key.profileID == profileID { mirrored[key.sourceID] = run }
+        if mirrored != filmRuns { filmRuns = mirrored }
+    }
+
     /// Hides the result line when the provider menu closes (here only: the reloader keeps it for Settings);
     /// a running refresh keeps its progress.
     func clearRefreshResult(sourceID: UUID) {
+        clearFilmResult(sourceID: sourceID)
         let reloader = LiveTVGlassReloader.shared
         guard !reloader.isRunning(profileID: profileID, sourceID: sourceID),
               let run = reloader.runs[LiveTVGlassReloader.Key(profileID: profileID, sourceID: sourceID)] else { return }

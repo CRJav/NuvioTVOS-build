@@ -2341,6 +2341,20 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
     /// AIOStreams' own reading of the release (`streamData.parsedFile`): release group,
     /// resolution, source, audio, languages… as words. Only badge rules read it; it isn't shown.
     let releaseInfo: String?
+    /// The group it came from; nil with the Live TV switch off (2.5 T8). Never stored: it can hold an add-on's address.
+    var origin: StreamOrigin? = nil
+
+    /// Every stored property but `origin`.
+    private enum CodingKeys: String, CodingKey {
+        case url, name, description, addonName, subtitles, addonLogoURL, infoHash,
+             fileIdx, sources, filename, videoSize, videoHash, bingeGroup, isCached,
+             httpHeaders, trickplayURL, notPlayable, debridCacheStatusUnavailable, releaseInfo
+    }
+
+    /// From a Live TV provider ("IPTV · <provider>" or "IPTV Portal"); always false with the Live TV switch off.
+    var isProviderCopy: Bool {
+        origin.map { StreamSourceOrder.isProviderGroup($0.groupID) } ?? false
+    }
 
     var isNotPlayable: Bool {
         notPlayable == true
@@ -2578,6 +2592,20 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
         )
     }
 
+    /// Returns a copy with another description and nothing else changed.
+    func withDescription(_ text: String) -> NuvioStream {
+        var result = NuvioStream(
+            url: url, name: name, description: text, addonName: addonName,
+            subtitles: subtitles, addonLogoURL: addonLogoURL, infoHash: infoHash,
+            fileIdx: fileIdx, sources: sources, filename: filename, videoSize: videoSize,
+            videoHash: videoHash, bingeGroup: bingeGroup, isCached: isCached,
+            httpHeaders: httpHeaders, trickplayURL: trickplayURL, notPlayable: notPlayable,
+            debridCacheStatusUnavailable: debridCacheStatusUnavailable, releaseInfo: releaseInfo
+        )
+        result.origin = origin
+        return result
+    }
+
     /// Merges external subtitle-add-on results without dropping torrent metadata
     /// (infoHash, fileIdx, sources, filename) or branding (logo, addon name).
     func mergingExternalSubtitles(_ external: [NuvioSubtitle]) -> NuvioStream {
@@ -2587,7 +2615,7 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
         for subtitle in external where seen.insert(subtitle.url).inserted {
             merged.append(subtitle)
         }
-        return NuvioStream(
+        var result = NuvioStream(
             url: url,
             name: name,
             description: description,
@@ -2608,6 +2636,8 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
             debridCacheStatusUnavailable: debridCacheStatusUnavailable,
             releaseInfo: releaseInfo
         )
+        result.origin = origin
+        return result
     }
 }
 
@@ -2622,6 +2652,8 @@ struct AddonStreamGroup: Identifiable, Sendable {
     var streams: [NuvioStream]
     var isLoading: Bool
     var error: String?
+    /// AIOStreams, by its manifest or because it runs on this Apple TV. Read only by `StreamSourceOrder`.
+    var isAIOStreams = false
 
     init(
         addonId: String,
@@ -2659,6 +2691,11 @@ struct StreamsDiscoveryState {
 
     var allStreams: [NuvioStream] {
         groups.flatMap(\.streams)
+    }
+
+    /// `allStreams` for a list handed on without its groups; `stamped` (the Live TV switch) gives each source its origin.
+    func handedOver(stamped: Bool) -> [NuvioStream] {
+        stamped ? StreamSourceOrder.stamped(groups).flatMap(\.streams) : allStreams
     }
 
     var hasAnyStreams: Bool {

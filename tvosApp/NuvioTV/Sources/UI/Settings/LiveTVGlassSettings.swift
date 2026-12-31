@@ -44,6 +44,8 @@ struct LiveTVGlassSettingsPage: View {
         case lock
         case removeConfirm(UUID)
         case providerForm(editing: UUID?)
+        /// "Movie list address" (2.5 T7).
+        case filmAddress(UUID)
         /// Clear Channel Cache / Clear Guide Cache confirm (2.2.1 T6).
         case clearCache(LiveTVGlassCacheClearer.Kind)
         /// "Folder to open" picker (2.2.1 T7).
@@ -64,6 +66,8 @@ struct LiveTVGlassSettingsPage: View {
     @State private var cards: [IPTVSource] = []
     @State private var loaded = false
     @State private var stats: [UUID: Card.Stats] = [:]
+    /// Of the Xtream cards (2.5 T7).
+    @State private var films: [UUID: Card.Films] = [:]
     /// Providers whose reload this page started; only they show a result line.
     @State private var startedReloads: Set<UUID> = []
     /// The last failed write (`WriteResult.failed`), shown under the cards.
@@ -117,6 +121,7 @@ struct LiveTVGlassSettingsPage: View {
                         showsRefresh: recordable.contains(source.id),
                         isRefreshing: recording.refreshingProviderID == source.id,
                         refreshLine: recording.refreshLines[source.id].map { (text: $0.text, failed: $0.failed) },
+                        films: films[source.id],
                         focus: $focus,
                         onAction: { action in perform(action, on: source) }
                     )
@@ -205,6 +210,9 @@ struct LiveTVGlassSettingsPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .iptvSourcesDidChange)) { _ in
             loadCards(focusFirst: false)
         }
+        .onReceive(NotificationCenter.default.publisher(for: LiveTVGlassFilmRefresher.didUpdate)) { note in
+            if note.object as? String == profileID { reloadFilms() }
+        }
         .onChange(of: finishedRunIDs) {
             reloadStats()
         }
@@ -249,6 +257,20 @@ struct LiveTVGlassSettingsPage: View {
                 existing: editing.flatMap { id in cards.first { $0.id == id } },
                 onCancel: { closeDialog(focusing: editing.map { Card.Focus.action($0, .edit) } ?? .add) },
                 onSave: { form in saveProvider(form, editing: editing) }
+            )
+            .testModeBlocksLinks()
+        case .filmAddress(let id):
+            LiveTVGlassFilmAddressDialog(
+                isSet: films[id]?.hasAddress == true,
+                onCancel: { closeDialog(focusing: .action(id, .filmAddress)) },
+                onSave: { typed in saveFilmAddress(typed, of: id) },
+                onClear: {
+                    if let source = cards.first(where: { $0.id == id }) {
+                        LiveTVGlassFilmRefresher.shared.clearListAddress(of: source)
+                    }
+                    reloadFilms()
+                    closeDialog(focusing: .action(id, .filmAddress))
+                }
             )
             .testModeBlocksLinks()
         case .clearCache(let kind):
@@ -359,10 +381,37 @@ struct LiveTVGlassSettingsPage: View {
     private func loadCards(focusFirst: Bool) {
         cards = (try? LiveTVGlassProviders(profileID: profileID)?.providers()) ?? []
         loaded = true
+        reloadFilms()
         reloadStats()
         guard focusFirst else { return }
         let first: Card.Focus = cards.first.map { Card.Focus.action($0.id, .toggle) } ?? .add
         DispatchQueue.main.async { focus = first }
+    }
+
+    private func reloadFilms() {
+        let remembered = LiveTVGlassFilmStateStore(profileID: profileID)?.load() ?? [:]
+        let useVod = LiveTVGlassUseVodStore(profileID: profileID)
+        let servers = IPTVFilmServerStore()
+        var read: [UUID: Card.Films] = [:]
+        for source in cards where source.kind == .xtream {
+            read[source.id] = Card.Films(
+                remembered: remembered[source.id.uuidString],
+                usesVod: useVod?.isOn(sourceID: source.id) != false,
+                hasAddress: servers.address(forServer: source.playlistURL) != nil
+            )
+        }
+        films = read
+    }
+
+    /// Saving starts the download. False keeps the dialog open.
+    private func saveFilmAddress(_ typed: String, of id: UUID) -> Bool {
+        guard let source = cards.first(where: { $0.id == id }),
+              LiveTVGlassFilmRefresher.shared.saveListAddress(typed, profileID: profileID, source: source) else {
+            return false
+        }
+        reloadFilms()
+        closeDialog(focusing: .action(id, .filmAddress))
+        return true
     }
 
     private func reloadStats() {
@@ -410,6 +459,11 @@ struct LiveTVGlassSettingsPage: View {
         case .refreshFromProvider:
             guard recordable.contains(source.id) else { return }
             recording.refreshFromProvider(providerID: source.id)
+        case .useVod:
+            guard let films = films[source.id] else { return }
+            LiveTVGlassFilmRefresher.shared.setUseVod(!films.usesVod, profileID: profileID, sourceID: source.id)
+        case .filmAddress:
+            dialog = .filmAddress(source.id)
         case .remove:
             dialog = .removeConfirm(source.id)
         case .moveUp, .moveDown:
@@ -456,6 +510,10 @@ struct LiveTVGlassSettingsPage: View {
             reloader.clearResult(profileID: profileID, sourceID: id)
             if reloader.start(profileID: profileID, source: source, mode: .channelsAndGuide) {
                 startedReloads.insert(id)
+            }
+            // 2.5 T6: its films, after the reload and once no video is open.
+            if source.kind == .xtream {
+                LiveTVGlassFilmRefresher.shared.startWhenIdle(profileID: profileID, sourceID: id)
             }
         }
         return result

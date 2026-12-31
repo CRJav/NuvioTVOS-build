@@ -5,8 +5,8 @@ import SwiftUI
 /// "Refresh playlist and guide" runs `LiveTVGlassModel.refreshProvider(sourceID:)`, which starts
 /// `LiveTVGlassReloader` (2.2.1 T3; the run outlives the screen); the menu shows its two-step progress,
 /// then the result line, until it closes (`clearRefreshResult(sourceID:)`).
-/// Left out: "Refresh from provider" (Dispatcharr Admin login only, :743-753; no tvOS counterpart) and
-/// the Xtream movies block ("Movies: N", "Refresh movie list", :754-797; phase 2.5).
+/// Last, for an Xtream provider, its film list (2.5 T7, :754-797): "Movies: N", "Refresh movie list" and that run's own
+/// result, apart from the refresh above. Left out: "Refresh from provider" (:743-753), on the provider's card in Settings.
 
 /// Pure text of the refresh (Android LiveTvRefreshFormat.kt:20-36, LastRefreshedFormatter.kt:21-44).
 /// Stdlib only: the date half of a last-refreshed line is formatted by the view.
@@ -77,7 +77,7 @@ enum LiveTVGlassRefreshFormat {
 /// Android LiveTvProviderMenuDialog, in the channel menu's glass shell and rows. Rows: the two
 /// last-refreshed lines, "Refresh playlist and guide" ("Reloading…" while it runs, press ignored),
 /// "Show locked" (asks the PIN through `onLockAction`) / "Hide locked" (at once, the menu stays), then
-/// the progress block while running, else the result line.
+/// the progress block while running, else the result line; then the film list's block.
 struct LiveTVGlassProviderMenu: View {
     @ObservedObject var model: LiveTVGlassModel
     let sourceID: UUID
@@ -89,7 +89,7 @@ struct LiveTVGlassProviderMenu: View {
     let onClose: () -> Void
 
     private enum Row: Hashable {
-        case refresh, locked
+        case refresh, locked, films
     }
 
     private typealias T = LiveTVGlassTokens
@@ -132,13 +132,20 @@ struct LiveTVGlassProviderMenu: View {
                     }
                 }
                 stateBlock
+                if model.hasFilmList(sourceID: sourceID) {
+                    filmsBlock
+                }
             }
         }
         .padding(T.spacingMD)
         .frame(width: T.channelMenuWidth, alignment: .topLeading)
         .background(LiveTVGlassPanelFill(shape: RoundedRectangle(cornerRadius: T.panelCornerRadius, style: .continuous)))
         .focusSection()
-        .onAppear { DispatchQueue.main.async { focusedRow = .refresh } }
+        .onAppear {
+            // The result of a run from before is not this menu's.
+            model.clearFilmResult(sourceID: sourceID)
+            DispatchQueue.main.async { focusedRow = .refresh }
+        }
         .onExitCommand { onClose() }
     }
 
@@ -191,6 +198,35 @@ struct LiveTVGlassProviderMenu: View {
                     .foregroundColor(refresh.failed ? T.error : T.success)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    /// Android :765-797. The count is read at every redraw, as the last-refreshed lines.
+    @ViewBuilder
+    private var filmsBlock: some View {
+        let remembered = model.rememberedFilms(sourceID: sourceID)
+        let run = model.filmRuns[sourceID]
+        info(LiveTVGlassFilmText.menuLine(
+            remembered,
+            lastRefreshed: lastRefreshedValue(
+                remembered?.lastSuccessMs.map(LiveTVGlassStores.date(epochMs:)), now: Date()
+            )
+        ))
+        row(
+            run?.isRunning == true
+                ? L10n.string("livetv_reloading", fallback: "Reloading…")
+                : L10n.string("livetv_provider_menu_refresh_movies", fallback: "Refresh movie list"),
+            id: .films
+        ) {
+            guard run?.isRunning != true else { return }
+            model.refreshFilms(sourceID: sourceID)
+        }
+        if let run, !run.isRunning, let outcome = run.outcome {
+            Text((outcome.failed ? LiveTVGlassRefreshFormat.failurePrefix : LiveTVGlassRefreshFormat.successPrefix)
+                + outcome.message)
+                .font(T.bodySmall)
+                .foregroundColor(outcome.failed ? T.error : T.success)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

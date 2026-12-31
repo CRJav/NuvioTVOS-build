@@ -40,9 +40,35 @@ enum LiveTVGlassGapJump {
     @MainActor
     static func apply(_ place: Place, to engine: AetherEngine, enabled: Bool = isEnabled) {
         let on = isOn(place, enabled: enabled)
+        // 2.5 T4: gaps from before this moment are not known to a stream that already plays.
+        if !on {
+            switchedOnUptime.removeObject(forKey: engine)
+        } else if !engine.skipsLiveSourceGaps, engine.state != .idle {
+            switchedOnUptime.setObject(NSNumber(value: ProcessInfo.processInfo.systemUptime), forKey: engine)
+        }
         engine.skipsLiveSourceGaps = on
         if on { lastPlace.set(place) }
     }
+
+    /// 2.5 T4: for how much longer the picture of an engine just taken over may stand in a gap nobody knows, because the
+    /// engine came out of Multiview, straight or through the full-screen player.
+    @MainActor
+    static func unknownGapsMs(of engine: AetherEngine) -> Int64 {
+        unknownGapsMs(
+            switchedOnUptime: switchedOnUptime.object(forKey: engine)?.doubleValue,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    static func unknownGapsMs(switchedOnUptime: TimeInterval?, nowUptime: TimeInterval) -> Int64 {
+        guard let switchedOnUptime else { return 0 }
+        let sinceMs = Int64(max(0, nowUptime - switchedOnUptime) * 1_000)
+        return max(0, LiveTVGlassPreviewStall.UNKNOWN_AFTER_MULTIVIEW_MS - sinceMs)
+    }
+
+    /// When the jump was switched on in the middle of a stream.
+    @MainActor
+    private static let switchedOnUptime = NSMapTable<AetherEngine, NSNumber>.weakToStrongObjects()
 
     /// For the trace, any thread: the place that switched it on last. The engine's lines do not name their engine, so
     /// with Picture in Picture over a running preview the word can be the other one's.

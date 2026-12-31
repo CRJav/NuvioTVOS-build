@@ -46,6 +46,19 @@ final class StreamsRepository: ObservableObject {
     /// that arrive after them.
     private var runExternalSubtitles: (run: Int, subtitles: [NuvioSubtitle])?
 
+    // 2.5 T8: the Live TV providers' films. All unused with the Live TV switch off.
+    nonisolated(unsafe) private var filmsObserver: NSObjectProtocol?
+    private var activeLiveTVSwitch = false
+    /// The film the list is for, once its first groups are in `state`.
+    private var shownFilm: (run: Int, page: IPTVFilmPage)?
+    /// Counts the changes of the active profile's films, so a lookup from before one isn't shown.
+    private var filmsRevision = 0
+    private var filmDetailsJob: Task<Void, Never>?
+    /// The descriptions with details that arrived in a run, by group and source.
+    private var filmLines: (run: Int, lines: [String: [String: String]])?
+    /// What the last request that said something about its title said, for later loads of it that don't.
+    private var lastHints: (requestKey: String, profileID: String, hints: TitleHints)?
+
     /// Actor-backed success-only cache (no permanent failure entries).
     private static let manifestCache = StreamManifestCache()
 
@@ -68,9 +81,22 @@ final class StreamsRepository: ObservableObject {
                 self?.updateDownloads()
             }
         }
+        filmsObserver = NotificationCenter.default.addObserver(
+            forName: LiveTVGlassFilmRefresher.didUpdate,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let profileID = note.object as? String
+            MainActor.assumeIsolated {
+                self?.filmsChanged(profileID: profileID)
+            }
+        }
     }
 
     deinit {
+        if let filmsObserver {
+            NotificationCenter.default.removeObserver(filmsObserver)
+        }
         if let profileChangeObserver {
             NotificationCenter.default.removeObserver(profileChangeObserver)
         }
@@ -87,6 +113,11 @@ final class StreamsRepository: ObservableObject {
         activeProfileID = nil
         activeRequestTimedOut = false
         runExternalSubtitles = nil
+        filmDetailsJob?.cancel()
+        filmDetailsJob = nil
+        filmLines = nil
+        shownFilm = nil
+        lastHints = nil
         discoveryRun &+= 1
         state = StreamsDiscoveryState()
     }
@@ -140,7 +171,7 @@ final class StreamsRepository: ObservableObject {
     /// while add-ons still answer.
     nonisolated static let downloadsChanged = Notification.Name("nuvio.tv.streams.downloadsChanged")
     static let downloadsGroupID = "local.downloads"
-    nonisolated static let iptvVODGroupID = "local.iptv.vod"
+    nonisolated static let iptvVODGroupID = StreamSourceOrder.portalGroupID
 
     /// Groups from the viewer's own libraries, which come before the add-ons.
     private static let libraryGroupIDs: Set<String> = [downloadsGroupID, "local.smb", "local.jellyfin", "local.emby"]
@@ -432,8 +463,20 @@ final class StreamsRepository: ObservableObject {
         let addonManifestURLs = CinemetaCatalogRepository.configuredStreamAddonManifestURLs
         let currentProfileID = ProfileSettings.activeProfileID ?? "default"
         let current = state
+        let liveTVSwitch = LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
+        var hints = TitleHints(title: titleHint, year: yearHint, tmdbID: tmdbIDHint)
+        if liveTVSwitch {
+            // Another source, a failover and a refresh in the player ask without them.
+            if !hints.isEmpty {
+                lastHints = (key, currentProfileID, hints)
+            } else if let lastHints, lastHints.requestKey == key, lastHints.profileID == currentProfileID {
+                hints = lastHints.hints
+            }
+        }
 
         if !forceRefresh,
+           // Turned on or off since: the list has other groups.
+           activeLiveTVSwitch == liveTVSwitch,
            Self.requestConfigurationMatches(
             activeRequestKey: activeRequestKey,
             requestKey: key,
@@ -450,7 +493,18 @@ final class StreamsRepository: ObservableObject {
         activeVideoID = videoId
         activeAddonManifestURLs = addonManifestURLs
         activeProfileID = currentProfileID
+        activeLiveTVSwitch = liveTVSwitch
         activeRequestTimedOut = false
+        shownFilm = nil
+        filmDetailsJob?.cancel()
+        let filmPage = liveTVSwitch ? IPTVFilmPage(
+            contentID: Self.baseContentId(from: videoId),
+            type: type,
+            title: hints.title,
+            year: hints.year,
+            tmdbID: hints.tmdbID,
+            profileID: ProfileSettings.activeProfileID
+        ) : nil
         state = StreamsDiscoveryState(
             requestKey: key,
             revision: state.revision &+ 1,
@@ -465,9 +519,10 @@ final class StreamsRepository: ObservableObject {
                 type: type,
                 videoId: videoId,
                 addonManifestURLs: addonManifestURLs,
-                titleHint: titleHint,
-                yearHint: yearHint,
-                tmdbIDHint: tmdbIDHint
+                titleHint: hints.title,
+                yearHint: hints.year,
+                tmdbIDHint: hints.tmdbID,
+                filmPage: filmPage
             )
         }
     }
@@ -506,11 +561,11 @@ final class StreamsRepository: ObservableObject {
     }
 
     /// Whether any group's playable streams should start `collectStreams`'s grace
-    /// countdown. The IPTV Portal copy is resolved locally right away and sits after
+    /// countdown. The IPTV Portal copy (and the Live TV providers' films) is resolved locally right away and sits after
     /// add-ons as a fallback, so it must not cut off slower add-ons after 2.5 s.
     nonisolated static func hasGraceTriggeringStream(in groups: [AddonStreamGroup]) -> Bool {
         groups.contains { group in
-            group.addonId != iptvVODGroupID && hasPlayableStream(in: group.streams)
+            !StreamSourceOrder.isProviderGroup(group.addonId) && hasPlayableStream(in: group.streams)
         }
     }
 
@@ -531,6 +586,7 @@ final class StreamsRepository: ObservableObject {
             : (season, episode)
         let key = Self.requestKey(type: type, videoId: videoId, season: se.0, episode: se.1)
         let existingSnapshot = state
+        let stamped = LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
         let staleAction = Self.staleRequestAction(
             requestMatchesKey: existingSnapshot.requestKey == key && activeRequestKey == key,
             isAnyLoading: existingSnapshot.isAnyLoading,
@@ -540,7 +596,7 @@ final class StreamsRepository: ObservableObject {
         )
         if staleAction == .returnExistingPlayable {
             print("[StreamsRepo] Returning \(existingSnapshot.allStreams.count) streams immediately for previously timed-out key=\(key).")
-            return existingSnapshot.allStreams
+            return existingSnapshot.handedOver(stamped: stamped)
         }
 
         let effectiveForceRefresh = forceRefresh || staleAction == .forceRefresh
@@ -560,15 +616,16 @@ final class StreamsRepository: ObservableObject {
             let snapshot = state
             if snapshot.requestKey == key, snapshot.hasResolvedTargets {
                 if !snapshot.isAnyLoading {
-                    return snapshot.allStreams
+                    return snapshot.handedOver(stamped: stamped)
                 }
 
                 // This runs on the main actor every 50 ms: the match reads every stream, so only for new results.
                 if let earlyMatch, matchedRevision != snapshot.revision {
                     matchedRevision = snapshot.revision
-                    if earlyMatch(snapshot.allStreams) {
-                        print("[StreamsRepo] Early return for key=\(key) with \(snapshot.allStreams.count) streams (preferred match arrived).")
-                        return snapshot.allStreams
+                    let streams = snapshot.handedOver(stamped: stamped)
+                    if earlyMatch(streams) {
+                        print("[StreamsRepo] Early return for key=\(key) with \(streams.count) streams (preferred match arrived).")
+                        return streams
                     }
                 }
 
@@ -578,7 +635,7 @@ final class StreamsRepository: ObservableObject {
                         firstPlayableTime = Date()
                     } else if let first = firstPlayableTime, Date().timeIntervalSince(first) >= playableGracePeriod {
                         print("[StreamsRepo] Early return for key=\(key) with \(snapshot.allStreams.count) streams (grace period elapsed, avoiding hung providers).")
-                        return snapshot.allStreams
+                        return snapshot.handedOver(stamped: stamped)
                     }
                 }
             }
@@ -587,7 +644,7 @@ final class StreamsRepository: ObservableObject {
                     activeRequestTimedOut = true
                 }
                 print("[StreamsRepo] Max wait timeout reached for key=\(key) (\(snapshot.allStreams.count) streams).")
-                return snapshot.requestKey == key ? snapshot.allStreams : []
+                return snapshot.requestKey == key ? snapshot.handedOver(stamped: stamped) : []
             }
             if activeRequestKey != key, snapshot.requestKey != key {
                 // A different search replaced ours mid-wait; return whatever
@@ -596,7 +653,7 @@ final class StreamsRepository: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        return state.requestKey == key ? state.allStreams : []
+        return state.requestKey == key ? state.handedOver(stamped: stamped) : []
     }
 
     /// Whether anything has a stream for this title or episode: the viewer's
@@ -755,11 +812,141 @@ final class StreamsRepository: ObservableObject {
         )
     }
 
+    // MARK: - Live TV providers' films (2.5 T8)
+
+    /// What a request says about its title beside the id.
+    private struct TitleHints {
+        let title: String?
+        let year: Int?
+        let tmdbID: Int?
+        var isEmpty: Bool { title == nil && year == nil && tmdbID == nil }
+    }
+
+    /// Nil when the films couldn't be read in the time "IPTV Portal" has too.
+    nonisolated private static func findFilms(_ page: IPTVFilmPage) async -> IPTVFilmStreams.Found? {
+        await IPTVFilmStreams.answer(within: 2.5) {
+            IPTVFilmStreams.find(page, measured: IPTVFilmQualityStore.lookup(profileID: page.profileID))
+        }
+    }
+
+    nonisolated private static func isFilmGroup(_ group: AddonStreamGroup) -> Bool {
+        StreamSourceOrder.isProviderGroup(group.addonId) && group.addonId != iptvVODGroupID
+    }
+
+    /// The providers' groups in place of the ones in `groups`: right before "IPTV Portal", else last.
+    nonisolated static func replacingFilmGroups(_ films: [AddonStreamGroup], in groups: [AddonStreamGroup]) -> [AddonStreamGroup] {
+        var result = groups.filter { !isFilmGroup($0) }
+        result.insert(contentsOf: films, at: result.firstIndex { $0.addonId == iptvVODGroupID } ?? result.endIndex)
+        return result
+    }
+
+    /// `groups` with the descriptions in `lines` (by group and source); ids, order and everything else stay.
+    nonisolated static func applyingFilmLines(_ lines: [String: [String: String]], to groups: [AddonStreamGroup]) -> [AddonStreamGroup] {
+        groups.map { group in
+            guard let lines = lines[group.addonId] else { return group }
+            var copy = group
+            copy.streams = group.streams.map { stream in lines[stream.id].map { stream.withDescription($0) } ?? stream }
+            return copy
+        }
+    }
+
+    /// `group` in the place of `old`, which knows whether its add-on is AIOStreams.
+    nonisolated static func replacement(_ group: AddonStreamGroup, for old: AddonStreamGroup) -> AddonStreamGroup {
+        var result = group
+        result.isAIOStreams = old.isAIOStreams
+        return result
+    }
+
+    /// The groups the subtitles were merged into, with what came to `current` meanwhile. With `followsFilms` the
+    /// provider groups are the ones in `current`: they may have come, gone or changed.
+    static func joiningLateGroups(
+        _ merged: [AddonStreamGroup],
+        current: [AddonStreamGroup],
+        subtitles: [NuvioSubtitle],
+        followsFilms: Bool
+    ) -> [AddonStreamGroup] {
+        let mergedIDs = Set(merged.map(\.addonId))
+        let isFollowed = { (group: AddonStreamGroup) in followsFilms && StreamSourceOrder.isProviderGroup(group.addonId) }
+        var result = merged.filter { !isFollowed($0) }
+        let added = current.filter { !mergedIDs.contains($0.addonId) && !isFollowed($0) }
+        for addition in mergingExternalSubtitles(subtitles, into: added) {
+            result.insert(addition, at: result.prefix { libraryGroupIDs.contains($0.addonId) }.count)
+        }
+        return result + mergingExternalSubtitles(subtitles, into: current.filter(isFollowed))
+    }
+
+    /// The films of a profile's providers, or which of them are used, changed.
+    private func filmsChanged(profileID: String?) {
+        guard let profileID, profileID == activeProfileID else { return }
+        filmsRevision &+= 1
+        updateFilms()
+    }
+
+    /// Looks the films of the shown list up again.
+    private func updateFilms() {
+        guard let shownFilm, let requestKey = activeRequestKey, isCurrentRun(shownFilm.run, requestKey: requestKey) else { return }
+        let revision = filmsRevision
+        Task { [weak self] in
+            let found = await Self.findFilms(shownFilm.page)
+            guard let found, let self, self.filmsRevision == revision,
+                  self.shownFilm?.run == shownFilm.run, self.isCurrentRun(shownFilm.run, requestKey: requestKey),
+                  LiveTVGlassSwitch.isOn(profileID: shownFilm.page.profileID) else { return }
+            var films = found.groups
+            if let external = self.runExternalSubtitles, external.run == shownFilm.run {
+                films = Self.mergingExternalSubtitles(external.subtitles, into: films)
+            }
+            let isSame = films.elementsEqual(self.state.groups.filter { Self.isFilmGroup($0) }) {
+                $0.addonId == $1.addonId && $0.displayName == $1.displayName && $0.streams == $1.streams
+            }
+            guard !isSame else { return }
+            self.replaceGroups(Self.replacingFilmGroups(films, in: self.state.groups))
+            self.askFilmDetails(found.questions, requestKey: requestKey, run: shownFilm.run)
+        }
+    }
+
+    /// Asks for the details of the films just shown; each goes into its source's description as it arrives.
+    private func askFilmDetails(_ questions: [IPTVFilmStreams.Question], requestKey: String, run: Int) {
+        filmDetailsJob?.cancel()
+        filmLines = nil
+        guard !questions.isEmpty else { return }
+        filmDetailsJob = Task { [weak self] in
+            await withTaskGroup(of: (IPTVFilmStreams.Question, IPTVFilmDetails?).self) { group in
+                for question in questions {
+                    group.addTask { (question, await IPTVFilmDetailsCache.shared.details(for: question)) }
+                }
+                for await (question, details) in group {
+                    guard !Task.isCancelled, let self, self.isCurrentRun(run, requestKey: requestKey) else { return }
+                    guard let details else { continue }
+                    // Kept as well: `publish` may still get groups from before.
+                    var lines = self.filmLines?.lines ?? [:]
+                    lines[question.groupID, default: [:]][question.streamID] = question.line(details)
+                    self.filmLines = (run, lines)
+                    self.replaceGroups(Self.applyingFilmLines(lines, to: self.state.groups))
+                }
+            }
+        }
+    }
+
+    /// Changes only the groups of the shown list, whether it still loads or not.
+    private func replaceGroups(_ groups: [AddonStreamGroup]) {
+        let isEmpty = groups.allSatisfy(\.streams.isEmpty)
+        state = StreamsDiscoveryState(
+            requestKey: state.requestKey,
+            revision: state.revision &+ 1,
+            groups: groups,
+            isAnyLoading: state.isAnyLoading,
+            emptyStateReason: isEmpty ? state.emptyStateReason ?? (state.isAnyLoading ? nil : .noStreamsFound) : nil,
+            hasResolvedTargets: state.hasResolvedTargets
+        )
+        NotificationCenter.default.post(name: Self.downloadsChanged, object: nil)
+    }
+
     private func runDiscovery(requestKey: String, type: String, videoId: String,
                               addonManifestURLs: [URL],
                               titleHint: String? = nil,
                               yearHint: Int? = nil,
-                              tmdbIDHint: Int? = nil) async {
+                              tmdbIDHint: Int? = nil,
+                              filmPage: IPTVFilmPage? = nil) async {
         guard !Task.isCancelled else { return }
         discoveryRun &+= 1
         let run = discoveryRun
@@ -778,6 +965,8 @@ final class StreamsRepository: ObservableObject {
         }
         let plexTracks = await plexTracks(videoId: videoId)
         guard !Task.isCancelled else { return }
+        let filmsAsked = filmsRevision
+        let filmLookup = filmPage.map { page in Task { await Self.findFilms(page) } }
         let iptvGroup = await iptvVODStreamGroup(
             videoId: videoId,
             type: type,
@@ -785,6 +974,8 @@ final class StreamsRepository: ObservableObject {
             yearHint: yearHint,
             tmdbIDHint: tmdbIDHint
         )
+        var films = IPTVFilmStreams.Found()
+        if let filmLookup, let found = await filmLookup.value { films = found }
         guard !Task.isCancelled else { return }
         let ownedGroups = [
             downloadsStreamGroup(videoId: videoId),
@@ -794,18 +985,29 @@ final class StreamsRepository: ObservableObject {
             plexStreamGroup(videoId: videoId, tracks: plexTracks)
         ]
             .compactMap { $0 }
-        let trailingGroups = iptvGroup.map { [$0] } ?? []
+        let firstTrailingGroups = films.groups + (iptvGroup.map { [$0] } ?? [])
+        // The provider groups as shown now: a provider's films may have come, gone or got their details.
+        func currentTrailingGroups() -> [AddonStreamGroup] {
+            state.requestKey == requestKey
+                ? state.groups.filter { StreamSourceOrder.isProviderGroup($0.addonId) }
+                : firstTrailingGroups
+        }
         // The owned groups as shown now, with Plex streams a slow lookup added.
         func currentOwnedGroups() -> [AddonStreamGroup] {
             (state.requestKey == requestKey ? state.groups : ownedGroups)
-                .filter { $0.addonId != Self.iptvVODGroupID }
+                .filter { !StreamSourceOrder.isProviderGroup($0.addonId) }
         }
         state = StreamsDiscoveryState(
             requestKey: requestKey,
             revision: state.revision &+ 1,
-            groups: ownedGroups + trailingGroups,
+            groups: ownedGroups + firstTrailingGroups,
             isAnyLoading: true
         )
+        if let filmPage {
+            shownFilm = (run, filmPage)
+            askFilmDetails(films.questions, requestKey: requestKey, run: run)
+            if filmsRevision != filmsAsked { updateFilms() }
+        }
 
         let enabledURLs = addonManifestURLs
         // AIOStreams is still starting: its group waits for it.
@@ -818,7 +1020,7 @@ final class StreamsRepository: ObservableObject {
         let pluginTargets = PluginStreamDiscovery.targets(type: type, videoID: pluginVideoId)
 
         guard !enabledURLs.isEmpty || !pluginTargets.isEmpty || startingAIO else {
-            let finalGroups = currentOwnedGroups() + trailingGroups
+            let finalGroups = currentOwnedGroups() + currentTrailingGroups()
             state = StreamsDiscoveryState(
                 requestKey: requestKey,
                 revision: state.revision &+ 1,
@@ -871,12 +1073,14 @@ final class StreamsRepository: ObservableObject {
                     displayName: displayName,
                     manifestURL: url,
                     logo: manifest.logo,
-                    requestIds: requestIds
+                    requestIds: requestIds,
+                    isAIOStreams: StreamSourceOrder.isAIOStreams(manifestID: manifest.id, manifestName: manifest.name)
+                        || AIOStreamsHost.isAIOAddon(url)
                 )
             )
         }
 
-        let resolvedLocalGroups = currentOwnedGroups() + trailingGroups
+        let resolvedLocalGroups = currentOwnedGroups() + currentTrailingGroups()
         let hasExternalSubtitleCandidates = Self.hasExternalSubtitleCandidates(
             ownedGroups: resolvedLocalGroups,
             manifests: Array(manifestsByURL.values)
@@ -894,20 +1098,23 @@ final class StreamsRepository: ObservableObject {
         }
 
         // Create every group as loading *before* any request so chips appear immediately.
-        var addonGroups = targets.map {
-            AddonStreamGroup(
-                addonId: $0.addonId,
-                displayName: $0.displayName,
+        var addonGroups = targets.map { target in
+            var group = AddonStreamGroup(
+                addonId: target.addonId,
+                displayName: target.displayName,
                 streams: [],
                 isLoading: true,
                 error: nil
             )
+            group.isAIOStreams = target.isAIOStreams
+            return group
         }
         var lastGroups: [AddonStreamGroup] = []
         if startingAIO {
             // The group waiting for AIOStreams goes where its addon was placed among
             // the add-ons (Settings → Add-ons); never moved, last as before.
-            let waiting = AddonStreamGroup(addonId: Self.startingAIOGroupID, displayName: "AIOStreams", streams: [], isLoading: true, error: nil)
+            var waiting = AddonStreamGroup(addonId: Self.startingAIOGroupID, displayName: "AIOStreams", streams: [], isLoading: true, error: nil)
+            waiting.isAIOStreams = true
             if let index = Self.startingAIOIndex(targets: targets) {
                 addonGroups.insert(waiting, at: index)
             } else {
@@ -916,7 +1123,7 @@ final class StreamsRepository: ObservableObject {
         }
         let initialGroups = currentOwnedGroups() + addonGroups + pluginTargets.map {
             AddonStreamGroup(addonId: $0.groupID, displayName: $0.displayName, streams: [], isLoading: true, error: nil)
-        } + lastGroups + trailingGroups
+        } + lastGroups + currentTrailingGroups()
         state = StreamsDiscoveryState(
             requestKey: requestKey,
             revision: state.revision &+ 1,
@@ -998,15 +1205,9 @@ final class StreamsRepository: ObservableObject {
                 Self.mergingExternalSubtitles(externalSubtitles, into: groupsSnapshot)
             }.value
             guard !Task.isCancelled, activeRequestKey == requestKey else { return }
-            let mergedIDs = Set(finalGroups.map(\.addonId))
-            let addedDuringMerge = state.groups.filter { !mergedIDs.contains($0.addonId) }
-            if !addedDuringMerge.isEmpty {
-                let mergedAdditions = Self.mergingExternalSubtitles(externalSubtitles, into: addedDuringMerge)
-                for addition in mergedAdditions {
-                    let insertIndex = finalGroups.prefix { Self.libraryGroupIDs.contains($0.addonId) }.count
-                    finalGroups.insert(addition, at: insertIndex)
-                }
-            }
+            finalGroups = Self.joiningLateGroups(
+                finalGroups, current: state.groups, subtitles: externalSubtitles, followsFilms: filmPage != nil
+            )
         }
         publish(groups: finalGroups, requestKey: requestKey, forceLoading: false)
         print(
@@ -1023,18 +1224,20 @@ final class StreamsRepository: ObservableObject {
               let index = state.groups.firstIndex(where: { $0.addonId == partial.addonId }),
               state.groups[index].isLoading else { return }
         var groups = state.groups
-        groups[index] = partial
+        groups[index] = Self.replacement(partial, for: groups[index])
         publish(groups: groups, requestKey: requestKey, forceLoading: true)
     }
 
     private func apply(update: GroupUpdate, requestKey: String, forceLoading: Bool) {
         var groups = state.groups
         guard let index = groups.firstIndex(where: { $0.addonId == update.addonId }) else { return }
-        groups[index] = update.group
+        groups[index] = Self.replacement(update.group, for: groups[index])
         publish(groups: groups, requestKey: requestKey, forceLoading: forceLoading)
     }
 
     private func publish(groups: [AddonStreamGroup], requestKey: String, forceLoading: Bool) {
+        var groups = groups
+        if let filmLines, filmLines.run == discoveryRun { groups = Self.applyingFilmLines(filmLines.lines, to: groups) }
         let groupLoading = groups.contains(where: \.isLoading)
         let anyLoading = forceLoading || groupLoading
         if !anyLoading && activeRequestKey == requestKey {
@@ -1067,6 +1270,7 @@ final class StreamsRepository: ObservableObject {
         /// AniList title an add-on doesn't take, its Kitsu or IMDb id. Two (the
         /// AIOStreams addon for an AniList title): asked by both at once, merged.
         var requestIds: [String] = []
+        var isAIOStreams = false
     }
 
     /// Other ids of a title for add-ons that don't take its own but offer `resource`: an AniList

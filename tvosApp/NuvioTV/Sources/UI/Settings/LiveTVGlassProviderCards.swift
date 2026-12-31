@@ -5,7 +5,8 @@ import SwiftUI
 /// username), status line, the last Reload's result, the on/off dot at the top right, then the pills in a wrapping
 /// row. The page owns every action and the focus; the card only draws and reports which pill was pressed.
 /// "Refresh from provider" and its result line (2.4 T7) only on cards whose server is the saved Dispatcharr login's.
-/// Not here yet: the Xtream VOD line and the "Use VOD" pill (2.5), "Replays" (2.6).
+/// The VOD line and the second pill row, "Use VOD" and "Movie list address" (2.5 T7), only on Xtream cards.
+/// Not here yet: "Replays" (2.6).
 struct LiveTVGlassProviderCard: View {
     enum Action: Hashable {
         case toggle
@@ -15,6 +16,8 @@ struct LiveTVGlassProviderCard: View {
         case remove
         case moveUp
         case moveDown
+        case useVod
+        case filmAddress
     }
 
     /// The page's focus: the "Add provider" row, or one card's pill.
@@ -29,6 +32,15 @@ struct LiveTVGlassProviderCard: View {
         let guideMs: Int64?
     }
 
+    /// An Xtream provider's films (2.5 T7).
+    struct Films: Equatable {
+        /// Nil before the first try.
+        let remembered: IPTVFilmRemembered?
+        let usesVod: Bool
+        /// Whether an address of a film list is saved for its server; the address itself is never shown.
+        let hasAddress: Bool
+    }
+
     let source: IPTVSource
     let isFirst: Bool
     let isLast: Bool
@@ -40,6 +52,8 @@ struct LiveTVGlassProviderCard: View {
     let isRefreshing: Bool
     /// The last "Refresh from provider" result; shown only with `showsRefresh`.
     let refreshLine: (text: String, failed: Bool)?
+    /// Nil on an M3U card, which shows none of it.
+    let films: Films?
     let focus: FocusState<Focus?>.Binding
     let onAction: (Action) -> Void
 
@@ -71,7 +85,12 @@ struct LiveTVGlassProviderCard: View {
                                 .lineLimit(1)
                         }
                     }
-                    // 2.5: the Xtream VOD line ("VOD: 146,678 movies") goes here.
+                    if let films {
+                        Text(LiveTVGlassFilmText.cardLine(films.remembered))
+                            .font(.appFont(size: 18, weight: .medium))
+                            .foregroundColor(.white.opacity(0.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let stats {
                         Text(statusLine(stats))
                             .font(.appFont(size: 18, weight: .medium))
@@ -131,7 +150,25 @@ struct LiveTVGlassProviderCard: View {
                     pill(.moveDown, icon: "arrow.down", text: L10n.string("livetv_cards_move_down", fallback: "Move Down"))
                 }
             }
-            // 2.5 / 2.6: Android's second pill row ("Use VOD", "Replays") goes here.
+            // Android's second pill row; its "Replays" comes with 2.6.
+            if let films {
+                LiveTVGlassPillFlow(spacing: 8) {
+                    pill(
+                        .useVod,
+                        icon: "film",
+                        text: films.usesVod
+                            ? L10n.string("livetv_cards_use_vod_on", fallback: "Use VOD: On")
+                            : L10n.string("livetv_cards_use_vod_off", fallback: "Use VOD: Off")
+                    )
+                    pill(
+                        .filmAddress,
+                        icon: "link",
+                        text: films.hasAddress
+                            ? L10n.string("livetv_cards_film_address_set", fallback: "Movie list address: Set")
+                            : L10n.string("livetv_cards_film_address_not_set", fallback: "Movie list address: Not set")
+                    )
+                }
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity, alignment: .leading)

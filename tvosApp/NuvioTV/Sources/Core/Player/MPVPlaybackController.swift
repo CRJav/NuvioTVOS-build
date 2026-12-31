@@ -572,6 +572,8 @@ struct PlaybackThumbnailSourceContext: Sendable, Equatable {
     let isLive: Bool
     let isKnownHLS: Bool
     let streamKey: String
+    /// 2.5 T9: a Live TV provider's film: nothing may open its address beside the player.
+    var isProviderFilmCopy = false
 }
 
 /// Request-wide cancellation plus one replaceable bounded-probe cancellation. A timed-out cache
@@ -1024,6 +1026,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
     private func seekPreviewNetworkDecision(for purpose: SeekPreviewLane.Purpose) -> SeekPreviewNetworkPolicy.Decision {
         guard mpv != nil else { return .busy }
+        // 2.5 T9: MPV keeps its connection in a pause too.
+        if thumbnailSourceContext?.isProviderFilmCopy == true { return .playing }
         let paused = getFlag("pause")
         let seeking = getFlag("seeking") || getFlag("paused-for-cache")
         if purpose == .chapter { return SeekPreviewNetworkPolicy.chapterThumbnails() }
@@ -1159,7 +1163,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             isKnownHLS: isLive || isKnownHLS
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(playbackURL)
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(headerSourceURL),
-            streamKey: streamKey
+            streamKey: streamKey,
+            isProviderFilmCopy: playbackURL.map { IPTVFilmPlayedCopy.of($0.absoluteString) != nil } ?? false
         )
         let index = hybridThumbnailIndex
         let resetTask = Task { await index.reset(generation: generation, streamKey: streamKey) }
