@@ -11,7 +11,7 @@ final class IPTVFilmPlayingTests: XCTestCase {
     }
 
     private var providers: [(id: UUID, name: String, credentials: IPTVXtreamCredentials)] {
-        [(one, "My TV", credentials()), (two, "Other TV", credentials("http://192.168.1.101/base", "a b", "p@ss"))]
+        [(one, "My TV", credentials()), (two, "Other TV", credentials("http://192.0.2.11/base", "a b", "p@ss"))]
     }
 
     private func address(_ credentials: IPTVXtreamCredentials, _ id: String = "42", _ ext: String = "mkv") throws -> String {
@@ -37,7 +37,7 @@ final class IPTVFilmPlayingTests: XCTestCase {
     }
 
     func testOtherAddressesAreNot() throws {
-        XCTAssertNil(IPTVFilmPlayedCopy.match(try address(credentials("http://192.168.1.102:9191")), in: providers))
+        XCTAssertNil(IPTVFilmPlayedCopy.match(try address(credentials("http://192.0.2.12:9191")), in: providers))
         XCTAssertNil(IPTVFilmPlayedCopy.match(try address(credentials("http://192.168.1.100:9192")), in: providers))
         XCTAssertNil(IPTVFilmPlayedCopy.match(try address(credentials("http://192.168.1.100:9191", "user", "else")), in: providers))
         let series = try XCTUnwrap(IPTVXtreamClient.seriesEpisodeURL(credentials: credentials(), episodeID: "42", containerExtension: "mkv"))

@@ -24,8 +24,8 @@ final class IPTVFilmSourcesTests: XCTestCase {
         XCTAssertTrue(servers.setAddress("https://films.example.com/lists/", forServer: "http://192.168.1.100:9191/"))
         XCTAssertEqual(servers.address(forServer: "HTTP://192.168.1.100:9191"), "https://films.example.com/lists")
         XCTAssertNil(servers.address(forServer: "http://192.168.1.100:9192"))
-        XCTAssertNil(servers.address(forServer: "http://192.168.1.101:9191"))
-        XCTAssertTrue(servers.setAddress("films.example.com", forServer: "http://192.168.1.101"))
+        XCTAssertNil(servers.address(forServer: "http://192.0.2.11:9191"))
+        XCTAssertTrue(servers.setAddress("films.example.com", forServer: "http://192.0.2.11"))
         XCTAssertEqual(servers.address(forServer: "http://192.168.1.100:9191"), "https://films.example.com/lists")
     }
 

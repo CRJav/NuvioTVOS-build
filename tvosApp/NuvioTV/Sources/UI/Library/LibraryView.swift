@@ -18,6 +18,9 @@ enum LibrarySourceMode: String, CaseIterable, Identifiable {
     /// 2.4 T10: Dispatcharr's recordings (`LiveTVGlassRecordingsView`); offered only with the Live TV switch on and a
     /// recordable provider, so with the switch off the chips are as before.
     case recordings
+    /// 2.5 T10: the films of a Live TV provider (`LiveTVGlassFilmRowsPage`), one chip per provider; offered only with the
+    /// Live TV switch on and a provider with films.
+    case films
     /// Titles synced from the user's own servers: Plex, Jellyfin and SMB.
     case servers
 
@@ -31,6 +34,9 @@ enum LibrarySourceMode: String, CaseIterable, Identifiable {
             return L10n.string("library_source_cloud", fallback: "Cloud")
         case .recordings:
             return L10n.string("livetv_recordings_title", fallback: "Recordings")
+        case .films:
+            // Never drawn: its chips have the providers' names.
+            return L10n.string("type_movie", fallback: "Movies")
         case .servers:
             return L10n.string("library_source_servers", fallback: "Servers")
         }
@@ -274,6 +280,8 @@ public struct LibraryView: View {
     var profileID: String? = nil
     /// 2.4 T10: plays a recording (URL, meta, its Authorization header); nil keeps the Recordings chip away.
     var onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil
+    /// 2.5 T10: plays a film of a Live TV provider; nil keeps the providers' chips away.
+    var onPlayFilm: ((LiveTVGlassFilmPlayRequest) -> Void)? = nil
     var isCovered = false
     var detailsClosedGeneration: UInt = 0
     var isActive = true
@@ -283,6 +291,13 @@ public struct LibraryView: View {
     @AppStorage(LiveTVGlassSwitch.storageKey) private var liveTVGlassOn = LiveTVGlassSwitch.defaultValue
     /// 2.4 T10: set by `LiveTVGlassRecordingsGate`, mounted only with the switch on; false otherwise.
     @State private var hasRecordableProvider = false
+    /// 2.5 T10: set by `LiveTVGlassFilmChoicesGate`, mounted only with the switch on; empty otherwise.
+    @State private var filmChoices: [LiveTVGlassFilmChoice] = []
+    /// The chosen provider while `sourceMode` is `.films`.
+    @State private var filmProviderID: UUID?
+    @FocusState private var focusedFilmChip: UUID?
+    /// 2.5 T11: every film behind "See all" or "Browse all"; the grid lies over the whole Library. Nil with the switch off.
+    @State private var filmGrid: FilmGrid?
     @State private var openCloudItem: CloudItem? = nil
     @FocusState private var cloudFocusedKey: String?
     @State private var lastFocusedCloudItemID: String?
@@ -318,6 +333,7 @@ public struct LibraryView: View {
         onPlayCloudFile: ((CloudPlaybackSelection) -> Void)? = nil,
         profileID: String? = nil,
         onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil,
+        onPlayFilm: ((LiveTVGlassFilmPlayRequest) -> Void)? = nil,
         isCovered: Bool = false,
         detailsClosedGeneration: UInt = 0,
         isActive: Bool = true
@@ -331,6 +347,7 @@ public struct LibraryView: View {
         self.onPlayCloudFile = onPlayCloudFile
         self.profileID = profileID
         self.onPlayRecording = onPlayRecording
+        self.onPlayFilm = onPlayFilm
         self.isCovered = isCovered
         self.detailsClosedGeneration = detailsClosedGeneration
         self.isActive = isActive
@@ -352,12 +369,18 @@ public struct LibraryView: View {
         liveTVGlassOn && profileID != nil && onPlayRecording != nil && hasRecordableProvider
     }
 
+    /// 2.5 T10: the providers whose films are offered. Always empty with the switch off.
+    private var offeredFilmChoices: [LiveTVGlassFilmChoice] {
+        liveTVGlassOn && profileID != nil && onPlayFilm != nil ? filmChoices : []
+    }
+
     private var availableSourceModes: [LibrarySourceMode] {
         LibrarySourceMode.allCases.filter { mode in
             switch mode {
             case .saved: return true
             case .cloud: return cloudLibraryAvailable
             case .recordings: return recordingsAvailable
+            case .films: return !offeredFilmChoices.isEmpty
             case .servers: return serverLibraryAvailable
             }
         }
@@ -374,23 +397,14 @@ public struct LibraryView: View {
 
                 // Source switch: Saved | Cloud | Servers
                 if availableSourceModes.count > 1 {
-                    HStack(spacing: 16) {
-                        ForEach(availableSourceModes) { mode in
-                            SourceModeChip(
-                                title: mode.localizedTitle,
-                                isSelected: sourceMode == mode
-                            ) {
-                                if sourceMode != mode {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        sourceMode = mode
-                                    }
-                                    if mode == .cloud {
-                                        Task { await cloudViewModel.load() }
-                                    } else if mode == .servers {
-                                        Task { await serverViewModel.load() }
-                                    }
-                                }
-                            }
+                    Group {
+                        if offeredFilmChoices.isEmpty {
+                            sourceChips
+                        } else {
+                            // The providers' chips may not all fit.
+                            ScrollView(.horizontal, showsIndicators: false) { sourceChips }
+                                .scrollClipDisabledIfAvailable()
+                                .focusSection()
                         }
                     }
                     .disabled(overlayRestoreItemID != nil || overlayRestoreCloudItemID != nil)
@@ -500,8 +514,8 @@ public struct LibraryView: View {
                         }
                     } else if sourceMode == .servers {
                         serverFilters
-                    } else if sourceMode == .recordings {
-                        // 2.4 T10: the Recordings screen has its own header row ("Recordings", "Reload").
+                    } else if sourceMode == .recordings || sourceMode == .films {
+                        // 2.4 T10: the Recordings screen has its own header row ("Recordings", "Reload"); so has a provider's.
                         EmptyView()
                     } else {
                         // Cloud filters: Select provider & Select type
@@ -559,12 +573,18 @@ public struct LibraryView: View {
                 case .saved: savedContent
                 case .cloud: cloudContent
                 case .recordings: recordingsContent
+                case .films: filmsContent
                 case .servers: serversContent
                 }
             }
             .padding(.horizontal, LibraryGridMetrics.pageInset)
             .padding(.top, 56)
             .ignoresSafeArea(edges: .bottom)
+            // 2.5 T11: kept alive under the grid, so Back finds the rows as they were.
+            .opacity(filmGrid == nil ? 1 : 0)
+            .disabled(filmGrid != nil)
+
+            filmGridLayer
         }
         .onExitCommand(perform: openCloudItem == nil ? nil : closeCloudItem)
         .onChange(of: focusedItemID) { _, newValue in
@@ -616,10 +636,11 @@ public struct LibraryView: View {
             guard !isCovered else { return }
             restorePendingOverlayFocus()
         }
-        .onChange(of: sourceMode) { _, _ in
+        .onChange(of: sourceMode) { old, new in
             overlayRestoreItemID = nil
             overlayRestoreCloudItemID = nil
             overlayRestoreGeneration &+= 1
+            if old == .films || new == .films { forgetLastItem() }
         }
         .task {
             await viewModel.refreshSelectedLibrary(syncWatchedHistory: true)
@@ -649,15 +670,155 @@ public struct LibraryView: View {
                     TestModeCenter.shared.finish(request.id, .ok)
                 })
             }
+            // 2.5 T10: as above, nothing is read with the switch off.
+            if liveTVGlassOn, let profileID, onPlayFilm != nil {
+                LiveTVGlassFilmChoicesGate(profileID: profileID, isActive: isActive, choices: $filmChoices)
+                    .onChange(of: filmChoices) { _, choices in
+                        if sourceMode == .films && !choices.contains(where: { $0.id == filmProviderID }) {
+                            sourceMode = .saved
+                        }
+                    }
+                    .onChange(of: filmProviderID) { _, _ in
+                        if sourceMode == .films { forgetLastItem() }
+                    }
+            }
         }
         .onChange(of: liveTVGlassOn) { _, isOn in
-            if !isOn { hasRecordableProvider = false }
+            if !isOn {
+                hasRecordableProvider = false
+                filmChoices = []
+                if sourceMode == .films { sourceMode = .saved }
+            }
         }
         .onChange(of: recordingsAvailable) { _, available in
             if !available && sourceMode == .recordings {
                 sourceMode = .saved
             }
         }
+    }
+
+    private var sourceChips: some View {
+        HStack(spacing: 16) {
+            ForEach(availableSourceModes) { mode in
+                if mode == .films {
+                    ForEach(offeredFilmChoices) { choice in
+                        let isSelected = sourceMode == .films && filmProviderID == choice.id
+                        LiveTVGlassFilmChip(choice: choice, isSelected: isSelected, focus: $focusedFilmChip) {
+                            guard !isSelected else { return }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                filmProviderID = choice.id
+                                sourceMode = .films
+                            }
+                        }
+                    }
+                } else {
+                    SourceModeChip(
+                        title: mode.localizedTitle,
+                        isSelected: sourceMode == mode
+                    ) {
+                        if sourceMode != mode {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                sourceMode = mode
+                            }
+                            if mode == .cloud {
+                                Task { await cloudViewModel.load() }
+                            } else if mode == .servers {
+                                Task { await serverViewModel.load() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Films of a Live TV provider (2.5 T10)
+
+    @ViewBuilder
+    private var filmsContent: some View {
+        if let profileID, let onPlayFilm, let provider = offeredFilmChoices.first(where: { $0.id == filmProviderID }) {
+            LiveTVGlassFilmRowsPage(
+                profileID: profileID,
+                provider: provider,
+                isInFront: isActive && !isCovered,
+                isActive: isActive,
+                itemFocus: $focusedItemID,
+                chipFocus: $focusedFilmChip,
+                // Under the grid they are the grid's.
+                retainedKey: filmGrid == nil ? overlayRestoreItemID : nil,
+                restoreKey: filmGrid == nil && shouldRestoreFocus ? lastFocusedItemID : nil,
+                onPlay: { playFilm($0, from: $1, with: onPlayFilm) },
+                onDetails: openFilmPage,
+                onOpenGrid: { filter, title, key in
+                    // A restore of the last way back still under way would lock the grid's cards.
+                    overlayRestoreGeneration &+= 1
+                    overlayRestoreItemID = nil
+                    filmGrid = FilmGrid(providerID: provider.id, filter: filter, title: title, originKey: key)
+                }
+            )
+            .id(provider.id)
+        }
+    }
+
+    private struct FilmGrid {
+        let providerID: UUID
+        /// Nil: every film.
+        let filter: IPTVFilmRowFilter?
+        let title: String
+        /// The pressed tile, where Back returns to.
+        let originKey: String
+    }
+
+    @ViewBuilder
+    private var filmGridLayer: some View {
+        if let filmGrid, let profileID, let onPlayFilm {
+            LiveTVGlassFilmGrid(
+                profileID: profileID,
+                providerID: filmGrid.providerID,
+                filter: filmGrid.filter,
+                title: filmGrid.title,
+                isInFront: isActive && !isCovered,
+                itemFocus: $focusedItemID,
+                retainedKey: overlayRestoreItemID,
+                restoreKey: shouldRestoreFocus ? lastFocusedItemID : nil,
+                onPlay: { playFilm($0, from: $1, with: onPlayFilm) },
+                onDetails: openFilmPage,
+                onClose: closeFilmGrid
+            )
+            .padding(.horizontal, LibraryGridMetrics.pageInset)
+            .padding(.top, 56)
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    /// `overlayRestoreItemID` is set when the player covers the page (`isCovered`), not here: an outside player covers nothing,
+    /// and the other cards and the chips would stay locked.
+    private func playFilm(_ request: LiveTVGlassFilmPlayRequest, from key: String, with play: (LiveTVGlassFilmPlayRequest) -> Void) {
+        lastFocusedItemID = key
+        play(request)
+    }
+
+    private func openFilmPage(_ id: String, from key: String) {
+        lastFocusedItemID = key
+        onContentClick(id, "movie")
+    }
+
+    /// Back in the grid: the highlight returns to the tile that opened it, as from under a full-screen page.
+    private func closeFilmGrid() {
+        guard let origin = filmGrid?.originKey else { return }
+        filmGrid = nil
+        overlayRestoreGeneration &+= 1
+        lastFocusedItemID = origin
+        overlayRestoreItemID = origin
+        restorePendingOverlayFocus()
+    }
+
+    /// The last card and the grid belong to the choice that is being left.
+    private func forgetLastItem() {
+        filmGrid = nil
+        restoreArmTask?.cancel()
+        lastFocusedItemID = nil
+        shouldRestoreFocus = false
     }
 
     // MARK: - Recordings tab (2.4 T10)

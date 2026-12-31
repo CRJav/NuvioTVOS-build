@@ -37,7 +37,7 @@ import XCTest
         parts.store = profile.store
         parts.servers = profile.servers
         parts.work = { [download = download!] source, _, remembered, nowMs, _ in await download.run(source, remembered, nowMs) }
-        parts.rememberLogin = {}
+        parts.rememberLogin = { true }
         parts.isVideoOpen = { false }
         parts.nowMs = { 1_800_000_000_000 }
         return LiveTVGlassFilmRefresher(parts: parts)

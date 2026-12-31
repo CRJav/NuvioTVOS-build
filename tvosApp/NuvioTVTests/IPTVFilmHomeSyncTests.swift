@@ -50,6 +50,7 @@ final class IPTVFilmHomeSyncTests: XCTestCase {
         var value: Int { lock.withLock { count } }
     }
     private let loginReads = Counter()
+    private var isLoginReadable = true
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -66,11 +67,14 @@ final class IPTVFilmHomeSyncTests: XCTestCase {
     private func index() -> IPTVVODLibraryIndex {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PortalStubProtocol.self]
-        let servers = profile.servers, loginReads = loginReads
+        let servers = profile.servers, loginReads = loginReads, isLoginReadable = isLoginReadable
         return IPTVVODLibraryIndex(
             xtreamClient: IPTVXtreamClient(session: URLSession(configuration: configuration)),
             skipsFilms: { source, profileID in
-                LiveTVGlassFilmServers.skipsFilms(of: source, profileID: profileID, servers: servers) { loginReads.add() }
+                LiveTVGlassFilmServers.skipsFilms(of: source, profileID: profileID, servers: servers) {
+                    loginReads.add()
+                    return isLoginReadable
+                }
             }
         )
     }
@@ -97,6 +101,13 @@ final class IPTVFilmHomeSyncTests: XCTestCase {
         await index().syncConfiguredSources(profileID: profile.id)
         XCTAssertEqual(actions, series)
         XCTAssertEqual(loginReads.value, 1)
+    }
+
+    /// It could be the recording server: nobody knows.
+    func testNoServerIsAskedForFilmsWhileTheLoginCannotBeRead() async {
+        isLoginReadable = false
+        await index().syncConfiguredSources(profileID: profile.id)
+        XCTAssertEqual(actions, series)
     }
 
     func testAnotherServerIsAskedForFilms() async {

@@ -980,6 +980,35 @@ enum TmdbDetailsService {
         return (background, logo)
     }
 
+    /// What TMDB says about a film's poster. `unavailable`: nothing is known (TMDB, its key or its artwork is off, or no answer).
+    enum FilmPoster: Equatable, Sendable {
+        case url(String)
+        case missing
+        case unavailable
+    }
+
+    /// 2.5 T10: the poster of a film, by id and nothing else.
+    static func filmPoster(tmdbId: Int) async -> FilmPoster {
+        if requestContext == nil {
+            return await withRequestContext { await filmPoster(tmdbId: tmdbId) }
+        }
+        guard isEnabled, let apiKey, useArtwork, tmdbId > 0,
+              var components = URLComponents(
+                  url: apiBase.appendingPathComponent("movie/\(tmdbId)"), resolvingAgainstBaseURL: false
+              ) else { return .unavailable }
+        components.queryItems = [
+            URLQueryItem(name: "api_key", value: apiKey),
+            URLQueryItem(name: "language", value: preferredLanguage)
+        ]
+        guard let url = components.url,
+              let (data, response) = try? await data(for: url),
+              let status = (response as? HTTPURLResponse)?.statusCode else { return .unavailable }
+        if status == 404 { return .missing }
+        guard (200...299).contains(status),
+              let film = try? JSONDecoder().decode(TmdbFilmPosterResponse.self, from: data) else { return .unavailable }
+        return imageURL(film.posterPath, size: "w500").map { .url($0) } ?? .missing
+    }
+
     /// Applies the lightweight TMDB title/description/artwork enrichment to
     /// catalog cards while preserving their source order. The details screen
     /// remains the only place that requests credits and episode data.
@@ -1632,6 +1661,14 @@ private struct TmdbFindResponse: Decodable {
 
 private struct TmdbIdOnly: Decodable {
     let id: Int
+}
+
+private struct TmdbFilmPosterResponse: Decodable {
+    let posterPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case posterPath = "poster_path"
+    }
 }
 
 private struct TmdbDetailsResponse: Decodable {

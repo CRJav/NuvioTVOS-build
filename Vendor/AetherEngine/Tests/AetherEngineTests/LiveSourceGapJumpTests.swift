@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import QuartzCore
 import Testing
 @testable import AetherEngine
 
@@ -62,7 +63,7 @@ struct LiveSourceGapJumpTests {
                 "the compared pieces cover the gap")
 
         try Self.requireMuchReady(name, on)
-        #expect(on.jumps.count == 1)
+        try Self.expectPastTheGap(stream, on)
     }
 
     private func jumps(_ name: String, _ player: LiveGapPlayer, handOver: HandOver? = nil) async throws {
@@ -72,11 +73,16 @@ struct LiveSourceGapJumpTests {
         if handOver != nil, !result.jumps.isEmpty, result.handedOverInSeek != true {
             try Self.notTried(name, "the seek was over before the hand-over")
         }
+        try Self.expectPastTheGap(stream, result)
+    }
+
+    /// One jump, the picture past the gap within 2 s of it, and the channel playing on at the end.
+    private static func expectPastTheGap(_ stream: LiveGapStream, _ result: Result) throws {
         #expect(result.jumps.count == 1)
         let jump = try #require(result.jumps.first)
         #expect(jump.event.target >= stream.gapEnd)
         let passed = try #require(result.passedGapAt, "the picture never got past the gap")
-        #expect(passed - jump.at <= 2, "longest look \(Self.text(result.longestLook)) s")
+        #expect(passed - jump.at <= 2, "longest look \(text(result.longestLook)) s")
         #expect(!result.insideAtEnd)
         #expect(result.playingAtEnd)
     }
@@ -132,11 +138,30 @@ struct LiveSourceGapJumpTests {
     /// Looks at the session beside `LiveGapSession.play`.
     @MainActor
     private final class Notes {
+        /// What Apple's player had at one look. Read from the host's mirrors, never from the item itself.
+        struct Look {
+            var at: Double
+            var item: Int
+            var waiting: Bool
+            /// The end of what the player has loaded, in session seconds; nil while it has nothing.
+            var loadedTo: Double?
+            /// The end the player reports for its item. It moves when the player has read a longer list.
+            var listedTo: Double
+        }
+
         var wasInside = false
         var starts: [Int: Double] = [:]
+        private(set) var looks: [Look] = []
 
         func look(_ engine: AetherEngine) {
             if engine.isInsideLiveSourceGap { wasInside = true }
+            if let host = engine.nativeHost {
+                let shift = engine.liveSessionShiftSeconds + engine.liveItemAxisOffsetSeconds
+                looks.append(Look(at: CACurrentMediaTime(), item: host.itemGeneration,
+                                  waiting: host.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                                  loadedTo: host.loadedVideoRanges.map { $0.1 }.max().map { $0 + shift },
+                                  listedTo: host.seekableEnd))
+            }
             guard let provider = engine.nativeVideoSession?.provider,
                   var place = provider.residentCeilingOutputSeconds() else { return }
             // From the newest piece back to the first one already noted.
@@ -194,8 +219,52 @@ struct LiveSourceGapJumpTests {
             Self.say("SEEK \(name): picture=\(jump.picture.map(Self.text) ?? "none") "
                 + "target=\(Self.text(jump.event.target)) "
                 + "pictureAfterGapIn=\(result.passedGapAt.map { Self.text($0 - jump.at) } ?? "never")")
+            Self.sayWhy(name, stream, jump, session, notes)
         }
+        Self.sayPieces(name, stream, result)
         return result
+    }
+
+    /// What tells the causes of a late picture apart. Times count from the jump, below 0 = before it.
+    /// A new item's list can end where the gap ends; the player then knows of nothing after it until it
+    /// reads the list again (`listMovedAt`, `loadedPastGapIn`), however soon the seek itself lands.
+    /// All of it is only as exact as the looks, one every 0.1 s on a machine that is not busy.
+    private static func sayWhy(_ name: String, _ stream: LiveGapStream, _ jump: PictureWatch.Seek,
+                               _ session: LiveGapSession, _ notes: Notes) {
+        let (watch, engine) = (session.watch, session.engine)
+        let end = watch.seeks.first { $0.event.id == jump.event.id && $0.event.outcome != .began }
+        let last = watch.passedGapAt ?? notes.looks.last?.at ?? jump.at
+        let atJump = notes.looks.last { $0.at <= jump.at }
+        let ofItem = notes.looks.filter { $0.item == atJump?.item && $0.at <= last }
+        let after = zip(notes.looks, notes.looks.dropFirst()).filter { $0.0.at >= jump.at && $0.1.at <= last }
+        var waited = 0.0
+        for (one, next) in after where one.waiting { waited += next.at - one.at }
+        let moved = zip(ofItem, ofItem.dropFirst()).filter { abs($0.0.listedTo - $0.1.listedTo) > 0.5 }
+            .map { text($0.1.at - jump.at) }
+        let loaded = notes.looks.first { $0.at >= jump.at && ($0.loadedTo ?? 0) > stream.gapEnd + 0.1 }
+        let heldOpen = engine.nativeVideoSession?.provider?.liveBlockingReloadEnabled
+        // One value after the other: as one long sum it is hard on the type checker.
+        var parts = ["seekEndedIn=" + (end.map { text($0.at - jump.at) } ?? "never")]
+        parts.append("outcome=" + (end.map { String(describing: $0.event.outcome) } ?? "none"))
+        parts.append("playerWaited=" + text(waited))
+        parts.append("itemSince=" + (ofItem.first.map { text($0.at - jump.at) } ?? "unknown"))
+        parts.append("loadedToAtJump=" + (atJump?.loadedTo.map(text) ?? "nothing"))
+        parts.append("loadedPastGapIn=" + (loaded.map { text($0.at - jump.at) } ?? "never"))
+        parts.append("listMovedAt=[" + moved.joined(separator: ",") + "]")
+        parts.append("targetDuration=" + (engine.liveTargetDurationSeconds.map(text) ?? "none"))
+        parts.append("listRequestsHeldOpen=" + (heldOpen.map { String($0) } ?? "unknown"))
+        say("WHY \(name): " + parts.joined(separator: " "))
+    }
+
+    /// The finished pieces from just before the gap to a few seconds after it, as number:start..end.
+    private static func sayPieces(_ name: String, _ stream: LiveGapStream, _ result: Result) {
+        let pieces = result.starts.sorted { $0.key < $1.key }.compactMap { index, start -> String? in
+            guard index < result.durations.count else { return nil }
+            let end = start + result.durations[index]
+            guard end > stream.gapStart - 2.5, start < stream.gapEnd + 4.5 else { return nil }
+            return "\(index):\(text(start))..\(text(end))"
+        }
+        say("AROUND \(name): \(pieces.isEmpty ? "none seen" : pieces.joined(separator: " "))")
     }
 
     private static func requireMuchReady(_ name: String, _ result: Result) throws {

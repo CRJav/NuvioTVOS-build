@@ -121,13 +121,6 @@ struct IPTVFilmRow: Equatable, Sendable {
     let filter: IPTVFilmRowFilter
 }
 
-/// The place in "all films" after which the next page starts. `id` is the store's own row id, which settles ties.
-struct IPTVFilmCursor: Equatable, Sendable {
-    let year: Int
-    let normTitle: String
-    let id: Int64
-}
-
 /// Everything the film pages ask of the store, for one provider. A `limit` of nil means all.
 ///
 /// "By popularity" below means: popularity from high to low with an unknown one as -1, then normalised title, then store id.
@@ -139,11 +132,22 @@ enum IPTVFilmQuestion: Equatable, Sendable {
     /// Every English and popular film that is not in `excludingCategory` and does not sit in hidden categories only, by
     /// popularity. A film without any category counts as visible.
     case popularBackfill(excludingCategory: Int?, hiddenCategories: Set<Int>, limit: Int?)
-    /// Every film, by normalised title, then store id. With a cursor only those after its title and id.
-    case titleAZ(after: IPTVFilmCursor?, limit: Int)
-    /// Every film, by year from new to old, then normalised title, then store id. With a cursor only those after it in that
-    /// order.
-    case newestYear(after: IPTVFilmCursor?, limit: Int)
+    /// Every film, by normalised title, then store id.
+    case titleAZ(limit: Int?)
+    /// Every film, by year from new to old, then normalised title, then store id.
+    case newestYear(limit: Int?)
+
+    /// The same question for `limit` films at most.
+    func limited(to limit: Int) -> Self {
+        switch self {
+        case .inCategories(let ids, let englishPopularOnly, _):
+            return .inCategories(ids, englishPopularOnly: englishPopularOnly, limit: limit)
+        case .popularBackfill(let excluded, let hidden, _):
+            return .popularBackfill(excludingCategory: excluded, hiddenCategories: hidden, limit: limit)
+        case .titleAZ: return .titleAZ(limit: limit)
+        case .newestYear: return .newestYear(limit: limit)
+        }
+    }
 
     /// The language, trimmed and in lower case, is "en" and the popularity is known and at least 1.
     static func isEnglishAndPopular(language: String?, popularity: Double?) -> Bool {
@@ -197,46 +201,31 @@ enum IPTVFilmRows {
         limit: Int = rowLimit,
         ask: (IPTVFilmQuestion) throws -> [IPTVFilmSummary]
     ) rethrows -> IPTVFilmRow? {
-        let items: [IPTVFilmSummary]
-        switch plan {
-        case .popular(let primaryCategoryID, let hiddenCategoryIDs):
-            items = try popular(primaryCategoryID, hidden: hiddenCategoryIDs, limit: limit, ask: ask)
-        case .category(_, let ids, let englishPopularOnly):
-            items = try ask(.inCategories(ids, englishPopularOnly: englishPopularOnly, limit: limit))
+        var hidden: Set<Int> = []
+        if case .popular(_, let ids) = plan { hidden = ids }
+        var items: [IPTVFilmSummary] = []
+        for question in questions(plan.filter, hidden: hidden) where items.count < limit {
+            items += try ask(question.limited(to: limit - items.count))
         }
         return items.isEmpty ? nil : IPTVFilmRow(title: plan.title, items: items, filter: plan.filter)
     }
 
-    /// Every film of a row. The filter may come from an earlier visit, so the hidden categories are worked out again.
-    static func seeAll(
-        _ filter: IPTVFilmRowFilter,
-        categories: [IPTVFilmCategory],
-        ask: (IPTVFilmQuestion) throws -> [IPTVFilmSummary]
-    ) rethrows -> [IPTVFilmSummary] {
-        switch filter {
-        case .popularNow(let primaryCategoryID):
-            return try popular(primaryCategoryID, hidden: hiddenCategoryIDs(categories), limit: nil, ask: ask)
-        case .categories(let ids, let englishPopularOnly):
-            return try ask(.inCategories(ids, englishPopularOnly: englishPopularOnly, limit: nil))
-        }
+    /// The unlimited questions whose films, one after the other, are every film of a row. The filter may come from an earlier
+    /// visit, so the hidden categories are worked out again.
+    static func seeAll(_ filter: IPTVFilmRowFilter, categories: [IPTVFilmCategory]) -> [IPTVFilmQuestion] {
+        questions(filter, hidden: hiddenCategoryIDs(categories))
     }
 
-    /// The provider's own popular list first, unfiltered, then other popular films for what is missing.
-    private static func popular(
-        _ primaryCategoryID: Int?,
-        hidden: Set<Int>,
-        limit: Int?,
-        ask: (IPTVFilmQuestion) throws -> [IPTVFilmSummary]
-    ) rethrows -> [IPTVFilmSummary] {
-        var films: [IPTVFilmSummary] = []
-        if let primaryCategoryID {
-            films = try ask(.inCategories([primaryCategoryID], englishPopularOnly: false, limit: limit))
+    /// For the row and for "see all", so the two can't differ. No film is in two of them.
+    private static func questions(_ filter: IPTVFilmRowFilter, hidden: Set<Int>) -> [IPTVFilmQuestion] {
+        switch filter {
+        case .popularNow(let primaryCategoryID):
+            // The provider's own popular list first, unfiltered, then other popular films for what is missing.
+            return (primaryCategoryID.map { [.inCategories([$0], englishPopularOnly: false, limit: nil)] } ?? [])
+                + [.popularBackfill(excludingCategory: primaryCategoryID, hiddenCategories: hidden, limit: nil)]
+        case .categories(let ids, let englishPopularOnly):
+            return [.inCategories(ids, englishPopularOnly: englishPopularOnly, limit: nil)]
         }
-        let missing = limit.map { $0 - films.count }
-        if let missing, missing <= 0 { return films }
-        return try films + ask(
-            .popularBackfill(excludingCategory: primaryCategoryID, hiddenCategories: hidden, limit: missing)
-        )
     }
 }
 
@@ -245,44 +234,31 @@ enum IPTVFilmSort: Equatable, Sendable {
     case newestYear
 }
 
-struct IPTVFilmPageRow: Equatable, Sendable {
-    let id: Int64
-    let normTitle: String
-    let film: IPTVFilmSummary
-}
-
-/// Walks through "all films" page by page: a small first page to show quickly, then large ones. Ask `nextQuestion`, give the
-/// answer to `take`, until there is no question left.
-struct IPTVFilmPaging {
+/// How a long list is cut into pages: a small first one to show quickly, then large ones. A position is a film's place in the
+/// whole list, from 0.
+enum IPTVFilmPages {
     static let firstPageSize = 300
     static let pageSize = 4_000
 
-    let sort: IPTVFilmSort
-    private(set) var nextQuestion: IPTVFilmQuestion?
-    private var askedFor = firstPageSize
-    private var seen: Set<String> = []
-
-    init(sort: IPTVFilmSort) {
-        self.sort = sort
-        nextQuestion = question(after: nil)
+    static func page(of position: Int) -> Int {
+        position < firstPageSize ? 0 : 1 + (position - firstPageSize) / pageSize
     }
 
-    /// The films of the page that were not there before. A refresh between two pages gives every film a new store id, so one
-    /// can come back at a later place.
-    mutating func take(_ page: [IPTVFilmPageRow]) -> [IPTVFilmSummary] {
-        if let last = page.last, page.count >= askedFor {
-            askedFor = Self.pageSize
-            nextQuestion = question(after: IPTVFilmCursor(year: last.film.year, normTitle: last.normTitle, id: last.id))
-        } else {
-            nextQuestion = nil
-        }
-        return page.map(\.film).filter { seen.insert($0.streamID).inserted }
+    /// The positions of a page in a list of `count` films.
+    static func range(of page: Int, count: Int) -> Range<Int> {
+        let start = page == 0 ? 0 : firstPageSize + (page - 1) * pageSize
+        return min(start, count)..<min(start + (page == 0 ? firstPageSize : pageSize), count)
     }
 
-    private func question(after cursor: IPTVFilmCursor?) -> IPTVFilmQuestion {
-        switch sort {
-        case .titleAZ: return .titleAZ(after: cursor, limit: askedFor)
-        case .newestYear: return .newestYear(after: cursor, limit: askedFor)
-        }
+    /// The pages a viewer at `position` needs now or very soon.
+    static func toLoad(around position: Int, count: Int) -> ClosedRange<Int> { pages(within: 200, of: position, count: count) }
+
+    /// The pages worth their memory: three at most, however long the list is.
+    static func toKeep(around position: Int, count: Int) -> ClosedRange<Int> { pages(within: pageSize, of: position, count: count) }
+
+    private static func pages(within distance: Int, of position: Int, count: Int) -> ClosedRange<Int> {
+        let last = max(0, count - 1)
+        let position = min(max(0, position), last)
+        return page(of: max(0, position - distance))...page(of: min(last, position + distance))
     }
 }

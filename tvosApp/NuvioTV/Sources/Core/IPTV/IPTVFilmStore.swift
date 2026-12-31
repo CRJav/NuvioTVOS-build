@@ -115,11 +115,7 @@ final class IPTVFilmStore: @unchecked Sendable {
     }
 
     func categories(profileID: String, sourceID: UUID) -> [IPTVFilmCategory] {
-        read(profileID, sourceID, or: []) { database in
-            try database.rows("SELECT id, name FROM category ORDER BY id") {
-                IPTVFilmCategory(id: Int($0.int(0)), name: $0.text(1) ?? "")
-            }
-        }
+        read(profileID, sourceID, or: []) { try $0.categories() }
     }
 
     /// Whether at least one film has both a popularity and a language.
@@ -130,22 +126,26 @@ final class IPTVFilmStore: @unchecked Sendable {
     }
 
     /// Titles as the list has them.
-    func answer(_ question: IPTVFilmQuestion, profileID: String, sourceID: UUID) -> [IPTVFilmPageRow] {
-        let query = IPTVFilmQuery(question)
-        return read(profileID, sourceID, or: []) { database in
-            try database.rows(query.sql, bind: query.bind) { row in
-                IPTVFilmPageRow(
-                    id: row.int(0),
-                    normTitle: row.text(1) ?? "",
-                    film: IPTVFilmSummary(
-                        streamID: row.text(2) ?? "",
-                        tmdbID: row.text(3),
-                        title: row.text(4) ?? "",
-                        year: Int(row.int(5))
-                    )
-                )
-            }
-        }
+    func answer(_ question: IPTVFilmQuestion, profileID: String, sourceID: UUID) -> [IPTVFilmSummary] {
+        read(profileID, sourceID, or: []) { try $0.films(question) }
+    }
+
+    /// The list as it is now, for reading it bit by bit. Nil when there is none.
+    func snapshot(profileID: String, sourceID: UUID) -> IPTVFilmListSnapshot? {
+        let url = fileURL(profileID: profileID, sourceID: sourceID)
+        return read(profileID, sourceID, or: nil) { _ in try IPTVFilmListSnapshot(IPTVFilmDatabase(installed: url)) }
+    }
+
+    // Under the lock like every other read: with two connections at work on one file at once, `updateState` would find it busy.
+
+    /// How many films the question has without its limit. Nil when the file can't be read.
+    func count(_ question: IPTVFilmQuestion, in snapshot: IPTVFilmListSnapshot) -> Int? {
+        lock.withLock { try? snapshot.database.count(question) }
+    }
+
+    /// The films from place `offset` on, the question's limit at most. Nil when the file can't be read.
+    func films(_ question: IPTVFilmQuestion, offset: Int, in snapshot: IPTVFilmListSnapshot) -> [IPTVFilmSummary]? {
+        lock.withLock { try? snapshot.database.films(question, offset: offset) }
     }
 
     /// The films that could be the one of a page: the same TMDB id, or the same normalised title and year. Never by an
@@ -296,6 +296,20 @@ final class IPTVFilmStore: @unchecked Sendable {
                 return empty
             }
         }
+    }
+}
+
+/// One provider's list as it was when it was opened, for as long as this object lives. A refresh never changes the films of an
+/// installed file: it renames a new file over its path, and this object's own open handle goes on reading the old one, as it
+/// does after a removal. So the films, their order and their number can't change under a page that reads by position, and a
+/// refresh never shows a film twice. Read it through the store (`count(_:in:)`, `films(_:offset:in:)`).
+final class IPTVFilmListSnapshot: @unchecked Sendable {
+    let categories: [IPTVFilmCategory]
+    fileprivate let database: IPTVFilmDatabase
+
+    fileprivate init(_ database: IPTVFilmDatabase) throws {
+        self.database = database
+        categories = try database.categories()
     }
 }
 
@@ -501,51 +515,47 @@ struct IPTVFilmQuery {
     let sql: String
     let bind: (IPTVFilmStatement) -> Void
 
-    init(_ question: IPTVFilmQuestion) {
-        let columns = "SELECT f.id, f.norm_title, f.stream_id, f.tmdb_id, f.title, f.year FROM film f"
-        let byPopularity = "ORDER BY f.popularity DESC, f.norm_title, f.id LIMIT ?"
+    /// Every order ends in the store id, so a place in it is always the same film's.
+    init(_ question: IPTVFilmQuestion, offset: Int = 0) {
+        let limit: Int?
+        let order: String
+        switch question {
+        case .inCategories(_, _, let most), .popularBackfill(_, _, let most):
+            (limit, order) = (most, "f.popularity DESC, f.norm_title, f.id")
+        case .titleAZ(let most): (limit, order) = (most, "f.norm_title, f.id")
+        case .newestYear(let most): (limit, order) = (most, "-f.year, f.norm_title, f.id")
+        }
+        sql = "SELECT f.stream_id, f.tmdb_id, f.title, f.year \(Self.films(of: question)) ORDER BY \(order) LIMIT ? OFFSET ?"
+        bind = {
+            // -1 is SQLite's "all".
+            $0.bind(1, limit.map { Int64(max(0, $0)) } ?? -1)
+            $0.bind(2, Int64(offset))
+        }
+    }
+
+    init(countOf question: IPTVFilmQuestion) {
+        sql = "SELECT count(*) \(Self.films(of: question))"
+        bind = { _ in }
+    }
+
+    private static func films(of question: IPTVFilmQuestion) -> String {
         // Category ids are whole numbers, so they can stand in the text itself.
         func list(_ ids: Set<Int>) -> String { ids.sorted().map(String.init).joined(separator: ",") }
         switch question {
-        case .inCategories(let ids, let englishPopularOnly, let limit):
-            sql = """
-                \(columns) WHERE f.id IN (SELECT film_id FROM film_category WHERE category_id IN (\(list(ids))))
-                \(englishPopularOnly ? "AND f.is_english_popular = 1" : "") \(byPopularity)
+        case .inCategories(let ids, let englishPopularOnly, _):
+            return """
+                FROM film f WHERE f.id IN (SELECT film_id FROM film_category WHERE category_id IN (\(list(ids))))
+                \(englishPopularOnly ? "AND f.is_english_popular = 1" : "")
                 """
-            bind = { $0.bind(1, Self.limit(limit)) }
-        case .popularBackfill(let excluded, let hidden, let limit):
+        case .popularBackfill(let excluded, let hidden, _):
             let isIn = "SELECT 1 FROM film_category c WHERE c.film_id = f.id"
-            sql = """
-                \(columns) WHERE f.is_english_popular = 1
+            return """
+                FROM film f WHERE f.is_english_popular = 1
                 \(excluded.map { "AND NOT EXISTS (\(isIn) AND c.category_id = \($0))" } ?? "")
                 AND (NOT EXISTS (\(isIn)) OR EXISTS (\(isIn) AND c.category_id NOT IN (\(list(hidden)))))
-                \(byPopularity)
                 """
-            bind = { $0.bind(1, Self.limit(limit)) }
-        case .titleAZ(let cursor, let limit):
-            sql = """
-                \(columns) \(cursor == nil ? "" : "WHERE (f.norm_title, f.id) > (?2, ?3)")
-                ORDER BY f.norm_title, f.id LIMIT ?1
-                """
-            bind = {
-                $0.bind(1, Self.limit(limit))
-                guard let cursor else { return }
-                $0.bind(2, cursor.normTitle)
-                $0.bind(3, cursor.id)
-            }
-        case .newestYear(let cursor, let limit):
-            // The first condition is part of the second, but only it takes SQLite to the place in the index.
-            sql = """
-                \(columns) \(cursor == nil ? "" : "WHERE -f.year >= ?2 AND (-f.year, f.norm_title, f.id) > (?2, ?3, ?4)")
-                ORDER BY -f.year, f.norm_title, f.id LIMIT ?1
-                """
-            bind = {
-                $0.bind(1, Self.limit(limit))
-                guard let cursor else { return }
-                $0.bind(2, Int64(-cursor.year))
-                $0.bind(3, cursor.normTitle)
-                $0.bind(4, cursor.id)
-            }
+        case .titleAZ, .newestYear:
+            return "FROM film f"
         }
     }
 
@@ -565,9 +575,6 @@ struct IPTVFilmQuery {
             }
         }
     }
-
-    /// -1 is SQLite's "all".
-    private static func limit(_ limit: Int?) -> Int64 { limit.map { Int64(max(0, $0)) } ?? -1 }
 }
 
 /// One prepared statement. Column numbers start at 0, places for values at 1.
@@ -643,7 +650,8 @@ final class IPTVFilmDatabase {
         guard version == Self.version else { throw IPTVFilmStoreError(code: SQLITE_NOTADB) }
     }
 
-    /// A new file with empty tables, inside a transaction. Without a journal: a file that fails is thrown away.
+    /// A new file with empty tables, inside a transaction. No journal is needed: a file that fails is thrown away. Where
+    /// SQLite refuses `OFF` (Apple's seems to), a `-journal` file stands beside it until the transaction ends.
     fileprivate convenience init(new url: URL) throws {
         try self.init(url, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
         try execute("""
@@ -731,6 +739,22 @@ final class IPTVFilmDatabase {
         }
         bind(statement)
         while try statement.step() { try row(statement) }
+    }
+
+    fileprivate func films(_ question: IPTVFilmQuestion, offset: Int = 0) throws -> [IPTVFilmSummary] {
+        let query = IPTVFilmQuery(question, offset: offset)
+        return try rows(query.sql, bind: query.bind) {
+            IPTVFilmSummary(streamID: $0.text(0) ?? "", tmdbID: $0.text(1), title: $0.text(2) ?? "", year: Int($0.int(3)))
+        }
+    }
+
+    fileprivate func count(_ question: IPTVFilmQuestion) throws -> Int {
+        let query = IPTVFilmQuery(countOf: question)
+        return Int(try rows(query.sql, bind: query.bind) { $0.int(0) }.first ?? 0)
+    }
+
+    fileprivate func categories() throws -> [IPTVFilmCategory] {
+        try rows("SELECT id, name FROM category ORDER BY id") { IPTVFilmCategory(id: Int($0.int(0)), name: $0.text(1) ?? "") }
     }
 
     fileprivate func state() throws -> IPTVFilmStoreState? {

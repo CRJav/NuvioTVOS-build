@@ -27,7 +27,12 @@ import Combine
         var lock: LiveTVGlassProviderLock = .shared
         /// Nil: `IPTVFilmRefresh` with `store` and `servers`.
         var work: Work?
-        var rememberLogin: @MainActor () -> Void = { LiveTVGlassFilmServers.rememberSavedLogin() }
+        /// False when the recording login could not be read.
+        var rememberLogin: @MainActor () -> Bool = { LiveTVGlassFilmServers.rememberSavedLogin() }
+        /// Continue Watching may show a number for a film that a new list has a title for (2.5 T9).
+        var repairTitles: @MainActor () -> Void = {
+            ContinueWatchingBuilder.repairProviderTitlesIfNeeded(reason: "film list arrived")
+        }
         var isVideoOpen: @MainActor () -> Bool = { LiveTVGlassFilmGate.isVideoOpen }
         var sleep: @MainActor (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
         var nowMs: @MainActor () -> Int64 = { LiveTVGlassStores.epochMs(Date()) }
@@ -118,7 +123,7 @@ import Combine
     @discardableResult
     func checkAtStart(profileID: String) -> Task<Void, Never>? {
         guard !profileID.isEmpty, LiveTVGlassSwitch.isOn(profileID: profileID) else { return nil }
-        parts.rememberLogin()
+        _ = parts.rememberLogin()
         prune(profileID: profileID)
         guard waitingChecks.insert(profileID).inserted else { return nil }
         return Task {
@@ -137,12 +142,14 @@ import Combine
         var result = (failed: 0, done: 0)
         guard !profileID.isEmpty, LiveTVGlassSwitch.isOn(profileID: profileID) else { return result }
         // The app may have been launched in the background, without the check at its start.
-        parts.rememberLogin()
+        _ = parts.rememberLogin()
         for due in await dueSources(profileID: profileID, moment: .job) {
             guard !Task.isCancelled, !parts.isVideoOpen() else { break }
+            let key = Key(profileID: profileID, sourceID: due.id)
             // Read again: an earlier one may have taken minutes.
             guard let source = eligibleSources(profileID: profileID).first(where: { $0.id == due.id }),
-                  let task = begin(Key(profileID: profileID, sourceID: source.id), source: source) else { continue }
+                  let task = begin(key, source: source) else { continue }
+            automatic.insert(key)
             let outcome = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
             guard let outcome else { continue }
             if outcome.failed { result.failed += 1 } else { result.done += 1 }
@@ -293,8 +300,12 @@ import Combine
         }
         // The wait may have been long.
         guard isStillWanted(), let states = LiveTVGlassFilmStateStore(profileID: profileID) else { return nil }
-        parts.rememberLogin()
-        let work = parts.work ?? Self.filmRefresh(store: parts.store, servers: parts.servers)
+        let isLoginKnown = parts.rememberLogin()
+        // Without the login this may be the recording server, which must never be asked itself.
+        let isRefused = !isLoginKnown && LiveTVGlassFilmServers.route(of: source, servers: parts.servers).mayAskServer
+        let work = isRefused
+            ? Self.loginUnreadable
+            : parts.work ?? Self.filmRefresh(store: parts.store, servers: parts.servers)
         let remembered = states.load()[source.id.uuidString] ?? IPTVFilmRemembered()
         let nowMs = parts.nowMs()
         let download = Task.detached(priority: .utility) {
@@ -305,11 +316,21 @@ import Combine
         states.save(result.remembered, sourceID: source.id)
         // Every attempt changes what is remembered.
         NotificationCenter.default.post(name: Self.didUpdate, object: profileID, userInfo: ["sourceID": source.id])
-        // 2.5 T9: Continue Watching may show a number for a film that this list has a title for.
         if !outcome.failed, profileID == WatchProgressLedger.activeProfileId {
-            ContinueWatchingBuilder.repairProviderTitlesIfNeeded(reason: "film list arrived")
+            parts.repairTitles()
         }
         return outcome
+    }
+
+    /// Asks nobody. Not noted as an attempt, so that the next look tries again.
+    nonisolated private static let loginUnreadable: Work = { _, _, remembered, _, _ in
+        let reason = "Saved recording login could not be read"
+        var new = remembered
+        new.lastError = reason
+        let outcome = IPTVFilmRefresh.Outcome(
+            count: 0, failed: true, message: "Movie list refresh failed: \(reason)", isTransient: true
+        )
+        return IPTVFilmRefresh.Result(outcome: outcome, remembered: new)
     }
 
     private static func filmRefresh(store: IPTVFilmStore, servers: IPTVFilmServerStore) -> Work {

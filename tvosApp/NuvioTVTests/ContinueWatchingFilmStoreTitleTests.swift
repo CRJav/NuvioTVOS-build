@@ -20,6 +20,10 @@ import XCTest
         previousStore = ContinueWatchingStore.activeProfileId
         profile = FilmTestProfile()
         try profile.save([source])
+        activateProfile()
+    }
+
+    private func activateProfile() {
         ProfileSettings.setActiveProfile(profile.id, isPrimary: false)
         WatchedStore.setActiveProfile(profile.id)
         ContinueWatchingStore.setActiveProfile(profile.id)
@@ -102,20 +106,35 @@ import XCTest
 
     // MARK: - Asking once
 
+    /// The app that hosts the tests may still be starting: that can switch the profile, cancels a rebuild that waits, and
+    /// slows everything down. So the asking is counted by itself, and the repair is asked for again, as on a return to Home.
     func testAFilmListThatLandsAsksForOneRepair() async throws {
         let id = filmID("771")
         addProgress(id)
         ContinueWatchingStore.replaceAll([row(id, title: "771")])
         var parts = LiveTVGlassFilmRefresher.Parts()
         parts.servers = profile.servers
-        parts.rememberLogin = {}
+        parts.rememberLogin = { true }
+        var asked = 0
+        parts.repairTitles = { asked += 1 }
         parts.work = { source, profileID, remembered, _, _ in
             let count = try? Self.install(["771": "Zelmora Harbor Nights"], profileID: profileID, source: source)
             return .init(outcome: .init(count: count ?? 0, failed: count == nil, message: ""), remembered: remembered)
         }
         let refresher = LiveTVGlassFilmRefresher(parts: parts)
+        activateProfile()
         XCTAssertTrue(refresher.start(profileID: profile.id, source: source))
-        await waitUntil("the card has its title") { title(id) == "Zelmora Harbor Nights" }
+        let key = LiveTVGlassFilmRefresher.Key(profileID: profile.id, sourceID: source.id)
+        await waitUntil("the run ended") { refresher.runs[key]?.isRunning == false }
+        XCTAssertEqual(refresher.runs[key]?.outcome?.failed, false)
+        XCTAssertEqual(asked, 1)
+
+        for _ in 0..<60 where title(id) != "Zelmora Harbor Nights" {
+            if WatchProgressLedger.activeProfileId != profile.id { activateProfile() }
+            LiveTVGlassFilmRefresher.Parts().repairTitles()
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+        XCTAssertEqual(title(id), "Zelmora Harbor Nights")
     }
 
     func testTheSameStateIsAskedAboutOnce() throws {

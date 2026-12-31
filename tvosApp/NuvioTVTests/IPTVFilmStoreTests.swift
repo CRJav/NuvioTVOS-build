@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import NuvioTV
 
@@ -33,12 +34,7 @@ final class IPTVFilmStoreTests: XCTestCase {
         var entry: IPTVFilmEntry {
             IPTVFilmEntry(streamID: streamID, tmdbID: tmdbID, name: title, year: year, containerExtension: "mkv")
         }
-        var row: IPTVFilmPageRow {
-            IPTVFilmPageRow(
-                id: id, normTitle: normTitle,
-                film: IPTVFilmSummary(streamID: streamID, tmdbID: tmdbID, title: title, year: year)
-            )
-        }
+        var summary: IPTVFilmSummary { IPTVFilmSummary(streamID: streamID, tmdbID: tmdbID, title: title, year: year) }
         var isShown: Bool {
             hasTMDBData && IPTVFilmQuestion.isEnglishAndPopular(language: language, popularity: popularity)
         }
@@ -91,11 +87,11 @@ final class IPTVFilmStoreTests: XCTestCase {
         return count
     }
 
-    private func ask(_ question: IPTVFilmQuestion) -> [IPTVFilmPageRow] {
+    private func ask(_ question: IPTVFilmQuestion) -> [IPTVFilmSummary] {
         store.answer(question, profileID: profile, sourceID: source)
     }
 
-    private func titles() -> [String] { ask(.titleAZ(after: nil, limit: 100)).map(\.film.title) }
+    private func titles() -> [String] { ask(.titleAZ(limit: 100)).map(\.title) }
 
     private func files() -> [String] {
         let folders = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
@@ -104,6 +100,9 @@ final class IPTVFilmStoreTests: XCTestCase {
         }.sorted()
     }
 
+    /// While a build is open: SQLite may keep a `-journal` file beside the new one until its transaction ends.
+    private func filesWithoutJournal() -> [String] { files().filter { !$0.hasSuffix("-journal") } }
+
     private var installedFile: URL {
         get throws {
             let name = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: folder.path).first)
@@ -111,18 +110,11 @@ final class IPTVFilmStoreTests: XCTestCase {
         }
     }
 
-    private func expected(_ question: IPTVFilmQuestion, of films: [Film]) -> [IPTVFilmPageRow] {
-        func byPopularity(_ limit: Int?, _ isIncluded: (Film) -> Bool) -> [IPTVFilmPageRow] {
+    private func expected(_ question: IPTVFilmQuestion, of films: [Film]) -> [IPTVFilmSummary] {
+        func byPopularity(_ limit: Int?, _ isIncluded: (Film) -> Bool) -> [IPTVFilmSummary] {
             films.filter(isIncluded)
                 .sorted { (-$0.rank, $0.normTitle, $0.id) < (-$1.rank, $1.normTitle, $1.id) }
-                .prefix(limit ?? .max).map(\.row)
-        }
-        func page(_ cursor: IPTVFilmCursor?, _ limit: Int, _ year: (Int) -> Int) -> [IPTVFilmPageRow] {
-            films.sorted { (year($0.year), $0.normTitle, $0.id) < (year($1.year), $1.normTitle, $1.id) }
-                .filter { film in
-                    cursor.map { (year($0.year), $0.normTitle, $0.id) < (year(film.year), film.normTitle, film.id) } ?? true
-                }
-                .prefix(limit).map(\.row)
+                .prefix(limit ?? .max).map(\.summary)
         }
         switch question {
         case .inCategories(let ids, let isOnlyShown, let limit):
@@ -132,8 +124,11 @@ final class IPTVFilmStoreTests: XCTestCase {
                 film.isShown && !(excluded.map(film.categories.contains) ?? false)
                     && (film.categories.isEmpty || !film.categories.isSubset(of: hidden))
             }
-        case .titleAZ(let cursor, let limit): return page(cursor, limit) { _ in 0 }
-        case .newestYear(let cursor, let limit): return page(cursor, limit) { -$0 }
+        case .titleAZ(let limit):
+            return films.sorted { ($0.normTitle, $0.id) < ($1.normTitle, $1.id) }.prefix(limit ?? .max).map(\.summary)
+        case .newestYear(let limit):
+            return films.sorted { (-$0.year, $0.normTitle, $0.id) < (-$1.year, $1.normTitle, $1.id) }
+                .prefix(limit ?? .max).map(\.summary)
         }
     }
 
@@ -168,21 +163,96 @@ final class IPTVFilmStoreTests: XCTestCase {
                 questions += [nil, 2].map { .popularBackfill(excludingCategory: $0, hiddenCategories: hidden, limit: limit) }
             }
         }
-        for question in questions { XCTAssertEqual(ask(question), expected(question, of: films), "\(question)") }
-
-        for limit in [7, 50, 420] {
-            for make in [IPTVFilmQuestion.titleAZ, IPTVFilmQuestion.newestYear] {
-                var cursor: IPTVFilmCursor?
-                var seen = 0
-                repeat {
-                    let page = ask(make(cursor, limit))
-                    XCTAssertEqual(page, expected(make(cursor, limit), of: films))
-                    seen += page.count
-                    cursor = page.last.map { IPTVFilmCursor(year: $0.film.year, normTitle: $0.normTitle, id: $0.id) }
-                } while cursor != nil
-                XCTAssertEqual(seen, 420)
+        questions += [nil, 0, 7, 420, 1_000].flatMap { [.titleAZ(limit: $0), .newestYear(limit: $0)] }
+        let snapshot = try XCTUnwrap(store.snapshot(profileID: profile, sourceID: source))
+        for question in questions {
+            let films = expected(question, of: films)
+            XCTAssertEqual(ask(question), films, "\(question)")
+            // Every place of an order is one film's, ties included: read in pieces it is the same list.
+            for size in [7, 50] {
+                let pieces = stride(from: 0, through: films.count, by: size).map {
+                    store.films(question.limited(to: min(size, films.count - $0)), offset: $0, in: snapshot) ?? []
+                }
+                XCTAssertEqual(pieces.flatMap { $0 }, films, "\(question)")
             }
         }
+        for question in questions {
+            XCTAssertEqual(store.count(question, in: snapshot), expected(question.limited(to: .max), of: films).count, "\(question)")
+        }
+    }
+
+    func testAllFilmsAreReadAlongAnIndex() throws {
+        try install(builder([Film(streamID: "1", title: "Amber")]))
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(try installedFile.path, &handle), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        for (question, index) in [(IPTVFilmQuestion.titleAZ(limit: 9), "film_by_title"), (.newestYear(limit: 9), "film_by_year")] {
+            var statement: OpaquePointer?
+            let sql = "EXPLAIN QUERY PLAN " + IPTVFilmQuery(question, offset: 5).sql
+            XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &statement, nil), SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            var plan = ""
+            while sqlite3_step(statement) == SQLITE_ROW { plan += String(cString: sqlite3_column_text(statement, 3)) + "\n" }
+            XCTAssertTrue(plan.contains(index), plan)
+            XCTAssertFalse(plan.contains("TEMP B-TREE"), plan)
+        }
+    }
+
+    // MARK: - A list that stays as it was
+
+    private func manyFilms(_ count: Int) -> [Film] {
+        // Five titles and three years: every page ends inside a tie.
+        (0..<count).map { Film(streamID: "\($0)", title: "Title \($0 % 5)", year: 2000 + $0 % 3, hasTMDBData: false) }
+    }
+
+    func testAListInstalledBetweenTwoPagesChangesNothing() throws {
+        let films = manyFilms(1_000)
+        try install(builder(films))
+        for question in [IPTVFilmQuestion.titleAZ(limit: 300), .newestYear(limit: 300)] {
+            let whole = ask(question.limited(to: .max))
+            let snapshot = try XCTUnwrap(store.snapshot(profileID: profile, sourceID: source))
+            var shown = store.films(question, offset: 0, in: snapshot) ?? []
+            // The same films with other store ids, and more of them.
+            try install(builder(manyFilms(1_500).reversed()))
+            XCTAssertNotEqual(ask(question.limited(to: .max)).prefix(300), whole.prefix(300))
+            XCTAssertEqual(store.count(question, in: snapshot), 1_000)
+            for offset in stride(from: 300, to: 1_200, by: 300) { shown += store.films(question, offset: offset, in: snapshot) ?? [] }
+            XCTAssertEqual(shown, whole)
+            XCTAssertEqual(Set(shown.map(\.streamID)).count, 1_000)
+            try install(builder(films))
+        }
+    }
+
+    func testAnOpenListOutlivesItsFile() throws {
+        try install(builder(manyFilms(400)))
+        let whole = ask(.titleAZ(limit: nil))
+        let snapshot = try XCTUnwrap(store.snapshot(profileID: profile, sourceID: source))
+        XCTAssertEqual(store.films(.titleAZ(limit: 300), offset: 0, in: snapshot), Array(whole.prefix(300)))
+        store.removeSource(profileID: profile, sourceID: source)
+        XCTAssertEqual(store.films(.titleAZ(limit: 300), offset: 300, in: snapshot), Array(whole.suffix(100)))
+        XCTAssertNil(store.snapshot(profileID: profile, sourceID: source))
+    }
+
+    func testAnOpenListDoesNotBlockTheState() throws {
+        try install(builder(manyFilms(400), categories: [4: "Drama"]))
+        let snapshot = try XCTUnwrap(store.snapshot(profileID: profile, sourceID: source))
+        let store = store!, profile = profile, source = source
+        DispatchQueue.concurrentPerform(iterations: 200) { turn in
+            if turn % 2 == 0 {
+                XCTAssertEqual(store.films(.newestYear(limit: 100), offset: turn, in: snapshot)?.count, 100)
+            } else {
+                XCTAssertTrue(store.updateState(profileID: profile, sourceID: source, lastSuccessMs: Int64(turn)))
+            }
+        }
+        XCTAssertEqual(store.count(.titleAZ(limit: nil), in: snapshot), 400)
+    }
+
+    func testADamagedFileHasNoList() throws {
+        try install(builder([Film(streamID: "1", title: "Amber")]))
+        try Data(repeating: 7, count: 9_000).write(to: installedFile)
+        let fresh = IPTVFilmStore(baseDirectory: folder)
+        XCTAssertNil(fresh.snapshot(profileID: profile, sourceID: source))
+        XCTAssertFalse(fresh.exists(profileID: profile, sourceID: source))
     }
 
     func testCategoriesAndPopularity() throws {
@@ -284,7 +354,7 @@ final class IPTVFilmStoreTests: XCTestCase {
         let builder = try builder([Film(streamID: "1", title: "Amber", categories: [1, 2])], categories: [1: "Drama"])
         try builder.add(.filmCategories(streamID: "gone", [1]))
         try install(builder)
-        XCTAssertEqual(ask(.inCategories([1], englishPopularOnly: false, limit: nil)).map(\.film.streamID), ["1"])
+        XCTAssertEqual(ask(.inCategories([1], englishPopularOnly: false, limit: nil)).map(\.streamID), ["1"])
         XCTAssertEqual(ask(.inCategories([2], englishPopularOnly: false, limit: nil)), [])
     }
 
@@ -298,7 +368,7 @@ final class IPTVFilmStoreTests: XCTestCase {
         try next.keepCategoriesFromInstalled(origin: "a")
         try install(next)
         XCTAssertEqual(store.categories(profileID: profile, sourceID: source), [IPTVFilmCategory(id: 1, name: "Drama")])
-        XCTAssertEqual(ask(.inCategories([1, 5], englishPopularOnly: false, limit: nil)).map(\.film.streamID), ["2"])
+        XCTAssertEqual(ask(.inCategories([1, 5], englishPopularOnly: false, limit: nil)).map(\.streamID), ["2"])
     }
 
     func testCategoriesOfAnotherOriginAreNotKept() throws {
@@ -338,10 +408,11 @@ final class IPTVFilmStoreTests: XCTestCase {
         try install(builder([Film(streamID: "1", title: "Old")]))
         do {
             let next = try builder([Film(streamID: "1", title: "New")])
-            XCTAssertEqual(files().count, 2)
+            print("FILM-STORE FILES while building: \(files())")
+            XCTAssertEqual(filesWithoutJournal().count, 2, "\(files())")
             withExtendedLifetime(next) {}
         }
-        XCTAssertEqual(files().count, 1)
+        XCTAssertEqual(files().count, 1, "\(files())")
         XCTAssertEqual(titles(), ["Old"])
     }
 
@@ -392,7 +463,7 @@ final class IPTVFilmStoreTests: XCTestCase {
             try install(builder([Film(streamID: "1", title: "Amber")]))
             try damage.write(to: installedFile)
             let fresh = IPTVFilmStore(baseDirectory: folder)
-            XCTAssertEqual(fresh.answer(.titleAZ(after: nil, limit: 9), profileID: profile, sourceID: source), [])
+            XCTAssertEqual(fresh.answer(.titleAZ(limit: 9), profileID: profile, sourceID: source), [])
             XCTAssertFalse(fresh.exists(profileID: profile, sourceID: source))
         }
     }
@@ -429,11 +500,12 @@ final class IPTVFilmStoreTests: XCTestCase {
         let earlier = try installedFile.deletingLastPathComponent().appendingPathComponent("\(source).new-earlier")
         try Data([1]).write(to: earlier)
         store.prune(profileID: profile, keeping: [source])
-        XCTAssertEqual(files().count, 2)
+        XCTAssertEqual(filesWithoutJournal().count, 2, "\(files())")
         XCTAssertFalse(store.exists(profileID: profile, sourceID: gone))
         XCTAssertFalse(FileManager.default.fileExists(atPath: earlier.path))
         XCTAssertEqual(titles(), ["Amber"])
         try install(running)
+        XCTAssertEqual(files().count, 1, "\(files())")
         XCTAssertEqual(titles(), ["New"])
     }
 

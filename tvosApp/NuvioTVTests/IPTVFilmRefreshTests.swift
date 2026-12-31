@@ -126,7 +126,7 @@ final class IPTVFilmRefreshTests: XCTestCase {
     }
 
     private var titles: [String] {
-        refresh.store.answer(.titleAZ(after: nil, limit: 100), profileID: profile, sourceID: source.id).map(\.film.title)
+        refresh.store.answer(.titleAZ(limit: 100), profileID: profile, sourceID: source.id).map(\.title)
     }
 
     private var categories: [String] { refresh.store.categories(profileID: profile, sourceID: source.id).map(\.name) }
@@ -314,7 +314,7 @@ final class IPTVFilmRefreshTests: XCTestCase {
             let kept = refresh.store.answer(
                 .inCategories([3], englishPopularOnly: false, limit: nil), profileID: profile, sourceID: source.id
             )
-            XCTAssertEqual(kept.map(\.film.title), ["Copper"])
+            XCTAssertEqual(kept.map(\.title), ["Copper"])
         }
     }
 

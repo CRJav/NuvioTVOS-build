@@ -26,6 +26,7 @@ import XCTest
     private var download: Download!
     private var videoOpen = false
     private var loginReads = 0
+    private var isLoginReadable = true
     private var clock: Int64 = 1_800_000_000_000
     private var sleeps: [TimeInterval] = []
     private var sleepers: [CheckedContinuation<Void, Never>] = []
@@ -35,6 +36,7 @@ import XCTest
         download = Download()
         videoOpen = false
         loginReads = 0
+        isLoginReadable = true
         sleeps = []
         addTeardownBlock { @MainActor [self] in
             wake()
@@ -54,7 +56,10 @@ import XCTest
         parts.servers = profile.servers
         parts.lock = .shared
         parts.work = { [download = download!] source, _, remembered, nowMs, _ in await download.run(source, remembered, nowMs) }
-        parts.rememberLogin = { self.loginReads += 1 }
+        parts.rememberLogin = {
+            self.loginReads += 1
+            return self.isLoginReadable
+        }
         parts.isVideoOpen = { self.videoOpen }
         parts.sleep = { seconds in
             self.sleeps.append(seconds)
@@ -175,6 +180,49 @@ import XCTest
         videoOpen = true
         LiveTVGlassProviderLock.shared.release(key(two))
         await assertStarted([one, two])
+    }
+
+    func testABackgroundJobLooksAgainForAVideoAfterItsWait() async throws {
+        prepare()
+        let one = FilmTestProfile.xtream()
+        try profile.save([one])
+        let refresher = refresher()
+        try await LiveTVGlassProviderLock.shared.acquire(key(one))
+        let id = profile.id
+        let job = Task { await refresher.runDueJobs(profileID: id) }
+        await waitUntil("the job waits for the provider") { refresher.runs[key(one)]?.isRunning == true }
+        videoOpen = true
+        LiveTVGlassProviderLock.shared.release(key(one))
+        let result = await job.value
+        XCTAssertEqual(result.failed + result.done, 0)
+        await assertStarted([])
+        XCTAssertNil(refresher.runs[key(one)])
+    }
+
+    func testNoServerIsAskedWhileTheRecordingLoginCannotBeRead() async throws {
+        prepare()
+        let one = FilmTestProfile.xtream()
+        try profile.save([one])
+        let refresher = refresher()
+        isLoginReadable = false
+        XCTAssertTrue(refresher.start(profileID: profile.id, source: one))
+        await waitUntil("the run ended") { refresher.runs[key(one)]?.isRunning == false }
+        await assertStarted([])
+        XCTAssertEqual(refresher.runs[key(one)]?.outcome?.failed, true)
+        XCTAssertEqual(refresher.runs[key(one)]?.outcome?.isTransient, true)
+        let state = profile.states[one.id.uuidString]
+        XCTAssertNotNil(state?.lastError)
+        XCTAssertNil(state?.lastAttemptMs, "The next look tries again")
+
+        // A prepared list does not come from the server itself.
+        XCTAssertTrue(profile.servers.setAddress("http://films.example.com/lists", forServer: one.playlistURL))
+        XCTAssertTrue(refresher.start(profileID: profile.id, source: one))
+        await assertStarted([one])
+        await waitUntil("that run ended") { refresher.runs[key(one)]?.isRunning == false }
+        XCTAssertTrue(profile.servers.setAddress(nil, forServer: one.playlistURL))
+        isLoginReadable = true
+        XCTAssertTrue(refresher.start(profileID: profile.id, source: one))
+        await assertStarted([one, one])
     }
 
     func testAChannelRunWaitsBehindTheFilms() async throws {

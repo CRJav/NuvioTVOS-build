@@ -35,25 +35,11 @@ final class IPTVFilmRowsTests: XCTestCase {
                     film.isEnglishAndPopular && !(excluded.map(film.categories.contains) ?? false)
                         && (film.categories.isEmpty || !film.categories.isSubset(of: hidden))
                 }
-            case .titleAZ, .newestYear:
-                return page(question).map(\.film)
-            }
-        }
-
-        func page(_ question: IPTVFilmQuestion) -> [IPTVFilmPageRow] {
-            let rows = films.map { IPTVFilmPageRow(id: $0.id, normTitle: $0.normTitle, film: $0.summary) }
-            func isBefore(_ a: (Int, String, Int64), _ b: (Int, String, Int64)) -> Bool { a < b }
-            func page(after: IPTVFilmCursor?, _ limit: Int, _ year: (Int) -> Int) -> [IPTVFilmPageRow] {
-                let sorted = rows.sorted { isBefore((year($0.film.year), $0.normTitle, $0.id), (year($1.film.year), $1.normTitle, $1.id)) }
-                let rest = sorted.filter { row in
-                    after.map { isBefore((year($0.year), $0.normTitle, $0.id), (year(row.film.year), row.normTitle, row.id)) } ?? true
-                }
-                return Array(rest.prefix(limit))
-            }
-            switch question {
-            case .titleAZ(let after, let limit): return page(after: after, limit) { _ in 0 }
-            case .newestYear(let after, let limit): return page(after: after, limit) { -$0 }
-            case .inCategories, .popularBackfill: return []
+            case .titleAZ(let limit):
+                return films.sorted { ($0.normTitle, $0.id) < ($1.normTitle, $1.id) }.prefix(limit ?? .max).map(\.summary)
+            case .newestYear(let limit):
+                return films.sorted { (-$0.year, $0.normTitle, $0.id) < (-$1.year, $1.normTitle, $1.id) }
+                    .prefix(limit ?? .max).map(\.summary)
             }
         }
 
@@ -276,10 +262,27 @@ final class IPTVFilmRowsTests: XCTestCase {
             + [Film(streamID: "hidden", title: "Hidden", popularity: 99, categories: [5])]
         let categories = [popularList, category(2, "Action"), category(5, "TV Movies")]
         let store = Store(films)
-        let popular = IPTVFilmRows.seeAll(.popularNow(primaryCategoryID: 1), categories: categories, ask: store.answer)
+        let popular = IPTVFilmRows.seeAll(.popularNow(primaryCategoryID: 1), categories: categories).flatMap(store.answer)
         XCTAssertEqual(popular.map(\.streamID), (stride(from: 64, to: 0, by: -2).map { $0 } + stride(from: 63, to: 0, by: -2)).map(String.init))
-        let action = IPTVFilmRows.seeAll(.categories([2], englishPopularOnly: true), categories: categories, ask: store.answer)
+        let action = IPTVFilmRows.seeAll(.categories([2], englishPopularOnly: true), categories: categories).flatMap(store.answer)
         XCTAssertEqual(action.count, 32)
+    }
+
+    /// "Popular now" with a list of its own that is too short, long enough, or not there: the row is the start of its grid.
+    func testARowIsTheStartOfItsSeeAll() {
+        for listed in [0, 12, 30, 45] {
+            let films = (1...120).map {
+                Film(streamID: "\($0)", title: "Film \($0 % 7)", popularity: Double($0 % 9), categories: [$0 <= listed ? 1 : $0 % 3 + 2])
+            }
+            let categories = [popularList, category(2, "Action"), category(3, "TV Movies"), category(4, "Top 100 Movies From 1990s")]
+            let found = rows(films, categories)
+            XCTAssertEqual(found.map(\.title), ["Popular now", "Action", "Top 100 Movies From 1990s"])
+            for row in found {
+                let all = IPTVFilmRows.seeAll(row.filter, categories: categories).flatMap(Store(films).answer)
+                XCTAssertEqual(row.items, Array(all.prefix(30)), "\(row.title), \(listed) listed")
+                XCTAssertEqual(Set(all.map(\.streamID)).count, all.count)
+            }
+        }
     }
 
     func testAFilterSurvivesItsText() {
@@ -303,54 +306,36 @@ final class IPTVFilmRowsTests: XCTestCase {
 
     // MARK: - All films, page by page
 
-    private func summary(_ streamID: String) -> IPTVFilmPageRow {
-        IPTVFilmPageRow(id: 1, normTitle: streamID, film: IPTVFilmSummary(streamID: streamID, tmdbID: nil, title: streamID, year: 2000))
-    }
-
-    func testAPageHandsOnOnlyNewFilms() {
-        var paging = IPTVFilmPaging(sort: .titleAZ)
-        XCTAssertEqual(paging.take([summary("a"), summary("b"), summary("a")]).map(\.streamID), ["a", "b"])
-        XCTAssertEqual(paging.take([summary("a"), summary("c")]).map(\.streamID), ["c"])
-        XCTAssertEqual(paging.take([summary("a")]), [])
-    }
-
-    func testAShortPageIsTheLast() {
-        var paging = IPTVFilmPaging(sort: .newestYear)
-        XCTAssertEqual(paging.nextQuestion, .newestYear(after: nil, limit: 300))
-        _ = paging.take((0..<300).map { summary("\($0)") })
-        XCTAssertEqual(paging.nextQuestion, .newestYear(after: IPTVFilmCursor(year: 2000, normTitle: "299", id: 1), limit: 4_000))
-        _ = paging.take([summary("x")])
-        XCTAssertNil(paging.nextQuestion)
-        var empty = IPTVFilmPaging(sort: .titleAZ)
-        XCTAssertEqual(empty.take([]), [])
-        XCTAssertNil(empty.nextQuestion)
-    }
-
-    /// Five titles and three years over 5,000 films: every page ends inside a tie.
-    func testPagesOverTiesMissNothingAndRepeatNothing() {
-        let store = Store((0..<5_000).map { Film(streamID: "\($0)", title: "Title \($0 % 5)", year: 2000 + $0 % 3) })
-        for sort in [IPTVFilmSort.titleAZ, .newestYear] {
-            var paging = IPTVFilmPaging(sort: sort)
-            var films: [IPTVFilmSummary] = []
-            var pages = 0
-            while let question = paging.nextQuestion {
-                films += paging.take(store.page(question))
-                pages += 1
-            }
-            XCTAssertEqual(pages, 3)
-            let whole: IPTVFilmQuestion = sort == .titleAZ ? .titleAZ(after: nil, limit: .max) : .newestYear(after: nil, limit: .max)
-            XCTAssertEqual(films, store.answer(whole))
+    func testPagesAreThreeHundredThenFourThousand() {
+        XCTAssertEqual(IPTVFilmPages.range(of: 0, count: 9_000), 0..<300)
+        XCTAssertEqual(IPTVFilmPages.range(of: 1, count: 9_000), 300..<4_300)
+        XCTAssertEqual(IPTVFilmPages.range(of: 2, count: 9_000), 4_300..<8_300)
+        XCTAssertEqual(IPTVFilmPages.range(of: 3, count: 9_000), 8_300..<9_000)
+        XCTAssertEqual(IPTVFilmPages.range(of: 4, count: 9_000), 9_000..<9_000)
+        XCTAssertEqual(IPTVFilmPages.range(of: 0, count: 5), 0..<5)
+        for position in [0, 299, 300, 4_299, 4_300, 8_299, 8_300, 8_999] {
+            XCTAssertTrue(IPTVFilmPages.range(of: IPTVFilmPages.page(of: position), count: 9_000).contains(position), "\(position)")
         }
     }
 
-    /// A refresh between two pages: the same films with new store ids, in another order.
-    func testARefilledTableRepeatsNoFilm() {
-        let films = (0..<1_000).map { Film(streamID: "\($0)", title: "Same title") }
-        var paging = IPTVFilmPaging(sort: .titleAZ)
-        var shown = paging.nextQuestion.map { paging.take(Store(films).page($0)) } ?? []
-        XCTAssertEqual(shown.count, 300)
-        let refilled = Store(films.reversed())
-        while let question = paging.nextQuestion { shown += paging.take(refilled.page(question)) }
-        XCTAssertEqual(Set(shown.map(\.streamID)).count, shown.count)
+    func testWhichPagesAreNeeded() {
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 0, count: 200_000), 0...0)
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 99, count: 200_000), 0...0)
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 100, count: 200_000), 0...1)
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 500, count: 200_000), 1...1)
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 4_100, count: 200_000), 1...2)
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 290, count: 300), 0...0, "no page behind the last film")
+        XCTAssertEqual(IPTVFilmPages.toLoad(around: 0, count: 0), 0...0)
+    }
+
+    func testNeverMoreThanThreePagesAreKept() {
+        for count in [1, 300, 301, 4_301, 12_500, 200_000] {
+            for position in 0..<count {
+                let kept = IPTVFilmPages.toKeep(around: position, count: count), needed = IPTVFilmPages.toLoad(around: position, count: count)
+                guard kept.count <= 3, kept.contains(needed.lowerBound), kept.contains(needed.upperBound) else {
+                    return XCTFail("\(position) of \(count): \(kept), \(needed)")
+                }
+            }
+        }
     }
 }

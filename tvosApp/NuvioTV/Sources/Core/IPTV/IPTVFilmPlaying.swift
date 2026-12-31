@@ -47,7 +47,7 @@ final class IPTVFilmStart {
     enum Kind: Equatable, Sendable {
         case automatic
         case picked
-        /// Started from the provider's own film list. No caller yet: 2.5 T10 notes it.
+        /// Started from the provider's own film list in the Library.
         case library
     }
 

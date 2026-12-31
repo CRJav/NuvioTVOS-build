@@ -30,7 +30,7 @@ import XCTest
         var parts = LiveTVGlassFilmRefresher.Parts()
         parts.store = profile.store
         parts.servers = profile.servers
-        parts.rememberLogin = {}
+        parts.rememberLogin = { true }
         parts.isVideoOpen = { videoOpen }
         parts.sleep = { _ in try? await Task.sleep(nanoseconds: 5_000_000) }
         parts.work = { _, _, remembered, _, _ in

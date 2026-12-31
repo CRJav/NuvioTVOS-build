@@ -5031,6 +5031,25 @@ struct ContentView: View {
                     filename: meta.name,
                     isUntrackedPlayback: true
                 )
+            },
+            // 2.5 T10: a film of a Live TV provider, from its rows in the Library.
+            onPlayFilm: { request in
+                guard LiveTVGlassSwitch.isOn(profileID: profileViewModel.activeProfile?.id) else { return }
+                playbackEpisodes = []
+                playbackCurrentEpisode = nil
+                let resumeFrom = request.isTracked && !request.fromStart
+                    ? Self.resumePosition(for: request.meta, episode: nil) : nil
+                IPTVFilmStart.shared.note(request.url.absoluteString, as: .library)
+                presentPlayback(
+                    url: request.url,
+                    meta: request.meta,
+                    subtitle: "",
+                    externalSubtitles: [],
+                    resumeFrom: resumeFrom,
+                    origin: .main,
+                    filename: request.meta.name,
+                    isUntrackedPlayback: !request.isTracked
+                )
             }
         )
     }
@@ -7531,6 +7550,8 @@ private struct TVMainTabView: View {
     var onOpenCalendarEntry: ((CalendarEntry) -> Void)? = nil
     /// 2.4 T10: plays a Dispatcharr recording from Library > Recordings (URL, meta, its Authorization header).
     var onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil
+    /// 2.5 T10: plays a film of a Live TV provider from the Library.
+    var onPlayFilm: ((LiveTVGlassFilmPlayRequest) -> Void)? = nil
     @State private var observedTabSettings: TVMainTabSettings?
     @State private var tabSettingsReadThrough = TVMainTabSettingsReadThrough()
     @FocusState private var railFocus: TVTab?
@@ -7885,6 +7906,7 @@ private struct TVMainTabView: View {
             onPlayCloudFile: onPlayCloudFile,
             profileID: profileID,
             onPlayRecording: onPlayRecording,
+            onPlayFilm: onPlayFilm,
             isCovered: isFullScreenOverlayPresented,
             detailsClosedGeneration: detailsDidDisappearGeneration,
             isActive: selectedTab == .library

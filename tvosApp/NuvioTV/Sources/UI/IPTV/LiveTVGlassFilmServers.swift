@@ -7,11 +7,14 @@ enum LiveTVGlassFilmServers {
     nonisolated(unsafe) private static var hasReadLogin = false
 
     /// Remembers the server of the saved recording login, once per process. Any thread; a second caller waits until the
-    /// first is done. Only for a profile with the Live TV switch on.
-    static func rememberSavedLogin() {
+    /// first is done. Only for a profile with the Live TV switch on. False when the login could not be read: which server
+    /// is the recording server is not known then, so no server may be asked for its films.
+    static func rememberSavedLogin() -> Bool {
         lock.withLock {
-            guard !hasReadLogin else { return }
-            hasReadLogin = rememberLogin(in: LiveTVGlassDvrKeychainStorage(), servers: IPTVFilmServerStore())
+            if !hasReadLogin {
+                hasReadLogin = rememberLogin(in: LiveTVGlassDvrKeychainStorage(), servers: IPTVFilmServerStore())
+            }
+            return hasReadLogin
         }
     }
 
@@ -33,10 +36,10 @@ enum LiveTVGlassFilmServers {
         of source: IPTVSource,
         profileID: String,
         servers: IPTVFilmServerStore = .init(),
-        rememberLogin: () -> Void = rememberSavedLogin
+        rememberLogin: () -> Bool = rememberSavedLogin
     ) -> Bool {
         guard LiveTVGlassSwitch.isOn(profileID: profileID), source.kind == .xtream else { return false }
-        rememberLogin()
+        guard rememberLogin() else { return true }
         return !route(of: source, servers: servers).mayAskServer
     }
 
