@@ -1,15 +1,18 @@
 // Small program for one question: does a URLSessionStreamTask whose connection is refused bring the process down
 // when it is closed? It copies the order of calls of the engine's HeldSourceConnection, without the engine.
 //
-// usage: streamtest PORT(closed|open) CLOSE(none|self|timed) HOW SECONDS WORKERS
+// usage: streamtest PORT(closed|open|hold) CLOSE(none|self|timed|mid) HOW SECONDS WORKERS
+//   hold   the server answers and keeps sending until the connection is closed, like a playing channel
 //   none   nobody closes: session and task are kept until the end
 //   self   the connection closes itself as soon as its write or read reports an error or the end
 //   timed  as self, and another thread also closes it 0 to 2 ms after the start
+//   mid    as timed, but 20 to 60 ms after the start, while a read is waiting or data arrives
 // HOW is what closing does:
 //   app      closeRead, closeWrite, invalidateAndCancel (today)
 //   gated    as app, but a close can't come between creating the task and its resume, or between taking the task and a read or write
 //   nohalf   invalidateAndCancel only
 //   late     task.cancel; the session is invalidated only after the task has reported its end
+//   gatedlate  both of these
 //   shared   one session for all connections; closeRead, closeWrite, task.cancel
 import Foundation
 
@@ -18,6 +21,8 @@ let args = CommandLine.arguments
 guard args.count == 6, let seconds = Double(args[4]), let workers = Int(args[5]) else { print("usage"); exit(2) }
 let (portKind, closeKind, how) = (args[1], args[2], args[3])
 let label = "\(portKind) \(closeKind) \(how)"
+let useGate = how.hasPrefix("gated")
+let useLate = how.hasSuffix("late")
 
 final class Counts: @unchecked Sendable {
     private let lock = NSLock()
@@ -32,7 +37,7 @@ let counts = Counts()
 
 final class SessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if how == "late" { session.finishTasksAndInvalidate() }
+        if useLate { session.finishTasksAndInvalidate() }
     }
 }
 let sessionDelegate = SessionDelegate()
@@ -78,12 +83,12 @@ final class Connection: @unchecked Sendable {
         self.task = nil
         self.session = nil
         stateLock.unlock()
-        if how == "gated" { gate.lock() }
-        defer { if how == "gated" { gate.unlock() } }
+        if useGate { gate.lock() }
+        defer { if useGate { gate.unlock() } }
         switch how {
         case "nohalf":
             session?.invalidateAndCancel()
-        case "late":
+        case "late", "gatedlate":
             task?.cancel()
         case "shared":
             task?.closeRead()
@@ -114,8 +119,8 @@ final class Connection: @unchecked Sendable {
     }
 
     private func gated<T>(_ body: () throws -> T) rethrows -> T {
-        if how == "gated" { gate.lock() }
-        defer { if how == "gated" { gate.unlock() } }
+        if useGate { gate.lock() }
+        defer { if useGate { gate.unlock() } }
         return try body()
     }
 
@@ -190,6 +195,15 @@ func makePort() -> Int {
             if client < 0 { continue }
             var buffer = [UInt8](repeating: 0, count: 1024)
             _ = recv(client, &buffer, buffer.count, 0)
+            if portKind == "hold" {
+                Thread.detachNewThread {
+                    let head = Array("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8), piece = [UInt8](repeating: 71, count: 18800)
+                    _ = send(client, head, head.count, 0)
+                    while send(client, piece, piece.count, 0) > 0 { usleep(3000) }
+                    Darwin.close(client)
+                }
+                continue
+            }
             _ = send(client, answer, answer.count, 0)
             Darwin.close(client)
         }
@@ -220,8 +234,8 @@ for _ in 0..<workers {
                 let done = DispatchSemaphore(value: 0)
                 let connection = Connection(port: port) { done.signal() }
                 connection.start()
-                if closeKind == "timed" {
-                    usleep(UInt32.random(in: 0...2000))
+                if closeKind == "timed" || closeKind == "mid" {
+                    usleep(closeKind == "mid" ? UInt32.random(in: 20_000...60_000) : UInt32.random(in: 0...2000))
                     connection.close()
                 }
                 done.wait()

@@ -17,10 +17,8 @@ one(){ # PORT CLOSE HOW WORKERS
   echo "$K w$4 STREAM $1 $2 $3: CRASH exit $c, $(grep -c ' at ' "$RUNNER_TEMP/one.txt") thousand connections before"
   grep -v ' at ' "$RUNNER_TEMP/one.txt" | tail -5 | cut -c1-500; return 1; }
 bad=0
-for w in 1 4; do
-  for m in "closed none" "closed self" "closed timed" "open self" "open timed"; do one $m app $w || bad=1; done
+for n in 1 2; do
+  for h in app gated nohalf late gatedlate; do for w in 1 4; do one open timed $h $w || bad=1; done; done
+  for h in app nohalf late; do one hold mid $h 8 || bad=1; done
 done
-if [ $bad = 1 ]; then
-  for h in gated nohalf late shared; do for m in self timed; do for w in 1 4; do one closed $m $h $w || true; done; done; done
-fi
 echo "$K finished, crash seen: $bad"; exit $bad

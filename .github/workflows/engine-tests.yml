@@ -31,7 +31,7 @@ jobs:
         run: |
           sleep 30
           ruby -rjson -e 'since = File.mtime(ENV["RUNNER_TEMP"] + "/tests-started")
-            Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].select { |f| File.mtime(f) > since && !f.include?("crashprobe") }.sort_by { |f| File.mtime(f) }.last(4).each { |f|
+            Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].select { |f| File.mtime(f) > since && !f.include?("crashprobe") }.sort_by { |f| File.mtime(f) }.last(8).each { |f|
             r = JSON.parse(File.read(f).split("\n", 2)[1]); im = r["usedImages"] || []
             puts "CRASH #{r["procName"]} #{File.mtime(f)} #{r["exception"].to_json[0, 300]} #{r["termination"].to_json[0, 200]} #{r["asi"].to_json[0, 400]} #{r["vmRegionInfo"].to_s[0, 300]}"
             (r["threads"] || []).each_with_index { |t, i|
