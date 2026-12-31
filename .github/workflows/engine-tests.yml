@@ -12,6 +12,14 @@ on:
         description: "commit whose engine is tested instead, for comparison; empty tests this one"
         required: false
         default: ""
+      repeat:
+        description: "with a filter: run it this many times, each in a new process, until one ends with a signal"
+        required: false
+        default: "1"
+      scribble:
+        description: "1 = the repeats overwrite freed memory (MallocScribble), so that a late use of it shows"
+        required: false
+        default: ""
 
 run-name: "engine-tests ${{ inputs.base }} ${{ inputs.filter }}"
 
@@ -46,10 +54,25 @@ jobs:
       - name: Run tests
         env:
           FILTER: ${{ inputs.filter }}
+          REPEAT: ${{ inputs.repeat }}
+          SCRIBBLE: ${{ inputs.scribble }}
           X: ${{ runner.temp }}/xunit
         run: |
-          mkdir -p "$X"
-          if [ -n "$FILTER" ]; then
+          mkdir -p "$X"; touch "$RUNNER_TEMP/tests-started"
+          if [ -n "$FILTER" ] && [ "${REPEAT:-1}" -gt 1 ]; then
+            # Does this machine write crash reports? One small program that crashes on purpose.
+            printf 'int main(){volatile int *p=(int*)8;return *p;}' > "$RUNNER_TEMP/probe.c"
+            cc -o "$RUNNER_TEMP/crashprobe" "$RUNNER_TEMP/probe.c"; "$RUNNER_TEMP/crashprobe" || true; sleep 15
+            echo "REPEAT crash reports written: $(ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -c crashprobe || true)"
+            if [ "$SCRIBBLE" = 1 ]; then export MallocScribble=1 MallocPreScribble=1; echo "REPEAT freed memory is overwritten"; fi
+            for n in $(seq "$REPEAT"); do
+              c=0; swift test --skip-build --filter "$FILTER" --xunit-output "$X/run$n.xml" > "$RUNNER_TEMP/run.txt" 2>&1 || c=$?
+              s=$(grep -oE 'unexpected signal code [0-9]+' "$RUNNER_TEMP/run.txt" | head -1 || true)
+              echo "REPEAT run $n exit $c $s $(date +%T)"
+              [ "$c" = 0 ] || tail -60 "$RUNNER_TEMP/run.txt" | cut -c1-900
+              [ -z "$s" ] || exit 1
+            done
+          elif [ -n "$FILTER" ]; then
             swift test --skip-build --filter "$FILTER" --xunit-output "$X/filter.xml"
           elif [ -f Scripts/test-tiers.py ]; then
             # The two groups of Scripts/ci-test-tiers.sh, each with its own result file. Both always run.
@@ -75,10 +98,11 @@ jobs:
       - name: Print the crash report
         if: failure()
         run: |
-          sleep 20; ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head -5
-          ruby -rjson -e 'Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].sort_by { |f| -File.mtime(f).to_f }.first(2).each { |f|
+          sleep 30
+          ruby -rjson -e 'since = File.mtime(ENV["RUNNER_TEMP"] + "/tests-started")
+            Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].select { |f| File.mtime(f) > since && !f.include?("crashprobe") }.sort_by { |f| File.mtime(f) }.last(3).each { |f|
             r = JSON.parse(File.read(f).split("\n", 2)[1]); im = r["usedImages"] || []
-            puts "CRASH #{r["procName"]} #{r["exception"].to_json[0, 300]} #{r["termination"].to_json[0, 200]} #{r["asi"].to_json[0, 400]}"
-            (r["threads"] || []).each_with_index { |t, i| next unless t["triggered"]
-              puts "CRASH thread #{i} queue=#{t["queue"]} name=#{t["name"]}"
-              (t["frames"] || []).first(45).each { |x| puts "CRASH   #{(im[x["imageIndex"]] || {})["name"]} #{x["symbol"]} +#{x["symbolLocation"]} #{File.basename(x["sourceFile"].to_s)}:#{x["sourceLine"]}" } } }' || true
+            puts "CRASH #{r["procName"]} #{File.mtime(f)} #{r["exception"].to_json[0, 300]} #{r["termination"].to_json[0, 200]} #{r["asi"].to_json[0, 400]} #{r["vmRegionInfo"].to_s[0, 300]}"
+            (r["threads"] || []).each_with_index { |t, i|
+              puts "CRASH thread #{i}#{t["triggered"] ? " CRASHED" : ""} queue=#{t["queue"]} name=#{t["name"]}"
+              (t["frames"] || []).first(t["triggered"] ? 60 : 14).each { |x| puts "CRASH   #{(im[x["imageIndex"]] || {})["name"]} #{x["symbol"]} +#{x["symbolLocation"]} #{File.basename(x["sourceFile"].to_s)}:#{x["sourceLine"]}" } } }' || true
