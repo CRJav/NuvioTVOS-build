@@ -5604,6 +5604,7 @@ hasIFrameRendition: Bool = false,
     func wireProviderCallbacks(_ prod: HLSSegmentProducer, to prov: VideoSegmentProvider) {
         if isLiveSession {
             prov.onLivePlaylistRenewal = { [weak self] in self?.onLivePlaylistRenewal?() }
+            prov.holdsListRequestsAgainAfterRenewal = notesLiveSourceGaps
             prod.onLiveSegmentFinalized = { [weak prov] index, durationSeconds, startPtsSeconds, discontinuous in
                 prov?.appendLiveSegment(index: index,
                                         startSeconds: startPtsSeconds,

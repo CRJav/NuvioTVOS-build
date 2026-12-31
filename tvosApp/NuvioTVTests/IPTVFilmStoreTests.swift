@@ -247,6 +247,64 @@ final class IPTVFilmStoreTests: XCTestCase {
         XCTAssertEqual(store.count(.titleAZ(limit: nil), in: snapshot), 400)
     }
 
+    // Files are checked too: only Apple's SQLite refuses to read on when the file under an open list is unlinked.
+
+    private func openCopies() -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("open").path)) ?? []
+    }
+
+    func testAnOpenListHasAFileOfItsOwn() throws {
+        try install(builder(manyFilms(400)))
+        let whole = ask(.titleAZ(limit: nil))
+        var snapshot = store.snapshot(profileID: profile, sourceID: source)
+        let copies = openCopies()
+        XCTAssertEqual(copies.count, 1)
+        try install(builder(manyFilms(50)))
+        XCTAssertEqual(openCopies(), copies)
+        XCTAssertEqual(store.films(.titleAZ(limit: nil), offset: 0, in: try XCTUnwrap(snapshot)), whole)
+        store.removeSource(profileID: profile, sourceID: source)
+        XCTAssertEqual(openCopies(), copies)
+        XCTAssertEqual(store.films(.titleAZ(limit: nil), offset: 0, in: try XCTUnwrap(snapshot)), whole)
+        snapshot = nil
+        XCTAssertEqual(openCopies(), [])
+    }
+
+    func testRemovalsLeaveAnOpenListReadable() throws {
+        let store = store!, profile = profile
+        let removals: [() -> Void] = [
+            { store.removeAll() }, { store.removeProfile(profile) }, { store.prune(profileID: profile, keeping: []) }
+        ]
+        for (index, remove) in removals.enumerated() {
+            try install(builder(manyFilms(400)))
+            let whole = ask(.titleAZ(limit: nil))
+            let snapshot = try XCTUnwrap(store.snapshot(profileID: profile, sourceID: source))
+            remove()
+            XCTAssertFalse(store.exists(profileID: profile, sourceID: source), "\(index)")
+            XCTAssertEqual(files(), openCopies(), "\(index)")
+            XCTAssertEqual(openCopies().count, 1, "\(index)")
+            XCTAssertEqual(store.films(.titleAZ(limit: nil), offset: 0, in: snapshot), whole, "\(index)")
+        }
+    }
+
+    func testACopyOfAnEarlierLaunchIsDeleted() throws {
+        try install(builder([Film(streamID: "1", title: "Amber")]))
+        let open = folder.appendingPathComponent("open", isDirectory: true)
+        let earlier = open.appendingPathComponent("earlier-1.sqlite")
+        for turn in 0..<3 {
+            try FileManager.default.createDirectory(at: open, withIntermediateDirectories: true)
+            try Data([1]).write(to: earlier)
+            let snapshot = turn == 0 ? nil : store.snapshot(profileID: profile, sourceID: source)
+            if turn == 0 { store.prune(profileID: profile, keeping: [source]) }
+            if turn == 2 {
+                try Data([1]).write(to: earlier)
+                store.removeAll()
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: earlier.path), "\(turn)")
+            XCTAssertEqual(openCopies().count, turn == 0 ? 0 : 1, "\(turn)")
+            withExtendedLifetime(snapshot) {}
+        }
+    }
+
     func testADamagedFileHasNoList() throws {
         try install(builder([Film(streamID: "1", title: "Amber")]))
         try Data(repeating: 7, count: 9_000).write(to: installedFile)

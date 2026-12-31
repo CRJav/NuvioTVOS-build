@@ -1200,6 +1200,10 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// stopped delivering. See `liveDeliveryStalled`.
     private var _lastLiveSegmentFinalizedAt: Date?
     private var _liveDeliveryStalledLatched = false
+    /// Nuvio host patch: asked when a piece renews the live playlist: may the new one hold list requests
+    /// open again after a silence of the source withdrew that (`liveDeliveryStalled`)? nil and false keep
+    /// the withdrawal for the rest of the session. Set before segments come in.
+    var holdsListRequestsAgainAfterRenewal: (@Sendable () -> Bool)?
     /// AE#520 round 2: how long the consumer can keep playing out of what it already holds, or nil
     /// where nothing can say (software path, no item mounted). Set by `HLSVideoEngine`; a closure over
     /// a mirror, because the close that reads it runs on a playlist-build thread.
@@ -1484,6 +1488,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     func appendLiveSegment(index: Int, startSeconds: Double, durationSeconds: Double,
                            discontinuous: Bool = false) {
         let candidate = currentLiveTargetDuration(maxSegmentDuration: durationSeconds)
+        let mayHoldAgain = holdsListRequestsAgainAfterRenewal?() ?? false
         stateLock.lock()
         guard index == segments.count else {
             stateLock.unlock()
@@ -1507,12 +1512,21 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         // A longer GOP cannot change an existing playlist's TARGETDURATION. Retire that
         // URL and expose the same cache through a new, independently sealed playlist.
         var renewPlaylist = false
+        var holdsAgain = false
         if let sealed = liveTargetDurationSeal.value,
            !LiveTargetDurationSeal.accepts(durationSeconds, target: sealed) {
             retiredLivePlaylists.append((targetDuration: sealed, endIndex: index))
             liveTargetDurationSeal = LiveTargetDurationSeal()
             _ = liveTargetDurationSeal.resolve(candidate: candidate.value)
             renewPlaylist = true
+            // Nuvio host patch: this piece ended the silence, and a new item loads a new playlist, so no
+            // client sees the advert come back. Without it the player reads the list only once per
+            // TARGETDURATION (measured: 12.0 s and 15.0 s after the item change) and does not know the
+            // pieces after a source gap when it has to jump to them.
+            if mayHoldAgain, _liveDeliveryStalledLatched {
+                _liveDeliveryStalledLatched = false
+                holdsAgain = true
+            }
         }
         let finalizedAt = Date()
         if let last = _lastLiveSegmentFinalizedAt {
@@ -1528,6 +1542,9 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         firstSegmentCondition.broadcast()
         firstSegmentCondition.unlock()
         applyNativeLiveDVRRetention()
+        if holdsAgain {
+            EngineLog.emit("[HLSVideoEngine] the renewed live playlist holds list requests open again", category: .session)
+        }
         if renewPlaylist {
             EngineLog.emit("[HLSVideoEngine] live playlist renewed: generation=\(livePlaylistGeneration) target=\(candidate.value)s segment=\(index) duration=\(durationSeconds)s; retaining source and cache", category: .session)
             onLivePlaylistRenewal?()
@@ -3170,6 +3187,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
     /// next poll can only cost it something. Latched, because a source that has missed its cadence once
     /// is exactly the "cannot honor the contract" category the static switch exists for (#167), and
     /// letting the advertisement return would flap CAN-BLOCK-RELOAD across every recovery.
+    /// Nuvio host patch: one exception, a renewed playlist, see `holdsListRequestsAgainAfterRenewal`.
     var liveDeliveryStalled: Bool {
         stateLock.lock()
         if _liveDeliveryStalledLatched {

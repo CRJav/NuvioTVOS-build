@@ -31,7 +31,10 @@ the public-API contract.
   seeks once to the first keyframe after it; with less it plays on as before. Never during a pause, a seek, an
   item change or picture in picture, and not twice within 10 s. `isInsideLiveSourceGap` says whether the
   playhead stands in one. One `live source gap` log line per stretch reached names what was ready and what was
-  done. `LiveSourceGapFinderTests`, `LiveSourceGapJumpDecisionTests`, `LiveSourceGapJumpTests`.
+  done. While on, a playlist renewed by the long piece that spans the gap holds list requests open again, which
+  the silence had withdrawn for good (AE#446): otherwise AVPlayer reads the list once per target duration, and
+  after a gap of 8 s the picture came 4.2 s after the jump. `LivePlaylistRenewalTests`,
+  `LiveSourceGapFinderTests`, `LiveSourceGapJumpDecisionTests`, `LiveSourceGapJumpTests`.
 - **The standstill watch says when its swap stays refused (Nuvio host patch).** A swap that a guard holds back
   was neither logged nor counted, so an export did not show that it had been asked for. After 5 s of refusals
   there is now one `standstill: swap refused` line per stop. `LiveStandstillSwapRefusedTests`.

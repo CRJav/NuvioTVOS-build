@@ -110,6 +110,34 @@ struct LivePlaylistRenewalTests {
         #expect(URL(string: "media.m3u8", relativeTo: master)?.absoluteURL == renewed)
     }
 
+    /// Nuvio host patch. The silence of a source gap withdraws the held list requests; the long piece that
+    /// spans the gap then renews the playlist.
+    @Test("after a silence a renewed playlist holds list requests open again only when the host asks for it",
+          arguments: [nil, false, true] as [Bool?])
+    func holdsListRequestsAgain(asked: Bool?) {
+        let (provider, cache) = makeProvider()
+        defer { cache.close() }
+        if let asked { provider.holdsListRequestsAgainAfterRenewal = { asked } }
+        for index in 0..<6 {
+            provider.appendLiveSegment(index: index, startSeconds: Double(index) * 2.8, durationSeconds: 2.8)
+        }
+        let before = HLSLocalServer.buildMediaPlaylistText(provider: provider, generation: 0)
+        #expect(before.contains("CAN-BLOCK-RELOAD=YES"))
+        provider.backdateLastLiveSegmentFinalizeForTesting(bySeconds: 30)
+        #expect(provider.liveDeliveryStalled)
+        // A piece that fits the playlist ends the silence, but renews nothing.
+        provider.appendLiveSegment(index: 6, startSeconds: 16.8, durationSeconds: 2.8)
+        #expect(!provider.liveBlockingReloadEnabled)
+        provider.appendLiveSegment(index: 7, startSeconds: 19.6, durationSeconds: 8.333)
+        #expect(provider.livePlaylistGeneration == 1)
+        #expect(provider.liveBlockingReloadEnabled == (asked == true))
+        let renewed = HLSLocalServer.buildMediaPlaylistText(provider: provider, generation: 1)
+        #expect(renewed.contains("CAN-BLOCK-RELOAD=YES") == (asked == true))
+        // The next silence withdraws them again.
+        provider.backdateLastLiveSegmentFinalizeForTesting(bySeconds: 60)
+        #expect(!provider.liveBlockingReloadEnabled)
+    }
+
     @Test("playlist renewal respects the serialized EXTINF rounding boundary")
     func rounding() {
         #expect(LiveTargetDurationSeal.accepts(1.2, target: 1))

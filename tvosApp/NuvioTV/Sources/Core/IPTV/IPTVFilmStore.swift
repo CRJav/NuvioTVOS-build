@@ -26,6 +26,9 @@ struct IPTVFilmStoreState: Equatable, Sendable {
 ///
 /// Every method works on the file at once and may wait for another one: never call them on the main thread. No file answers
 /// like an empty one; a damaged file is deleted and then answers the same.
+///
+/// Nothing may read a file that is replaced or deleted: Apple's SQLite refuses every read once the file under an open
+/// connection is unlinked. So the store closes its own connection first, and an open list reads from a copy in `open`.
 final class IPTVFilmStore: @unchecked Sendable {
     static let shared = IPTVFilmStore()
 
@@ -36,7 +39,7 @@ final class IPTVFilmStore: @unchecked Sendable {
     private var readers: [String: IPTVFilmDatabase] = [:]
     /// How many files were installed since the start of the app, by profile id.
     private var installs: [String: Int] = [:]
-    /// In the name of every file this store builds, so `prune` can tell them from those an earlier launch left behind.
+    /// In the name of every file this store builds or copies, to tell them from those an earlier launch left behind.
     private let launchID = UUID().uuidString.lowercased().prefix(8)
 
     init(baseDirectory: URL? = nil) {
@@ -54,12 +57,7 @@ final class IPTVFilmStore: @unchecked Sendable {
     /// A new, empty file beside the installed one, which stays as it is until `install`.
     func makeBuilder(profileID: String, sourceID: UUID) throws -> IPTVFilmStoreBuilder {
         var directory = profileDirectory(for: profileID)
-        if !fileManager.fileExists(atPath: directory.path) {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? directory.setResourceValues(values)
-        }
+        try createIfMissing(&directory)
         let name = "\(sourceID.uuidString.lowercased()).new-\(launchID)-\(UUID().uuidString.lowercased())"
         return try IPTVFilmStoreBuilder(
             url: directory.appendingPathComponent(name),
@@ -130,22 +128,34 @@ final class IPTVFilmStore: @unchecked Sendable {
         read(profileID, sourceID, or: []) { try $0.films(question) }
     }
 
-    /// The list as it is now, for reading it bit by bit. Nil when there is none.
+    /// The list as it is now, for reading it bit by bit. Nil when there is none, or no room for a copy of it.
     func snapshot(profileID: String, sourceID: UUID) -> IPTVFilmListSnapshot? {
         let url = fileURL(profileID: profileID, sourceID: sourceID)
-        return read(profileID, sourceID, or: nil) { _ in try IPTVFilmListSnapshot(IPTVFilmDatabase(installed: url)) }
+        return read(profileID, sourceID, or: nil) { _ in
+            removeEarlierCopies()
+            var directory = openDirectory
+            try createIfMissing(&directory)
+            let copy = directory.appendingPathComponent("\(launchID)-\(UUID().uuidString.lowercased()).sqlite")
+            do {
+                try fileManager.copyItem(at: url, to: copy)
+            } catch {
+                try? fileManager.removeItem(at: copy)
+                throw error
+            }
+            return try IPTVFilmListSnapshot(copy: copy)
+        }
     }
 
-    // Under the lock like every other read: with two connections at work on one file at once, `updateState` would find it busy.
+    // Under the lock like every other read: a list's connection is not for two threads at once.
 
     /// How many films the question has without its limit. Nil when the file can't be read.
     func count(_ question: IPTVFilmQuestion, in snapshot: IPTVFilmListSnapshot) -> Int? {
-        lock.withLock { try? snapshot.database.count(question) }
+        lock.withLock { try? snapshot.database?.count(question) }
     }
 
     /// The films from place `offset` on, the question's limit at most. Nil when the file can't be read.
     func films(_ question: IPTVFilmQuestion, offset: Int, in snapshot: IPTVFilmListSnapshot) -> [IPTVFilmSummary]? {
-        lock.withLock { try? snapshot.database.films(question, offset: offset) }
+        lock.withLock { try? snapshot.database?.films(question, offset: offset) }
     }
 
     /// The films that could be the one of a page: the same TMDB id, or the same normalised title and year. Never by an
@@ -235,17 +245,26 @@ final class IPTVFilmStore: @unchecked Sendable {
         }
     }
 
+    /// Everything but the copies of the lists that are open now: each goes away with its list.
     func removeAll() {
         lock.withLock {
             readers.removeAll()
-            try? fileManager.removeItem(at: baseDirectory)
+            removeEarlierCopies()
+            guard !files(in: openDirectory).isEmpty else {
+                try? fileManager.removeItem(at: baseDirectory)
+                return
+            }
+            for url in files(in: baseDirectory) where url.lastPathComponent != openDirectory.lastPathComponent {
+                try? fileManager.removeItem(at: url)
+            }
         }
     }
 
-    /// Deletes the films of providers that are gone, and unfinished files of an earlier launch.
+    /// Deletes the films of providers that are gone, and unfinished files and copies of an earlier launch.
     func prune(profileID: String, keeping sourceIDs: Set<UUID>) {
         let kept = Set(sourceIDs.map { fileURL(profileID: profileID, sourceID: $0).lastPathComponent })
         lock.withLock {
+            removeEarlierCopies()
             for url in files(in: profileDirectory(for: profileID)) {
                 let name = url.lastPathComponent
                 if !kept.contains(name), !name.contains(".new-\(launchID)-") { removeLocked(url) }
@@ -260,10 +279,28 @@ final class IPTVFilmStore: @unchecked Sendable {
         try? fileManager.removeItem(at: url)
     }
 
+    /// Copies of lists that were open when an earlier launch ended.
+    private func removeEarlierCopies() {
+        for url in files(in: openDirectory) where !url.lastPathComponent.hasPrefix("\(launchID)-") {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+
+    private func createIfMissing(_ directory: inout URL) throws {
+        guard !fileManager.fileExists(atPath: directory.path) else { return }
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
+    }
+
     private func files(in directory: URL) -> [URL] {
         // By name, so that a path is always written the same way.
         ((try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []).map(directory.appendingPathComponent)
     }
+
+    /// The copies the open lists read from.
+    private var openDirectory: URL { baseDirectory.appendingPathComponent("open", isDirectory: true) }
 
     private func profileDirectory(for profileID: String) -> URL {
         let folder = SHA256.hash(data: Data(profileID.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -299,17 +336,33 @@ final class IPTVFilmStore: @unchecked Sendable {
     }
 }
 
-/// One provider's list as it was when it was opened, for as long as this object lives. A refresh never changes the films of an
-/// installed file: it renames a new file over its path, and this object's own open handle goes on reading the old one, as it
-/// does after a removal. So the films, their order and their number can't change under a page that reads by position, and a
-/// refresh never shows a film twice. Read it through the store (`count(_:in:)`, `films(_:offset:in:)`).
+/// One provider's list as it was when it was opened, for as long as this object lives. It reads from a copy of the installed
+/// file that is its own and that nobody else changes, replaces or deletes. So a refresh or a removal never touches the films,
+/// their order or their number under a page that reads by position, and a refresh never shows a film twice. The copy is
+/// deleted when this object goes away. Read it through the store (`count(_:in:)`, `films(_:offset:in:)`).
 final class IPTVFilmListSnapshot: @unchecked Sendable {
     let categories: [IPTVFilmCategory]
-    fileprivate let database: IPTVFilmDatabase
+    private let url: URL
+    /// Nil only while this object goes away.
+    fileprivate private(set) var database: IPTVFilmDatabase?
 
-    fileprivate init(_ database: IPTVFilmDatabase) throws {
-        self.database = database
-        categories = try database.categories()
+    /// Takes over the file, also when it throws.
+    fileprivate init(copy url: URL) throws {
+        self.url = url
+        do {
+            let database = try IPTVFilmDatabase(installed: url)
+            categories = try database.categories()
+            self.database = database
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    deinit {
+        // Closed first: the file under an open connection is never deleted.
+        database = nil
+        try? FileManager.default.removeItem(at: url)
     }
 }
 

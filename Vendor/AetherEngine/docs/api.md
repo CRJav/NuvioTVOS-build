@@ -1950,6 +1950,7 @@ A live source can lose some seconds, pictures and sound, and go on with the late
 - **What it notes.** Holes of 1 s or more in the pictures where the sound is missing for at least half of the time too. A hole the sound runs through is left alone.
 - **When it jumps.** When playback reaches the gap, not before, and only if at least 4 s are finished after it. That is decided once per pass; with less, playback goes on as without the switch. It does not jump during a pause, a seek, an item change or picture in picture, nor over the same gap again within 10 s.
 - **Where to.** The first keyframe after the gap. `seekEvents` reports the seek with origin `.programmatic` and no `departure`. It also works without a DVR window, where a host's own `seek(to:)` is refused.
+- **What else it changes.** A silence of the source makes the engine stop holding AVPlayer's playlist requests open for the rest of the session. With the switch on, a playlist renewed by a long piece holds them open again, so AVPlayer knows the media after the gap when the jump comes.
 
 `isInsideLiveSourceGap` is true while `currentTime` stands in a noted gap, for example to tell a source gap from a network stall. It is false while the switch is off, and it is not published: read it when you need it.
 
