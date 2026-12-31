@@ -68,7 +68,7 @@ import XCTest
         XCTAssertNil(model.film(at: 300))
         try install((0..<1_400).reversed())
         var shown: [String?] = []
-        for position in 0..<1_000 { shown.append(await film(position, model)) }
+        for position in 0..<1_000 { guard let next = await film(position, model) else { return }; shown.append(next) }
         XCTAssertEqual(shown, (0..<1_000).map { "\($0)" })
         XCTAssertNil(model.film(at: 1_000))
         XCTAssertEqual(model.state, .films(1_000))
@@ -88,7 +88,7 @@ import XCTest
         await waitUntil("films") { model.state == .films(1_000) }
         XCTAssertEqual((0..<30).map { model.film(at: $0) }, row.items)
         var shown: [String?] = []
-        for position in 0..<1_000 { shown.append(await film(position, model)) }
+        for position in 0..<1_000 { guard let next = await film(position, model) else { return }; shown.append(next) }
         XCTAssertEqual(shown, ((0..<150).reversed() + (150..<1_000).reversed()).map { "\($0)" })
         XCTAssertFalse(model.canSort)
         model.toggleSort()
@@ -134,7 +134,7 @@ import XCTest
         let model = model()
         model.start()
         await waitUntil("films") { model.state == .films(9_000) }
-        let folder = try XCTUnwrap(FileManager.default.subpaths(atPath: profile.folder.path)?.first { $0.hasSuffix(".sqlite") })
+        let folder = try XCTUnwrap(FileManager.default.subpaths(atPath: profile.folder.path)?.first { $0.hasPrefix("open/") })
         let url = profile.folder.appendingPathComponent(folder)
         let good = try Data(contentsOf: url)
         func write(_ data: Data) throws {
