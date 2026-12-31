@@ -72,3 +72,13 @@ jobs:
             REXML::Document.new(File.read(f)).elements.each("//testcase") { |t|
               r = t.elements["failure"] || t.elements["error"] ? "Failed" : t.elements["skipped"] ? "Skipped" : "Passed"
               puts "TEST #{r} #{t.attributes["classname"]}/#{t.attributes["name"]}" } }'
+      - name: Print the crash report
+        if: failure()
+        run: |
+          sleep 20; ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head -5
+          ruby -rjson -e 'Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].sort_by { |f| -File.mtime(f).to_f }.first(2).each { |f|
+            r = JSON.parse(File.read(f).split("\n", 2)[1]); im = r["usedImages"] || []
+            puts "CRASH #{r["procName"]} #{r["exception"].to_json[0, 300]} #{r["termination"].to_json[0, 200]} #{r["asi"].to_json[0, 400]}"
+            (r["threads"] || []).each_with_index { |t, i| next unless t["triggered"]
+              puts "CRASH thread #{i} queue=#{t["queue"]} name=#{t["name"]}"
+              (t["frames"] || []).first(45).each { |x| puts "CRASH   #{(im[x["imageIndex"]] || {})["name"]} #{x["symbol"]} +#{x["symbolLocation"]} #{File.basename(x["sourceFile"].to_s)}:#{x["sourceLine"]}" } } }' || true
