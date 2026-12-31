@@ -54,3 +54,14 @@ jobs:
               r = JSON.parse(STDIN.read)
               (r["devices"] || []).each { |d| puts "DEVICE #{d["deviceName"]} #{d["osVersion"]} #{d["osBuildNumber"]}" }
               (r["testNodes"] || []).each(&walk)'
+
+      - name: Print the lines the tests write
+        if: always()
+        run: |
+          B="${{ runner.temp }}/app-tests/Tests.xcresult"
+          test -d "$B" || { echo "no result bundle"; exit 0; }
+          O="${{ runner.temp }}/printed"; mkdir -p "$O"
+          xcrun xcresulttool get log --type console --path "$B" > "$O/console.txt" 2> "$O/err.txt" || head -3 "$O/err.txt"
+          xcrun xcresulttool export diagnostics --path "$B" --output-path "$O/diag" > /dev/null 2>&1 || echo "no diagnostics"
+          echo "console bytes: $(wc -c < "$O/console.txt"), other files: $(find "$O/diag" -type f 2>/dev/null | wc -l)"
+          grep -rhoE '(FILM-STORE FILES while building|\[ContinueWatchingBuilder\] rebuild)[^"]{0,400}' "$O" | sed 's/^/PRINTED /' | head -400 || true
