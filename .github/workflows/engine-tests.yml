@@ -1,27 +1,15 @@
 name: engine-tests
 
-# Runs the player engine's own tests on macOS. Builds no app. Manual start only.
+# Test branch: a small program for URLSessionStreamTask, see streamtest/. Builds no app and no engine. Manual start only.
 on:
   workflow_dispatch:
     inputs:
-      filter:
-        description: "swift test --filter value; empty runs every test"
-        required: false
-        default: ""
-      base:
-        description: "commit whose engine is tested instead, for comparison; empty tests this one"
-        required: false
-        default: ""
-      repeat:
-        description: "with a filter: run it this many times, each in a new process, until one ends with a signal"
-        required: false
-        default: "1"
-      scribble:
-        description: "1 = the repeats overwrite freed memory (MallocScribble), so that a late use of it shows"
-        required: false
-        default: ""
+      kind:
+        description: "plain, scribble, zombie or sim"
+        required: true
+        default: "plain"
 
-run-name: "engine-tests ${{ inputs.base }} ${{ inputs.filter }}"
+run-name: "stream task test ${{ inputs.kind }}"
 
 permissions:
   contents: read
@@ -29,78 +17,21 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 90
-    defaults:
-      run:
-        working-directory: Vendor/AetherEngine
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Use the comparison engine
-        if: inputs.base != ''
-        working-directory: .
+      - name: Run the program
         env:
-          BASE: ${{ inputs.base }}
+          KIND: ${{ inputs.kind }}
         run: |
-          git rm -rq Vendor/AetherEngine
-          git checkout "$BASE" -- Vendor/AetherEngine
-          git checkout ${{ github.sha }} -- Vendor/AetherEngine/Tests/AetherEngineTests/ProducerMarchCoverageTests.swift
-          git status --short | head -20
-      - name: Build tests
-        run: |
-          sw_vers; xcodebuild -version; swift --version
-          swift build --build-tests
-      - name: Run tests
-        env:
-          FILTER: ${{ inputs.filter }}
-          REPEAT: ${{ inputs.repeat }}
-          SCRIBBLE: ${{ inputs.scribble }}
-          X: ${{ runner.temp }}/xunit
-        run: |
-          mkdir -p "$X"; touch "$RUNNER_TEMP/tests-started"
-          if [ -n "$FILTER" ] && [ "${REPEAT:-1}" -gt 1 ]; then
-            # Does this machine write crash reports? One small program that crashes on purpose.
-            printf 'int main(){volatile int *p=(int*)8;return *p;}' > "$RUNNER_TEMP/probe.c"
-            cc -o "$RUNNER_TEMP/crashprobe" "$RUNNER_TEMP/probe.c"; "$RUNNER_TEMP/crashprobe" || true; sleep 15
-            echo "REPEAT crash reports written: $(ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -c crashprobe || true)"
-            if [ "$SCRIBBLE" = 1 ]; then export MallocScribble=1 MallocPreScribble=1; echo "REPEAT freed memory is overwritten"; fi
-            for n in $(seq "$REPEAT"); do
-              c=0; swift test --skip-build --filter "$FILTER" --xunit-output "$X/run$n.xml" > "$RUNNER_TEMP/run.txt" 2>&1 || c=$?
-              s=$(grep -oE 'unexpected signal code [0-9]+' "$RUNNER_TEMP/run.txt" | head -1 || true)
-              echo "REPEAT run $n exit $c $s $(date +%T)"
-              [ "$c" = 0 ] || tail -60 "$RUNNER_TEMP/run.txt" | cut -c1-900
-              [ -z "$s" ] || exit 1
-            done
-          elif [ -n "$FILTER" ]; then
-            swift test --skip-build --filter "$FILTER" --xunit-output "$X/filter.xml"
-          elif [ -f Scripts/test-tiers.py ]; then
-            # The two groups of Scripts/ci-test-tiers.sh, each with its own result file. Both always run.
-            python3 Scripts/test-tiers.py check
-            tier=$(python3 Scripts/test-tiers.py filter); gate=0; integration=0
-            bash Scripts/ci-hang-watchdog.sh 15 swift test --skip-build --skip "$tier" --xunit-output "$X/gate.xml" || gate=$?
-            bash Scripts/ci-hang-watchdog.sh 30 swift test --skip-build --filter "$tier" --experimental-maximum-parallelization-width 4 --xunit-output "$X/integration.xml" || integration=$?
-            echo "gate exit $gate, integration exit $integration"
-            [ "$gate" = 0 ] && [ "$integration" = 0 ]
-          else
-            bash Scripts/ci-hang-watchdog.sh 10 swift test --skip-build --xunit-output "$X/all.xml"
-          fi
-      - name: Print every test
-        if: always()
-        env:
-          X: ${{ runner.temp }}/xunit
-        run: |
-          ruby -rrexml/document -e 'Dir[ENV["X"] + "/*.xml"].sort.each { |f|
-            puts "FILE #{File.basename(f)}"
-            REXML::Document.new(File.read(f)).elements.each("//testcase") { |t|
-              r = t.elements["failure"] || t.elements["error"] ? "Failed" : t.elements["skipped"] ? "Skipped" : "Passed"
-              puts "TEST #{r} #{t.attributes["classname"]}/#{t.attributes["name"]}" } }'
+          sw_vers; xcodebuild -version
+          bash streamtest/run.sh "$KIND"
       - name: Print the crash report
         if: failure()
         run: |
           sleep 30
           ruby -rjson -e 'since = File.mtime(ENV["RUNNER_TEMP"] + "/tests-started")
-            Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].select { |f| File.mtime(f) > since && !f.include?("crashprobe") }.sort_by { |f| File.mtime(f) }.last(3).each { |f|
+            Dir[File.expand_path("~/Library/Logs/DiagnosticReports/*.ips")].select { |f| File.mtime(f) > since && !f.include?("crashprobe") }.sort_by { |f| File.mtime(f) }.last(4).each { |f|
             r = JSON.parse(File.read(f).split("\n", 2)[1]); im = r["usedImages"] || []
             puts "CRASH #{r["procName"]} #{File.mtime(f)} #{r["exception"].to_json[0, 300]} #{r["termination"].to_json[0, 200]} #{r["asi"].to_json[0, 400]} #{r["vmRegionInfo"].to_s[0, 300]}"
             (r["threads"] || []).each_with_index { |t, i|
