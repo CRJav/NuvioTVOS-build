@@ -81,6 +81,7 @@ jobs:
           echo "full output: $(wc -l < "$FULL") lines"
           grep -E '^(Xcode |Build version )' "$FULL" | head -2 || true
           grep -E ': error: ' "$FULL" | sort -u | head -200 || true
+          grep -E '/(Sports[A-Za-z]*|PlayerViewModel|NuvioTVApp|LiveTVGlass[A-Za-z]*|PictureInPictureManager|AetherPlaybackController|PhoneSetup[A-Za-z]*)\.swift:[0-9]+:[0-9]+: warning: ' "$FULL" | sort -u | cut -c1-400 | sed 's/^/WARNED /' | head -300 || true
           grep -E '(FILM-STORE FILES while building|\[ContinueWatchingBuilder\] rebuild|testAFilmListThatLandsAsksForOneRepair|vnode|libsqlite3)' "$FULL" | cut -c1-400 | sed 's/^/PRINTED /' | head -600 || true
           echo "last test lines:"; grep -E "^Test Case '|^(◇|✔|✘) Test" "$FULL" | tail -8 | cut -c1-300 || true
           if [ -f "$RUNNER_TEMP/hang.txt" ]; then cat "$RUNNER_TEMP/hang.txt"; head -200 "$RUNNER_TEMP/sample.txt" 2>/dev/null | cut -c1-220 || true; fi
