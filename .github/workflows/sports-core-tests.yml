@@ -1,0 +1,23 @@
+name: sports-core-tests
+
+# Runs the tests of the local package tvosApp/SportsCore on a Mac (the app's own test scheme
+# does not include them). Started by hand, by root only: it uses paid macOS minutes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sports-core-tests
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the package's tests
+        run: swift test --package-path tvosApp/SportsCore
