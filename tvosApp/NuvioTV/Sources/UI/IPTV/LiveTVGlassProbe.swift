@@ -288,7 +288,7 @@ private enum LiveTVGlassProbeAttempt {
     private var engine: AetherEngine?
     private var gate: LiveTVGlassProbeGate?
     private var generation: UInt64 = 0
-    /// Whether the engine has opened a stream that was not refused and is not stopped yet.
+    /// Whether the engine has begun to open a stream that was not refused and is not stopped yet.
     private var holdsStream = false
 
     init(profileID: String) {
@@ -412,7 +412,6 @@ private enum LiveTVGlassProbeAttempt {
         let failed = LiveTVGlassStreamQuality(width: nil, height: nil, frameRate: nil, result: .failed, source: .probe)
         // 2.3 T9: an open the viewer did not ask for: its own sid, no X-NH-Replaces (Android backgroundOpenHeaders).
         let headers = LiveTVGlassOpenSids.merged(resolved.headers, with: LiveTVGlassOpenSids.shared.backgroundOpenHeaders())
-        holdsStream = true
         switch await attempt(engine: engine, url: resolved.url, headers: headers) {
         case .picture(let width, let height, let frameRate):
             let sample = LiveTVGlassStreamQuality(
@@ -439,6 +438,9 @@ private enum LiveTVGlassProbeAttempt {
             gate.install(continuation)
             guard !gate.isFinished else { return }
             let load = Task { @MainActor in
+                // Stopped before this began: no stream was opened, and the gate has answered already.
+                guard !Task.isCancelled else { return }
+                self.holdsStream = true
                 do {
                     let probe = try await engine.load(url: url, options: options)
                     if let picture = LiveTVGlassProbe.picture(probe: probe, engine: engine) {

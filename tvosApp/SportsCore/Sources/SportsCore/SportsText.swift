@@ -12,8 +12,12 @@ struct SportsWordGap: OptionSet {
     static let closing = SportsWordGap(rawValue: 8)
     /// Not the dot of "St.".
     static let dot = SportsWordGap(rawValue: 16)
-    /// Any other sign: `|`, `@`, `:`, `#`, an apostrophe, a small raised letter, ...
+    /// Any other sign: `|`, `@`, `:`, an apostrophe, a small raised letter, ...
     static let sign = SportsWordGap(rawValue: 32)
+    /// "#", which a rank or a number has before it: "Toledo #23 Rockets".
+    static let numberSign = SportsWordGap(rawValue: 64)
+    /// A sign or a hyphen outside the brackets: that of "(FL) | Eagles", not that of "(LIVE!) Eagles".
+    static let parting = SportsWordGap(rawValue: 128)
 }
 
 extension String {
@@ -29,6 +33,12 @@ extension String {
         var result = String.UnicodeScalarView()
         var startsWord = false
         var gap: SportsWordGap = []
+        /// The last bracket of the gap.
+        var bracket: SportsWordGap = []
+        func addMark(_ mark: SportsWordGap) {
+            gap.insert(mark)
+            if bracket != .opening { gap.insert(.parting) }
+        }
         func add(_ scalars: some Sequence<Unicode.Scalar>) {
             if startsWord || result.isEmpty {
                 if !result.isEmpty { result.append(" ") }
@@ -36,6 +46,7 @@ extension String {
             }
             startsWord = false
             gap = []
+            bracket = []
             result.append(contentsOf: scalars)
         }
         for scalar in decomposedStringWithCanonicalMapping.unicodeScalars {
@@ -46,22 +57,29 @@ extension String {
                 add(scalar.properties.lowercaseMapping.unicodeScalars)
             case "+", "&":
                 startsWord = true
-                gap.insert(.sign)
+                addMark(.sign)
                 add((scalar == "+" ? "plus" : "and").unicodeScalars)
                 startsWord = true
-                gap.insert(.sign)
+                addMark(.sign)
             case " ", "\t", "\n", "\r":
                 startsWord = true
                 gap.insert(.space)
             case "-":
                 startsWord = true
-                gap.insert(.hyphen)
+                addMark(.hyphen)
             case "(", "[":
                 startsWord = true
                 gap.insert(.opening)
+                bracket = .opening
             case ")", "]":
                 startsWord = true
+                // What stood before the first closing bracket is inside it.
+                if bracket.isEmpty { gap.remove(.parting) }
                 gap.insert(.closing)
+                bracket = .closing
+            case "#":
+                startsWord = true
+                gap.insert(.numberSign)
             case ".":
                 if startsWord || !result.endsWithSaint { gap.insert(.dot) }
                 startsWord = true
@@ -73,7 +91,7 @@ extension String {
                 if category == .spaceSeparator {
                     gap.insert(.space)
                 } else if category != .format {
-                    gap.insert(.sign)
+                    addMark(.sign)
                 }
             }
         }

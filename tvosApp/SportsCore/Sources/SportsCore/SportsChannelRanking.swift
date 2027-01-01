@@ -72,21 +72,27 @@ private struct SportsChannelRanking {
     ) -> Entry<Key>? {
         let name = SportsTitle(candidate.channelName)
         let guide = Guide(candidate)
-        var nameStrength = finder.strength(in: name)
+        let nameMention = finder.mention(in: name)
+        var nameStrength = nameMention.strength
         // A channel named after another pairing shows that one, whatever its guide says.
         let isOtherGame = !finder.isRace && nameStrength == .none && name.hasMatchupShape
-        let guideStrength = isOtherGame ? .none : strength(in: guide)
+        let guideMention = isOtherGame ? .init() : mention(in: guide)
+        var guideStrength = guideMention.strength
         if finder.isRace, !finder.namesGrandPrix(name) { nameStrength = .none }
+        // A name or a guide that may mean another game makes the other one unclear too: both tell of the same programme.
+        let isUnclear = nameMention.isDoubtful || (guideMention.isDoubtful && !nameMention.isExplicit)
+            || max(guideStrength, nameStrength) == .unclear
+        if isUnclear { (guideStrength, nameStrength) = (min(guideStrength, .unclear), min(nameStrength, .unclear)) }
 
         var reasons: Set<SportsMatchReason> = []
         var score = 0
         if guideStrength > .none {
             reasons.insert(.guide)
-            score += guideStrength == .names ? 100 : 90
+            score += Self.score(guideStrength, names: 100, others: 90, unclear: 30)
         }
         if nameStrength > .none {
             reasons.insert(.channelName)
-            score += nameStrength == .names ? 80 : 70
+            score += Self.score(nameStrength, names: 80, others: 70, unclear: 20)
         }
 
         // "UK: ..." is the feed of another country.
@@ -97,7 +103,7 @@ private struct SportsChannelRanking {
         var guessedNetwork: String?
         if isNetworkChannel, !isEventListing {
             if let network, !finder.isRace {
-                if showsOtherGame(guide) {
+                if guideStrength != .unclear, showsOtherGame(guide) {
                     networksWithOtherGame.insert(network.normalizedName)
                 } else if reasons.isEmpty, place == 0, network.hasSingleFeed, isGenericLiveSports(guide) {
                     guessedNetwork = network.normalizedName
@@ -111,19 +117,32 @@ private struct SportsChannelRanking {
         let match = SportsChannelMatch(
             key: candidate.key, providerID: candidate.providerID, channelName: candidate.channelName, reasons: reasons,
             score: score, network: network?.name, namesOnlyPlaces: max(guideStrength, nameStrength) == .places,
-            isOneOfManyGames: !finder.competition.isCollege && network?.showsManyGames == true
+            isOneOfManyGames: !finder.competition.isCollege && network?.showsManyGames == true, isUnclear: isUnclear
         )
         return Entry(match: match, name: name, isEventListing: isEventListing, place: place, guessedNetwork: guessedNetwork)
     }
 
-    /// The network of the game that a channel's name fits best, by the longest pattern: "SEC Network+ 12" is SECN+ and not
-    /// SECN, whatever ESPN's order. Of equal ones a service with many games comes first, as it makes less sure.
+    /// An unclear mention stands behind a plain channel of the network, which has 40.
+    private static func score(_ strength: SportsMentionStrength, names: Int, others: Int, unclear: Int) -> Int {
+        strength == .names ? names : strength == .unclear ? unclear : others
+    }
+
+    /// The network of the game that a channel's name fits best, by the longest pattern, whatever ESPN's order. One with one
+    /// game at a time comes before a service with many when its name stands for itself: "ESPN UNLTD 307: ABC: ..." and
+    /// "NBC (Peacock)" are ABC and NBC, but "SEC Network+ 12" is SECN+.
     private func network(of name: SportsTitle) -> SportsNetwork? {
+        let found = networks.map { (network: $0, places: $0.places(in: name)) }.filter { !$0.places.isEmpty }
+        let services = found.filter(\.network.showsManyGames)
+        let single = found.filter { !$0.network.showsManyGames }.compactMap { network, places in
+            let free = places.filter { place in
+                !services.contains { $0.places.contains { $0.lowerBound <= place.lowerBound && place.upperBound <= $0.upperBound } }
+            }
+            return free.isEmpty ? nil : (network: network, places: free)
+        }
         var best: (network: SportsNetwork, length: Int)?
-        for network in networks {
-            guard let length = network.matchLength(in: name) else { continue }
-            if let best, (length, network.showsManyGames ? 1 : 0) <= (best.length, best.network.showsManyGames ? 1 : 0) { continue }
-            best = (network, length)
+        for (network, places) in single.isEmpty ? services : single {
+            let length = places.map(\.count).max() ?? 0
+            if length > best?.length ?? 0 { best = (network, length) }
         }
         return best?.network
     }
@@ -145,12 +164,20 @@ extension SportsChannelRanking {
         }
     }
 
-    private func strength(in guide: Guide) -> SportsMentionStrength {
-        let whole = finder.strength(in: guide.whole)
+    private func mention(in guide: Guide) -> SportsGameFinder.Mention {
+        var whole = finder.mention(in: guide.whole)
         // One part can name the game where both together do not: in a race weekend the subtitle can name another session.
-        guard guide.parts.count > 1, whole < .names else { return whole }
-        if !finder.isRace, finder.competition.isRuledOut(by: guide.whole) { return .none }
-        return guide.parts.map { finder.strength(in: SportsTitle($0)) }.reduce(whole, max)
+        guard guide.parts.count > 1, !whole.isExplicit || whole.strength < .names else { return whole }
+        if !finder.isRace, finder.competition.isRuledOut(by: guide.whole) {
+            whole.strength = .none
+            return whole
+        }
+        let parts = guide.parts.map { finder.mention(in: SportsTitle($0)) }
+        whole.strength = parts.map(\.strength).reduce(whole.strength, max)
+        // "Eagles at Cardinals" over "EMU Eagles at BSU Cardinals".
+        whole.isDoubtful = !whole.isExplicit && (whole.isDoubtful || parts.contains(where: \.isDoubtful))
+        if whole.isDoubtful { whole.strength = min(whole.strength, .unclear) }
+        return whole
     }
 
     /// Whether the programme is another competition or another pairing.
@@ -220,7 +247,7 @@ extension SportsChannelMatch {
     fileprivate func adding(_ reason: SportsMatchReason) -> SportsChannelMatch {
         SportsChannelMatch(
             key: key, providerID: providerID, channelName: channelName, reasons: reasons.union([reason]), score: score,
-            network: network, namesOnlyPlaces: namesOnlyPlaces, isOneOfManyGames: isOneOfManyGames
+            network: network, namesOnlyPlaces: namesOnlyPlaces, isOneOfManyGames: isOneOfManyGames, isUnclear: isUnclear
         )
     }
 }

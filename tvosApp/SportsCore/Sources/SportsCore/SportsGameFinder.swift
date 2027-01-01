@@ -15,19 +15,38 @@ struct SportsGameFinder {
         let competition = SportsCompetition(leagueKey: game.leagueKey)
         self.competition = competition
         isRace = game.competitors.isEmpty
-        teams = game.competitors.map { SportsTeamForms($0, in: competition) }
+        let forms = game.competitors.map { SportsTeamForms($0, in: competition) }
+        teams = forms.indices.map { index in
+            var team = forms[index]
+            team.meet(forms.indices.filter { $0 != index }.map { forms[$0] })
+            return team
+        }
         firstWords = teams.map(\.firstWords)
         session = SportsRaceSession(code: game.sessionCode)
         raceWords = game.title.sportsNormalized.sportsWords.filter { $0.count >= 4 && !SportsRaceSession.commonWords.contains($0) }
     }
 
+    /// What a text says about the game.
+    struct Mention {
+        var strength = SportsMentionStrength.none
+        /// Whether the text holds every nickname or place of the game, and one of them only beside a word that is, or may
+        /// be, another team's. Another text that seems to name the game may then mean the same other one.
+        var isDoubtful = false
+        /// Whether the text says of every team which one it is, by the full name, the place or its code.
+        var isExplicit = false
+    }
+
     /// How surely a text names the game. A text about another competition never does.
     func strength(in title: SportsTitle) -> SportsMentionStrength {
+        mention(in: title).strength
+    }
+
+    func mention(in title: SportsTitle) -> Mention {
         if isRace {
-            guard let session, SportsRaceSession.isFormula1(title) else { return .none }
-            return SportsRaceSession(in: title) == session ? .names : .none
+            guard let session, SportsRaceSession.isFormula1(title) else { return Mention() }
+            return Mention(strength: SportsRaceSession(in: title) == session ? .names : .none)
         }
-        guard firstWords.allSatisfy({ words in title.words.contains(where: words.contains) }) else { return .none }
+        guard firstWords.allSatisfy({ words in title.words.contains(where: words.contains) }) else { return Mention() }
 
         let hits = teams.map { $0.hits(in: title) }
         let own = hits.indices.map { index in
@@ -36,12 +55,28 @@ struct SportsGameFinder {
                 !hits.indices.contains { $0 != index && hits[$0].contains { $0.range.covers(hit.range) } }
             }
         }
-        let strengths = own.map { $0.map(\.strength).max() ?? .none }
-        guard !strengths.contains(.none), !competition.isRuledOut(by: title) else { return .none }
+        // A team that is another one in one place of the text is no sure one in the rest, unless the text says which it is:
+        // "EMU Eagles at BSU Cardinals | Eagles at Cardinals".
+        let isForeign = own.map { hits in hits.contains(where: \.isForeign) && !hits.contains(where: \.isExplicit) }
+        let strengths = own.indices.map { index in
+            let strongest = own[index].map(\.strength).max() ?? .none
+            return isForeign[index] ? min(strongest, .unclear) : strongest
+        }
+        return Mention(
+            strength: strength(of: strengths, at: Set(own.joined().map(\.range)).count, in: title),
+            isDoubtful: isForeign.contains(true) && !own.contains(where: \.isEmpty),
+            isExplicit: own.allSatisfy { $0.contains(where: \.isExplicit) }
+        )
+    }
+
+    /// - Parameter count: in how many places of the text a team stands.
+    private func strength(of teams: [SportsMentionStrength], at count: Int, in title: SportsTitle) -> SportsMentionStrength {
+        guard !teams.contains(.none), !competition.isRuledOut(by: title) else { return .none }
+        if teams.contains(.unclear) { return .unclear }
         // Two teams of one city need it twice: "Los Angeles at Dallas" is not Rams at Chargers.
-        if strengths.allSatisfy({ $0 == .places }), Set(own.joined().map(\.range)).count < own.count { return .none }
+        if teams.allSatisfy({ $0 == .places }), count < teams.count { return .none }
         let isTagged = competition.isTagged(in: title)
-        let sure = strengths.map { $0 == .places && isTagged ? .names : $0 }
+        let sure = teams.map { $0 == .places && isTagged ? .names : $0 }
         if sure.allSatisfy({ $0 == .names }) { return .names }
         return sure.allSatisfy { $0 == .places } ? .places : .partly
     }

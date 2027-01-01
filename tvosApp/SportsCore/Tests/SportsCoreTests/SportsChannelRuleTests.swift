@@ -177,7 +177,8 @@ final class SportsChannelRuleTests: XCTestCase {
 
     func testANicknameAfterAnotherPlaceIsAnotherTeam() {
         let ottersAtHerons = Samples.game(Self.nba, Samples.pro("Rivertown", "Otters"), Samples.pro("Lakeside", "Herons"))
-        check(.none, ottersAtHerons, [
+        // Nobody knows the word, so it may be a place: listed, never sure.
+        check(.unclear, ottersAtHerons, [
             "Hilltop Otters at Stonebridge Herons", "Event 12: Hilltop Otters @ Stonebridge Herons", "Basketball | Hilltop Otters vs Stonebridge Herons",
             "Hilltop Otters at Herons", "Otters at Stonebridge Herons", "New Rivertown | Hilltop Otters at Lakeside Herons",
         ])
@@ -190,7 +191,8 @@ final class SportsChannelRuleTests: XCTestCase {
         check(.names, schools, ["Hilltop Otters at Stonebridge Herons"])
 
         let channel = Samples.channel("x", "Channel A", "Hilltop Otters at Stonebridge Herons")
-        XCTAssertEqual(ranked(ottersAtHerons, [channel]), [])
+        XCTAssertEqual(ranked(ottersAtHerons, [channel]).keys, ["x"])
+        XCTAssertEqual(ranked(ottersAtHerons, [channel]).sureKeys, [])
         XCTAssertEqual(ranked(schools, [channel]).sureKeys, ["x"])
     }
 
@@ -201,10 +203,13 @@ final class SportsChannelRuleTests: XCTestCase {
             check(.names, football, [title])
             check(.none, baseball, [title])
         }
-        for title in ["San Francisco Giants at St. Louis Cardinals", "SF Giants at STL Cardinals", "Frisco Giants at St Louis Cardinals"] {
+        for title in ["San Francisco Giants at St. Louis Cardinals", "Frisco Giants at St Louis Cardinals"] {
             check(.none, football, [title])
             check(.names, baseball, [title])
         }
+        // Codes of cities are no known places.
+        check(.unclear, football, ["SF Giants at STL Cardinals"])
+        check(.names, baseball, ["SF Giants at STL Cardinals"])
     }
 
     func testShortCitiesAndWordsOfTitlesBeforeANicknameAreNoOtherPlace() {

@@ -6,10 +6,10 @@ import XCTest
 final class SportsNicknamePlaceTests: XCTestCase {
     private typealias Samples = SportsChannelSamples
 
-    private static let nfl = "football/nfl", nba = "basketball/nba", mlb = "baseball/mlb", nhl = "hockey/nhl"
+    static let nfl = "football/nfl", nba = "basketball/nba", mlb = "baseball/mlb", nhl = "hockey/nhl"
     private static let collegeFootball = "football/college-football", collegeBasketball = "basketball/mens-college-basketball"
 
-    private struct Team {
+    struct Team {
         let league: String, place: String, nickname: String, abbreviation: String
         /// Other usual codes and short names of the place.
         let others: [String]
@@ -21,7 +21,7 @@ final class SportsNicknamePlaceTests: XCTestCase {
 
     /// Place | nickname | ESPN's abbreviation | others. The Athletics, who have no place in their name, are not here.
     /// The rules see only letters, so a place need not be real: several are invented.
-    private static let teams: [Team] = [
+    static let teams: [Team] = [
         (nfl, """
             Arizona|Cardinals|ARI|AZ,ARZ,Ariz.
             Atlow|Falcons|ATL|Atl.
@@ -163,12 +163,12 @@ final class SportsNicknamePlaceTests: XCTestCase {
         }
     }
 
-    private static func team(_ league: String, _ nickname: String) -> SportsCompetitor {
+    static func team(_ league: String, _ nickname: String) -> SportsCompetitor {
         teams.first { $0.league == league && $0.nickname == nickname }!.competitor()
     }
 
     /// A professional game by its nicknames.
-    private static func game(_ league: String, _ away: String, _ home: String, on broadcasts: [String] = []) -> SportsGame {
+    static func game(_ league: String, _ away: String, _ home: String, on broadcasts: [String] = []) -> SportsGame {
         Samples.game(league, team(league, away), team(league, home), on: broadcasts)
     }
 
@@ -199,16 +199,21 @@ final class SportsNicknamePlaceTests: XCTestCase {
                 let game = Samples.game(team.league, team.competitor(withAbbreviation: withAbbreviation), otters)
                 check(.names, game, own.map { "\($0) \(team.nickname) at Otters" })
                 check(.names, game, ["\(team.nickname) at Otters", "Hilltop | \(team.nickname) at Otters", "\(team.place) (\(team.nickname)) at Otters"])
-                check(.none, game, [
-                    "Hilltop", "Hilltop.", "(Hilltop)", "QX", "Q.X.", "(QX)", "(Qxz.)", "QXZ", "Hilltop A&M", "Hilltop State", "Hilltop St.",
+                check(.unclear, game, [
+                    "Hilltop", "Hilltop.", "(Hilltop)", "QX", "Q.X.", "(QX)", "(Qxz.)", "QXZ",
                 ].map { "\($0) \(team.nickname) at Otters" })
+                check(.none, game, ["Hilltop A&M", "Hilltop State", "Hilltop St."].map { "\($0) \(team.nickname) at Otters" })
+                check(.names, game, ["NFC Wild Card Rd.", "7 p.m.", "(USA)"].flatMap { start in
+                    ["\(start) \(team.place) \(team.nickname) at Otters"]
+                        + (withAbbreviation ? ["\(start) \(team.abbreviation) \(team.nickname) at Otters"] : [])
+                })
             }
         }
     }
 
     // MARK: Other teams
 
-    func testTitlesOfOtherTeamsWithTheSameNicknamesAreNotListed() {
+    func testTitlesOfOtherTeamsWithTheSameNicknamesAreNeverSure() {
         let titles: [(SportsGame, String)] = [
             (Self.game(Self.mlb, "Giants", "Cardinals"), "N.Y. Giants at Ariz. Cardinals"),
             (Self.game(Self.nhl, "Jets", "Panthers"), "N.Y. Jets vs Car. Panthers"),
@@ -217,12 +222,15 @@ final class SportsNicknamePlaceTests: XCTestCase {
             (Self.game(Self.nba, "Bulls", "Rockets"), "UB Bulls at UT Rockets"),
         ]
         for (game, title) in titles {
-            check(.none, game, [title])
             XCTAssertEqual(ranked(
                 game, Samples.channel("guide", "Channel A", title), Samples.channel("name", title),
                 Samples.channel("subtitle", "Channel B", "Live", title)
-            ), [], title)
+            ).sureKeys, [], title)
         }
+        // New York is a known city.
+        check(.none, titles[0].0, [titles[0].1])
+        check(.none, titles[1].0, [titles[1].1])
+        for (game, title) in titles[2...] { check(.unclear, game, [title]) }
     }
 
     func testSchoolsAndForeignTeamsAreNoProfessionalTeams() {
@@ -230,29 +238,35 @@ final class SportsNicknamePlaceTests: XCTestCase {
             "East Texas A&M Lions at Prairie View A&M Panthers", "East Texas A & M Lions at Prairie View A and M Panthers",
             "East Texas A.&M. Lions at Prairie View A.M. Panthers", "East Texas AM Lions at Prairie View AM Panthers",
         ])
-        check(.none, Self.game(Self.nfl, "Eagles", "Cardinals"), [
-            "EMU Eagles at BSU Cardinals", "Boston College Eagles at Louisville Cardinals", "Eastern Michigan Eagles at Ball State Cardinals",
-            "B.C. Eagles at Ball St. Cardinals", "Eastern Eagles at Cardinals", "Arkansas Central Eagles at Cardinals", "Super Eagles at Cardinals",
+        let eagles = Self.game(Self.nfl, "Eagles", "Cardinals")
+        check(.none, eagles, [
+            "Boston College Eagles at Ball State Cardinals", "Eastern Michigan Eagles at Ball State Cardinals", "B.C. Eagles at Ball St. Cardinals",
+            "Boston College Eagles at Louisville Cardinals",
         ])
-        check(.none, Self.game(Self.nfl, "Eagles", "Panthers"), [
-            "GSU Eagles at GSU Panthers", "Georgia Southern Eagles at Georgia State Panthers", "BC Eagles at Pitt Panthers",
+        check(.unclear, eagles, [
+            "EMU Eagles at BSU Cardinals", "Eastern Eagles at Cardinals",
+            "Arkansas Central Eagles at Cardinals", "Super Eagles at Cardinals",
         ])
-        check(.none, Self.game(Self.nfl, "Panthers", "Rams"), ["FIU Panthers at CSU Rams", "UNI Panthers at VCU Rams", "Int'l Panthers at Rams"])
-        check(.none, Self.game(Self.nba, "Rockets", "Bulls"), [
+        check(.none, Self.game(Self.nfl, "Eagles", "Panthers"), ["Georgia Southern Eagles at Georgia State Panthers"])
+        check(.unclear, Self.game(Self.nfl, "Eagles", "Panthers"), ["GSU Eagles at GSU Panthers", "BC Eagles at Pitt Panthers"])
+        check(.unclear, Self.game(Self.nfl, "Panthers", "Rams"), ["FIU Panthers at CSU Rams", "UNI Panthers at VCU Rams", "Int'l Panthers at Rams"])
+        check(.unclear, Self.game(Self.nba, "Rockets", "Bulls"), [
             "UT Rockets at UB Bulls", "Toledo Rockets at Buffalo Bulls", "Toledo (Rockets) at Buffalo (Bulls)", "U.T. Rockets at U.B. Bulls",
         ])
-        check(.none, Self.game(Self.mlb, "Tigers", "Twins"), ["KIA Tigers vs. LG Twins"])
-        check(.none, Self.game(Self.nfl, "Jaguars", "Panthers"), ["Southern Jaguars at Prairie View A&M Panthers", "USA Jaguars at Panthers"])
-        check(.none, Self.game(Self.nba, "Hawks", "Kings"), ["Saint Joseph's Hawks at Kings", "Hawks vs Chennai Super Kings"])
-        check(.none, Self.game(Self.nba, "Warriors", "Rockets"), [
-            "Wayne State Warriors at Rockets", "Winona St. Warriors at Rockets", "Hawai'i Warriors at Rockets",
-        ])
-        check(.none, Self.game(Self.nfl, "Giants", "Eagles"), ["Lucknow Super Giants at Eagles", "GWS Giants v West Coast Eagles"])
+        check(.unclear, Self.game(Self.mlb, "Tigers", "Twins"), ["KIA Tigers vs. LG Twins"])
+        check(.none, Self.game(Self.nfl, "Jaguars", "Panthers"), ["Southern Jaguars at Prairie View A&M Panthers"])
+        check(.unclear, Self.game(Self.nfl, "Jaguars", "Panthers"), ["USA Jaguars at Panthers"])
+        check(.unclear, Self.game(Self.nba, "Hawks", "Kings"), ["Saint Joseph's Hawks at Kings", "Hawks vs Chennai Super Kings"])
+        check(.none, Self.game(Self.nba, "Warriors", "Rockets"), ["Wayne State Warriors at Rockets", "Winona St. Warriors at Rockets"])
+        check(.unclear, Self.game(Self.nba, "Warriors", "Rockets"), ["Hawai'i Warriors at Rockets"])
+        check(.unclear, Self.game(Self.nfl, "Giants", "Eagles"), ["Lucknow Super Giants at Eagles", "GWS Giants v West Coast Eagles"])
         check(.none, Self.game(Self.mlb, "Cardinals", "Mariners"), ["Ball St. Cardinals at Mariners", "Cardinals at Ball St. Mariners"])
-        check(.none, Self.game(Self.mlb, "Red Sox", "Mets"), ["Worcester Red Sox at Syracuse Mets"])
-        check(.none, Self.game(Self.mlb, "Rangers", "Cardinals"), ["N.Y. Rangers at Cardinals", "Rangers at ARZ Cardinals", "Rangers at AZ Cardinals"])
-        check(.none, Self.game(Self.nfl, "Giants", "Jets"), ["SFG Giants at Jets", "Giants at WIN Jets"])
-        check(.none, Self.game(Self.nba, "Lakers", "Kings"), ["Lakers at LAK Kings", "Los Angeles Kings at Lakers"])
+        check(.unclear, Self.game(Self.mlb, "Red Sox", "Mets"), ["Worcester Red Sox at Syracuse Mets"])
+        check(.none, Self.game(Self.mlb, "Rangers", "Cardinals"), ["N.Y. Rangers at Cardinals"])
+        check(.unclear, Self.game(Self.mlb, "Rangers", "Cardinals"), ["Rangers at ARZ Cardinals", "Rangers at AZ Cardinals"])
+        check(.unclear, Self.game(Self.nfl, "Giants", "Jets"), ["SFG Giants at Jets", "Giants at WIN Jets"])
+        check(.unclear, Self.game(Self.nba, "Lakers", "Kings"), ["Lakers at LAK Kings"])
+        check(.none, Self.game(Self.nba, "Lakers", "Kings"), ["Los Angeles Kings at Lakers"])
     }
 
     // MARK: Right titles
@@ -261,8 +275,8 @@ final class SportsNicknamePlaceTests: XCTestCase {
         check(.names, Self.game(Self.nfl, "Eagles", "Cardinals"), [
             "NFL Wild Card Eagles at Cardinals", "NFC Wildcard Eagles at Cardinals", "NFC Divisional Eagles at Cardinals",
             "Wild Card: Eagles at Cardinals", "NFL Wild Card (Eagles at Cardinals)", "Eagles-Cardinals", "Eagles hosting Cardinals", "Eagles visiting Cardinals", "Eagles y Cardinals", "WGN Eagles at Cardinals", "Battle of Eagles and Cardinals",
-            "Thanksgiving Eagles at Cardinals", "Oct 25th Eagles at Cardinals", "1PM Eastern Eagles at Cardinals", "60fps Eagles at Cardinals",
-            "8:20 p.m. Eastern Eagles at Cardinals", "1080i Eagles at Cardinals", "HEVC Eagles at Cardinals", "Netflix Eagles at Cardinals",
+            "Thanksgiving Eagles at Cardinals", "Oct 25th Eagles at Cardinals", "1PM ET Eagles at Cardinals", "60fps Eagles at Cardinals",
+            "8:20 p.m. EST Eagles at Cardinals", "1080i Eagles at Cardinals", "HEVC Eagles at Cardinals", "Netflix Eagles at Cardinals",
             "DAZN 1: Eagles at Cardinals", "DAZN Eagles at Cardinals", "TSN4 Eagles at Cardinals", "USA Network Eagles at Cardinals",
             "Super Bowl LXI Eagles vs Cardinals", "Super Bowl Eagles vs Cardinals", "Tonight's Eagles at Cardinals", "Sunday's Eagles at Cardinals",
             "Philadelphia (Eagles) at Arizona (Cardinals)", "(FL) | Eagles at Cardinals", "NFC East Eagles at Cardinals", "Phila Eagles at Cardinals",
@@ -282,7 +296,7 @@ final class SportsNicknamePlaceTests: XCTestCase {
         ])
         check(.names, Self.game(Self.nba, "Bulls", "Rockets"), ["NBA Play-In Tournament Bulls vs Rockets", "NBA Play-In Bulls vs Rockets"])
         check(.names, Self.game(Self.nba, "Warriors", "Rockets"), [
-            "NBC Sports Bay Area Warriors at Rockets", "Golden State Warriors at Rockets", "Golden St. Warriors at Rockets", "GSW Warriors at Rockets",
+            "Golden State Warriors at Rockets", "Golden St. Warriors at Rockets", "GSW Warriors at Rockets",
         ])
         check(.names, Self.game(Self.nhl, "Bruins", "Rangers"), [
             "NESN Bruins vs Rangers", "Sportsnet Bruins vs Rangers", "Bruins vs N.Y. Rangers", "Bruins v. N.Y. Rangers", "Bruins v. N. Y. Rangers",
@@ -293,6 +307,12 @@ final class SportsNicknamePlaceTests: XCTestCase {
         ])
         check(.names, Samples.game(Self.nba, Samples.pro("Rivertown", "Otters"), Samples.pro("Lakeside", "Herons")), ["Hilltop | Otters at Herons"])
         check(.names, Self.game(Self.nfl, "Giants", "Panthers"), ["N.Y. | Giants at (FL) | Panthers"])
+    }
+
+    /// Right titles that are only listed, as the word can be another team: "Eastern Eagles", "Area Warriors".
+    func testATitleWordThatCanBeATeamIsNotSure() {
+        check(.unclear, Self.game(Self.nfl, "Eagles", "Cardinals"), ["1PM Eastern Eagles at Cardinals", "8:20 p.m. Eastern Eagles at Cardinals"])
+        check(.unclear, Self.game(Self.nba, "Warriors", "Rockets"), ["NBC Sports Bay Area Warriors at Rockets"])
     }
 
     // MARK: Places

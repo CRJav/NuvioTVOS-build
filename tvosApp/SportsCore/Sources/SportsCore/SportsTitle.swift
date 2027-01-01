@@ -2,6 +2,11 @@ import Foundation
 
 /// The name of a channel or the title of a programme, read once into the words that are compared.
 struct SportsTitle {
+    /// As many Unicode scalars of a text as are read. A listing of several games is longer than a subtitle, which has 200 at
+    /// most; a broken guide can hold any length. Not counted in characters, as one of them can be endless.
+    static let maxLength = 500
+
+    /// The text, shortened to what is read.
     let text: String
     /// The words of `sportsNormalized`.
     let words: [Substring]
@@ -10,8 +15,10 @@ struct SportsTitle {
 
     init(_ text: String) {
         var gaps: [SportsWordGap] = []
-        self.text = text
-        words = text.sportsNormalizedText(gaps: &gaps).sportsWords
+        let scalars = text.unicodeScalars
+        let end = scalars.index(scalars.startIndex, offsetBy: Self.maxLength, limitedBy: scalars.endIndex)
+        self.text = end.map { String(scalars[..<$0]) } ?? text
+        words = self.text.sportsNormalizedText(gaps: &gaps).sportsWords
         self.gaps = gaps
     }
 
@@ -34,7 +41,8 @@ struct SportsTitle {
         words.indices.contains(index) ? words[index] : nil
     }
 
-    /// The word that ends at `index`, and where it begins. Initials are one word: "N.Y.", "N. Y.", "9:30P.M.".
+    /// The word that ends at `index`, and where it begins. Initials are one word: "N.Y.", "N. Y.", "9:30P.M.". A time before
+    /// them is none of them: "1 p.m. N.Y. Giants".
     func wholeWord(endingAt index: Int) -> (word: Substring, start: Int) {
         // "Rangers v. N.Y. Giants": a letter between two teams is no initial.
         func isInitial(_ index: Int) -> Bool {
@@ -43,10 +51,40 @@ struct SportsTitle {
         }
         guard isInitial(index) else { return (words[index], index) }
         var start = index
-        while start > 0, !hasBreakBeyondDot(before: start), isInitial(start - 1) { start -= 1 }
+        while start > 0, !hasBreakBeyondDot(before: start), isInitial(start - 1), !endsTime(at: start - 1) { start -= 1 }
         if words[start] == "m", start > 0, gaps[start] == .dot, words[start - 1].first?.isASCIIDigit == true,
            ["a", "p"].contains(words[start - 1].drop(while: \.isASCIIDigit)) { start -= 1 }
         return (start == index ? words[index] : Substring(words[start...index].joined()), start)
+    }
+
+    /// The word that begins at `index`, and where it ends.
+    func wholeWord(startingAt index: Int) -> (word: Substring, end: Int) {
+        var found = (word: words[index], end: index)
+        var end = index + 1
+        while end < words.count, words[end].count == 1, !hasBreakBeyondDot(before: end) {
+            let whole = wholeWord(endingAt: end)
+            if whole.start == index { found = (whole.word, end) }
+            end += 1
+        }
+        return found
+    }
+
+    /// Whether the word at `index` is a number or begins with one: "7", "25th", "1PM", "1080i".
+    func isNumber(at index: Int) -> Bool {
+        words[index].first?.isASCIIDigit == true
+    }
+
+    /// Whether the "m" of "1 p.m." or "1P.M." stands at `index`.
+    private func endsTime(at index: Int) -> Bool {
+        guard words[index] == "m", index > 0, !hasBreakBeyondDot(before: index) else { return false }
+        let before = words[index - 1]
+        if before.count > 1 { return before.first?.isASCIIDigit == true && ["a", "p"].contains(before.drop(while: \.isASCIIDigit)) }
+        return ["a", "p"].contains(before) && index > 1 && !hasBreakBeyondDot(before: index - 1) && isNumber(at: index - 2)
+    }
+
+    /// The whole word before the one at `index`; nil when a sign parts them.
+    func wordBefore(_ index: Int) -> Substring? {
+        index > 0 && !gaps[index].contains(.sign) ? wholeWord(endingAt: index - 1).word : nil
     }
 
     func contains(_ wanted: [Substring]) -> Bool {

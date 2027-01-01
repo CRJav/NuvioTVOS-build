@@ -15,12 +15,24 @@ struct SportsNetworkPattern: Hashable {
     }
 
     func matches(_ title: SportsTitle) -> Bool {
-        title.words.indices.contains { index in
-            stands(in: title, at: index) && title.word(at: index + words.count).map(notFollowedBy.contains) != true
-        }
+        title.words.indices.contains { stands(in: title, at: $0) }
+    }
+
+    /// Every place of the pattern in a name.
+    func places(in title: SportsTitle) -> [Range<Int>] {
+        title.words.indices.filter { stands(in: title, at: $0) }.map { $0..<$0 + words.count }
     }
 
     private func stands(in title: SportsTitle, at index: Int) -> Bool {
+        guard hasWords(in: title, at: index) else { return false }
+        let end = index + words.count
+        // "ESPN App 3" is the stream, "ESPN: App State at Marshall" is ESPN.
+        if words.last == "app", title.gap(before: end - 1).contains(.sign) { return false }
+        guard let next = title.word(at: end), notFollowedBy.contains(next) else { return true }
+        return next == "app" && title.gap(before: end).contains(.sign)
+    }
+
+    private func hasWords(in title: SportsTitle, at index: Int) -> Bool {
         guard isFirstWordOpen else { return title.stands(words, at: index) }
         return title.words[index].hasPrefix(words[0]) && title.stands(Array(words.dropFirst()), at: index + 1)
     }
@@ -47,12 +59,13 @@ struct SportsNetwork {
     }
 
     func matches(_ channelName: SportsTitle) -> Bool {
-        matchLength(in: channelName) != nil
+        patterns.contains { $0.matches(channelName) }
     }
 
-    /// How many words of a channel's name the longest pattern in it covers; nil when none is there.
-    func matchLength(in channelName: SportsTitle) -> Int? {
-        patterns.filter { $0.matches(channelName) }.map(\.words.count).max()
+    /// Where a channel's name holds the network, by any of its patterns.
+    func places(in channelName: SportsTitle) -> [Range<Int>] {
+        // Most names hold none: the cheap question first.
+        matches(channelName) ? patterns.flatMap { $0.places(in: channelName) } : []
     }
 
     /// Whether the network is the local station of each city, where different cities see different games.
@@ -148,6 +161,7 @@ struct SportsNetwork {
         add(["sec network", "secn"], [Pattern("sec network", notFollowedBy: stream), Pattern("secn", notFollowedBy: stream)])
         add(["sec network plus", "secn plus"], [Pattern("sec network plus"), Pattern("secn plus")])
         add(["acc network", "accn"], [Pattern("acc network", notFollowedBy: stream), Pattern("accn", notFollowedBy: stream)])
+        table["accnx"] = [Pattern("accnx"), Pattern("acc network extra"), Pattern("accn extra")]
         add(["bein sports", "bein"], [Pattern("bein sports"), Pattern("bein")])
         add(["marquee", "marquee sports network"], [Pattern("marquee")])
         return table

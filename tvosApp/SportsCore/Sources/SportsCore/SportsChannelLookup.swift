@@ -1,9 +1,14 @@
 import Foundation
 
 extension Array {
-    /// What the list of channels offers: every sure match, and others up to `limit` in all. The matches are ranked.
+    /// What the list of channels offers: every sure match, and others up to `limit` in all; of the unclear ones as many
+    /// again, so that neither kind pushes the other out. The matches are ranked.
     public func offeredMatches<Key>(limit: Int = 30) -> [SportsChannelMatch<Key>] where Element == SportsChannelMatch<Key> {
-        Array(prefix(Swift.max(limit, count(where: \.isSure))))
+        var left = Swift.max(limit, count(where: \.isSure)), unclearLeft = limit
+        return filter { match in
+            if match.isUnclear { unclearLeft -= 1 } else { left -= 1 }
+            return (match.isUnclear ? unclearLeft : left) >= 0
+        }
     }
 }
 
