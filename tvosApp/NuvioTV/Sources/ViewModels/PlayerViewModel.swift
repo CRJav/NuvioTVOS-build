@@ -12448,10 +12448,8 @@ class PlayerViewModel: ObservableObject {
             LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode)
         }
         if refusalStatus != nil, liveTVGlassRefusalChain == nil, let started = liveStreamStartedAt {
-            liveTVGlassRefusalChain = (
-                openUptime: LiveTVGlassStreamSettle.nowUptime - Date().timeIntervalSince(started),
-                lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime, // 2.4 T32 (R6-4): was lastStopUptime
-                lastHeldStop: LiveTVGlassStreamSettle.lastHeldStopUptime
+            liveTVGlassRefusalChain = makeLiveTVGlassRefusalChain(
+                openedAt: LiveTVGlassStreamSettle.nowUptime - Date().timeIntervalSince(started)
             )
         }
         let soon = LiveTVGlassRefusalRetry.decide(
@@ -12544,10 +12542,22 @@ class PlayerViewModel: ObservableObject {
         guard !isRefusalRetry else { return }
         liveTVGlassRefusalTries = 0
         liveTVGlassRefusalAskedLate = false
-        liveTVGlassRefusalChain = (
-            openUptime: LiveTVGlassStreamSettle.nowUptime,
-            lastStop: LiveTVGlassStreamSettle.lastOwnStopUptime, // 2.4 T32 (R6-4): was lastStopUptime
-            lastHeldStop: LiveTVGlassStreamSettle.lastHeldStopUptime
+        liveTVGlassRefusalChain = makeLiveTVGlassRefusalChain(openedAt: LiveTVGlassStreamSettle.nowUptime)
+    }
+
+    /// 2.6 T24: for a player from Sports also the stops only Sports knows (a replay, a film, a probe, Picture in Picture).
+    @MainActor
+    private func makeLiveTVGlassRefusalChain(
+        openedAt: TimeInterval
+    ) -> (openUptime: TimeInterval, lastStop: TimeInterval?, lastHeldStop: TimeInterval?) {
+        let isFromSports = LiveTVGlassPlayerSession.shared.isFromSports
+        func stop(_ guideStop: TimeInterval?) -> TimeInterval? {
+            SportsStreamStops.shared.stop(before: openedAt, guideStop: guideStop, isFromSports: isFromSports)
+        }
+        return (
+            openUptime: openedAt,
+            lastStop: stop(LiveTVGlassStreamSettle.lastOwnStopUptime), // 2.4 T32 (R6-4): was lastStopUptime
+            lastHeldStop: stop(LiveTVGlassStreamSettle.lastHeldStopUptime)
         )
     }
 

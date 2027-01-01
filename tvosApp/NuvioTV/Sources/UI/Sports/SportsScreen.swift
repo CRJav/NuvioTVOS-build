@@ -41,6 +41,7 @@ struct SportsScreen: View {
     @State private var now = Date()
     /// Every provider of the profile, in the order of the provider list.
     @State private var providers: [SportsSettingsProvider] = []
+    @State private var providersTask: Task<Void, Never>?
     @State private var memory = SportsFocusMemory()
     @State private var claimTask: Task<Void, Never>?
     /// Made with the first press. Kept here, as the opener holds it weakly.
@@ -234,10 +235,18 @@ struct SportsScreen: View {
     /// The Live TV button needs a provider that is on.
     private var hasLiveTV: Bool { providers.contains(where: \.isOn) }
 
+    /// Off the main actor: the store reads the Keychain. The last call counts.
     private func readProviders() {
-        let sources = (try? IPTVSourceStore().load(profileID: profileID)) ?? []
-        let read = sources.map { SportsSettingsProvider(id: $0.id.uuidString, name: $0.name, isOn: $0.isEnabled) }
-        if providers != read { providers = read }
+        providersTask?.cancel()
+        let profileID = profileID
+        providersTask = Task { @MainActor in
+            let sources = await Task.detached(priority: .userInitiated) {
+                (try? IPTVSourceStore().load(profileID: profileID)) ?? []
+            }.value
+            guard !Task.isCancelled else { return }
+            let read = sources.map { SportsSettingsProvider(id: $0.id.uuidString, name: $0.name, isOn: $0.isEnabled) }
+            if providers != read { providers = read }
+        }
     }
 
     // MARK: - Pages
@@ -531,6 +540,10 @@ struct SportsScreen: View {
                       Self.focusedItem() == nil, !TVTopBarAlongBarHold.holdsBack("sportsRescueLate") else { return }
             }
             focus = key ?? model.defaultKey
+            // What `key` names can be gone from the page: a game that ended under a window.
+            guard key != nil, await Self.pause(0.25), Self.focusedItem() == nil,
+                  !TVTopBarAlongBarHold.holdsBack("sportsRescueDefault") else { return }
+            focus = model.defaultKey
         }
     }
 

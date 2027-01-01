@@ -47,8 +47,11 @@ final class SportsGamePlayTests: XCTestCase {
         )
     }
 
-    private func next(_ play: SportsGamePlay, _ source: IPTVSource, isInUse: Bool = false) async -> String {
-        text(await play.next(afterFailureAt: source.id.uuidString, isInUse: isInUse))
+    /// - Parameter opens: the player opens the answer; not so when the app left the front meanwhile.
+    private func next(_ play: SportsGamePlay, _ source: IPTVSource, isInUse: Bool = false, opens: Bool = true) async -> String {
+        let step = await play.next(afterFailureAt: source.id.uuidString, isInUse: isInUse)
+        if opens, case .open(let channel) = step { channel.willOpen() }
+        return text(step)
     }
 
     private func text(_ step: SportsPlayerStep) -> String {
@@ -105,6 +108,15 @@ final class SportsGamePlayTests: XCTestCase {
         var steps: [String] = []
         for source in [alpha, beta, gamma] { steps.append(await next(play, source)) }
         XCTAssertEqual(steps, ["open b1", "open c1", "give up"])
+    }
+
+    func testAnAnswerThePlayerDroppedIsNotTheOpenChannel() async {
+        let play = play(option("a1", alpha), option("b1", beta), option("c1", gamma))
+        let dropped = await next(play, alpha, opens: false)
+        XCTAssertEqual(dropped, "open b1")
+        let again = await next(play, alpha)
+        XCTAssertEqual(again, "open b1", "it never played, so it has not failed")
+        XCTAssertEqual(failed, ["a1"])
     }
 
     func testChannelsThatFailedBeforeThePressAreSkipped() async {
@@ -221,6 +233,20 @@ final class SportsGamePlayTests: XCTestCase {
         let start = clock.now
         await stops.wait(guideStop: { nil }, settle: { settled.append($0) }, sleep: { clock.sleep($0) })
         XCTAssertEqual(clock.now, start + SportsStreamStops.leavingCap, accuracy: 0.1)
+    }
+
+    func testARefusalIsMeasuredFromTheLaterStopOnlyForSports() {
+        let clock = Uptime()
+        let stops = SportsStreamStops(now: { clock.now })
+        XCTAssertNil(stops.stop(before: 102, guideStop: nil, isFromSports: true))
+        XCTAssertEqual(stops.stop(before: 102, guideStop: 90, isFromSports: true), 90)
+        stops.note()
+        XCTAssertEqual(stops.stop(before: 102, guideStop: nil, isFromSports: true), 100)
+        XCTAssertEqual(stops.stop(before: 102, guideStop: 90, isFromSports: true), 100)
+        XCTAssertEqual(stops.stop(before: 102, guideStop: 101, isFromSports: true), 101)
+        XCTAssertEqual(stops.stop(before: 99, guideStop: 90, isFromSports: true), 90, "stopped after the open")
+        XCTAssertNil(stops.stop(before: 102, guideStop: nil, isFromSports: false))
+        XCTAssertEqual(stops.stop(before: 102, guideStop: 90, isFromSports: false), 90)
     }
 
     func testACancelledWaitEnds() async {

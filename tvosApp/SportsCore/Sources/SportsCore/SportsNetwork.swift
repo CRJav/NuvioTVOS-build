@@ -60,6 +60,17 @@ struct SportsNetwork {
         Self.singleFeed.contains(normalizedName)
     }
 
+    /// Whether this is a streaming service with many games at the same time: its name does not tell which one is meant.
+    static func showsManyGames(_ name: String) -> Bool {
+        manyGames.contains(name.sportsNormalized)
+    }
+
+    /// Not Prime Video or Netflix, which show one game at a time.
+    private static let manyGames: Set<String> = [
+        "espn plus", "espn3", "espn app", "espn unltd", "espn unlmtd", "espn unlimited", "secn plus", "sec network plus", "accnx",
+        "peacock", "paramount plus", "disney plus", "apple tv", "apple tv plus", "mls season pass", "nba league pass", "mlb tv", "nhl tv",
+    ]
+
     private static let singleFeed: Set<String> = [
         "espn", "espn2", "espnu", "espnews", "fs1", "fs2", "sec network", "secn", "acc network", "accn", "big ten network",
         "btn", "cbs sports network", "cbssn", "tnt", "tbs", "trutv", "usa", "usa net", "usa network", "nfl network",

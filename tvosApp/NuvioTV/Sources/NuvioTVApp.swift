@@ -981,6 +981,8 @@ struct ContentView: View {
     @State private var playbackOrigin: PlaybackOrigin = .main
     @State private var playbackLiveProgrammes: [IPTVProgramme] = []
     @State private var activeMultiviewContext: IPTVMultiviewLaunchContext?
+    /// 2.6 T24: a player from Sports opened the Multiview; its full screen then returns there too.
+    @State private var isMultiviewFromSports = false
     /// 2.4 T14 (R1-6): the glass Multiview's fallback Exit, waiting the settle clock (`reopenFullScreenFromGlassMultiview`).
     @State private var glassMultiviewReopenTask: Task<Void, Never>?
     @State private var playerDismissalHandoffGeneration: UInt = 0
@@ -6230,6 +6232,8 @@ struct ContentView: View {
 
     private func openLiveMultiview(_ context: IPTVMultiviewLaunchContext, animated: Bool) {
         activeMultiviewContext = context
+        // 2.6 T24: read now, the player's clean-up ends the session.
+        isMultiviewFromSports = selectedTab == .sports && LiveTVGlassPlayerSession.shared.isFromSports
         let nextScreen: TVScreen = .liveMultiview(context.id)
         if animated {
             withAnimation(.easeInOut(duration: 0.24)) {
@@ -6311,7 +6315,7 @@ struct ContentView: View {
             channelID: channel.id, channelName: channel.name, logoURL: channel.logoURL,
             providerID: channel.sourceID, providerName: channel.sourceName, channel: channel,
             programmes: IPTVLivePlaybackBridge.shared.programmes(for: channel), channelList: []
-        ))
+        ), isFromSports: isMultiviewFromSports)
         if let model = LiveTVGlassMultiviewChannelSource.shared.model {
             LiveTVGlassPlayerSession.shared.setSourceCandidates {
                 model.listableChannels()

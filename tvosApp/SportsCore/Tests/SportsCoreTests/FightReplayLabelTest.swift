@@ -60,6 +60,7 @@ final class FightReplayLabelTest: XCTestCase {
             "Stone Submission Victory", "Shocking Upset", "And New Champion", "Stone Retains Title", "Split Decision", "Draw",
             "Stone Stops Marsh", "Marsh Knocked Out", "W", "Stone's Night", "Crazy Ending", "Result", "Stone", "2-1", "wins!",
             "New Champ Ray Stone", "Full Fight Stone Wins", "HD Marsh Loses", "UFC 5 Round War", "Marsh Stunned",
+            "UD", "SD", "Slept", "Sleeper", "Flattened", "Forfeit", "Overturned", "Avenged", "Trilogy", "Repeat", "Outclasses", "Ruthless",
         ]
         let spoiled = results.flatMap { result in
             [

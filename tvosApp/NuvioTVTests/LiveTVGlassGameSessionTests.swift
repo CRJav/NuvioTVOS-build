@@ -48,6 +48,17 @@ final class LiveTVGlassGameSessionTests: XCTestCase {
         XCTAssertNotNil(session.channelLockCheck)
     }
 
+    func testFullScreenOutOfAMultiviewFromSportsReturnsThereWithoutTheGame() {
+        let opened = openFromSports()
+        session.end(token: opened.token)
+        session.begin(context("tile"), isFromSports: true)
+        XCTAssertNil(session.game)
+        XCTAssertTrue(session.isFromSports)
+        XCTAssertEqual(returnTab(.sports, sports: session.isFromSports), .sports)
+        session.begin(context("guide"))
+        XCTAssertFalse(session.isFromSports)
+    }
+
     func testTheViewersChangeEndsTheGameButStaysFromSports() {
         _ = openFromSports()
         let picked = context("two")

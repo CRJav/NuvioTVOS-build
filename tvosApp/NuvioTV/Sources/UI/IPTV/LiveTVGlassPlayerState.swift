@@ -215,9 +215,12 @@ final class LiveTVGlassPlayerSession {
     private(set) var isFromSports = false
 
     /// A player that is about to open (the guide, a Home row, Multiview's full screen, Sports).
-    func begin(_ context: LiveTVGlassPlayerContext) {
+    /// - Parameter isFromSports: 2.6 T24: Multiview's full screen, when a player from Sports opened that Multiview: Back
+    ///   still returns to Sports. The game is over with the player that had it.
+    func begin(_ context: LiveTVGlassPlayerContext, isFromSports: Bool = false) {
         current = context
         dropSports()
+        self.isFromSports = isFromSports
     }
 
     /// Sports, right after `begin`.

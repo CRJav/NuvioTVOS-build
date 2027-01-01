@@ -65,8 +65,11 @@ import SportsCore
             let channel = try? await host.resolve(option)
             guard !Task.isCancelled else { return .giveUp }
             if let channel {
-                opened = option
-                return .open(channel)
+                // Only when it opens: the player drops the answer when the app left the front meanwhile.
+                return .open(SportsPlayerChannel(stream: channel.stream, name: channel.name) { [weak self] in
+                    self?.opened = option
+                    channel.willOpen()
+                })
             }
             markFailed(option)
             last = option

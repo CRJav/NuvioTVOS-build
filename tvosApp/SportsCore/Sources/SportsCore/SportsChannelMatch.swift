@@ -66,9 +66,10 @@ public struct SportsChannelMatch<Key: Hashable> {
     }
 
     /// Whether the channel itself names the game: good enough to record. Places alone fit the games of several
-    /// leagues, so they count only on a network of this game.
+    /// leagues, so they count only on a network of this game, and not on a service that shows many games at once.
     public var isNamed: Bool {
-        (reasons.contains(.guide) || reasons.contains(.channelName)) && (!namesOnlyPlaces || network != nil)
+        guard reasons.contains(.guide) || reasons.contains(.channelName) else { return false }
+        return !namesOnlyPlaces || network.map(SportsNetwork.showsManyGames) == false
     }
 
     /// Whether the channel may play without asking.

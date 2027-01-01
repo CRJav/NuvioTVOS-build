@@ -387,5 +387,7 @@ extension FightTitleReading {
         scorecards best greatest top moment moments must see watch official extended video clip free fight fights bout match event show
         card tonight night world heavyweight middleweight welterweight lightweight featherweight bantamweight flyweight strawweight
         cruiserweight catchweight weight
+        ud sd md slept sleeper sleeping flatten flattens flattened forfeit forfeits forfeited overturn overturns overturned avenge
+        avenges avenged trilogy repeat repeats outclass outclasses outclassed ruthless
         """.sportsNormalized))
 }

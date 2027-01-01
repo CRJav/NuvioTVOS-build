@@ -36,6 +36,9 @@ struct SportsTeamForms {
     /// What follows the place in the full name; empty when the name does not begin with it.
     private var nickname: [Substring] = []
     private var ownWords: Set<Substring> = []
+    /// What stands before the nickname in the full name, without spaces ("newyork"), and other names of that city.
+    private var city = ""
+    private var cityNames: Set<Substring> = []
     private let isCollege: Bool
 
     /// The first words of all forms: a text with none of them does not hold the team.
@@ -62,6 +65,9 @@ struct SportsTeamForms {
         } else {
             add(location, .place)
             add(short, .nickname)
+            let place = full.hasSuffix(" " + short) ? String(full.dropLast(short.count + 1)) : location ?? ""
+            city = place.filter { $0 != " " }
+            cityNames = Self.otherCityNames[place] ?? []
         }
         if let location, full.hasPrefix(location + " ") {
             nickname = String(full.dropFirst(location.count)).sportsWords
@@ -128,13 +134,34 @@ extension SportsTeamForms {
         case .word:
             return .partly
         case .nickname:
-            // "Oklahoma State Cowboys" are not the Cowboys; "Golden State Warriors" are the Warriors.
-            if let before = title.word(at: range.lowerBound - 1), !title.hasBreak(before: range.lowerBound),
-               Self.schoolSuffixes.contains(before), !ownWords.contains(before) { return nil }
-            return .names
+            return followsAnotherPlace(range, in: title) ? nil : .names
         case .place:
             if title.stands(nickname, at: range.upperBound) { return .names }
             return standsAlone(range, in: title) ? .places : nil
+        }
+    }
+
+    /// Whether the word before a nickname names another place: "Oklahoma State Cowboys" are not the Cowboys, "Golden State
+    /// Warriors" are the Warriors. A longer word that is not known counts as a place; a viewer who is asked loses less than one
+    /// who gets another game.
+    private func followsAnotherPlace(_ range: Range<Int>, in title: SportsTitle) -> Bool {
+        guard let before = title.word(at: range.lowerBound - 1), !title.hasBreak(before: range.lowerBound),
+              !ownWords.contains(before) else { return false }
+        if Self.schoolSuffixes.contains(before) { return true }
+        if isShortCity(before) || Self.isNeutral(before) || Self.wordsBeforeNicknames.contains(before) { return false }
+        return before.count >= 4 || Self.shortPlaces.contains(before)
+    }
+
+    /// Whether a word is a short form of the team's city: "NY", "STL", "Minn", "Philly".
+    private func isShortCity(_ word: Substring) -> Bool {
+        if cityNames.contains(word) { return true }
+        if word.count >= 4 { return city.hasPrefix(word) }
+        guard let first = word.first, first == city.first else { return false }
+        var rest = city[...]
+        return word.allSatisfy { letter in
+            guard let index = rest.firstIndex(of: letter) else { return false }
+            rest = rest[rest.index(after: index)...]
+            return true
         }
     }
 
@@ -198,6 +225,34 @@ extension SportsTeamForms {
         "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
     ]).union(SportsCompetition.sportWords.keys).union(SportsNetwork.firstWords)
+
+    /// Words that stand before a nickname and are no place: "Monday Night Giants at Cowboys", "ESPN+ Stars vs Lightning".
+    private static let wordsBeforeNicknames: Set<Substring> = [
+        "night", "morning", "afternoon", "evening", "tonight", "today", "tomorrow", "primetime", "next", "upcoming", "showcase",
+        "matchup", "kickoff", "coverage", "feed", "home", "away", "road", "team", "your", "channel", "event", "stream", "series",
+        "round", "bowl", "super", "classic", "rivalry", "opener", "opening", "conference", "division", "championship", "quarterfinal",
+        "quarterfinals", "semifinal", "semifinals", "regular", "exhibition", "doubleheader", "encore", "rerun", "replay", "east",
+        "west", "spanish", "english", "french", "espanol", "against", "contra", "contre", "with", "from", "between", "featuring",
+        "host", "hosts", "visit", "visits", "face", "faces", "battle", "battles", "play", "plays", "meet", "meets",
+        "plus", "network", "sports", "deportes", "video", "pass", "zone", "radio", "local", "alternate", "extra", "bonus", "ticket",
+        "center", "innings", "league", "unlimited", "unltd", "unlmtd",
+    ]
+
+    /// Places and schools of less than four letters. Other words as short ("TNF", "PPV") are no place.
+    private static let shortPlaces: Set<Substring> = [
+        "ny", "nyg", "nyj", "nyr", "nyi", "nym", "nyy", "nj", "la", "lar", "lac", "lad", "laa", "sf", "sj", "sjs", "kc", "gb", "ne", "tb", "lv",
+        "dc", "stl", "okc", "ari", "atl", "bal", "bos", "buf", "car", "chi", "cin", "cle", "col", "dal", "den", "det", "fla", "hou", "ind",
+        "jax", "mia", "mil", "mtl", "ott", "phi", "phx", "pit", "sac", "sea", "ten", "tex", "tor", "van", "wpg", "wsh", "edm", "cgy",
+        "bc", "byu", "ecu", "fsu", "lsu", "msu", "niu", "osu", "smu", "tcu", "ucf", "unc", "usc", "usf",
+        "red", // "Texas Tech Red Raiders"
+    ]
+
+    /// By the place in the full name. Forms that are its beginning or some of its letters need no line.
+    private static let otherCityNames: [String: Set<Substring>] = [
+        "la": ["angeles"], "los angeles": ["anaheim"], "philadelphia": ["philly"], "indianapolis": ["indy"], "indiana": ["indy"],
+        "cincinnati": ["cincy"], "jacksonville": ["jax"], "minnesota": ["minny", "minneapolis"], "new orleans": ["nola"],
+        "washington": ["dc"], "san francisco": ["frisco"], "golden state": ["gsw"], "baltimore": ["bmore"],
+    ]
 
     /// Words many clubs share; none of them tells a club from the others.
     private static let genericClubWords: Set<Substring> = [

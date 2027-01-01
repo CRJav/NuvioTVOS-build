@@ -175,6 +175,53 @@ final class SportsChannelRuleTests: XCTestCase {
         check(.names, warriors, ["Golden State Warriors at Houston Rockets", "Golden St. Warriors at Rockets"])
     }
 
+    func testANicknameAfterAnotherPlaceIsAnotherTeam() {
+        let ottersAtHerons = Samples.game(Self.nba, Samples.pro("Rivertown", "Otters"), Samples.pro("Lakeside", "Herons"))
+        check(.none, ottersAtHerons, [
+            "Hilltop Otters at Stonebridge Herons", "Event 12: Hilltop Otters @ Stonebridge Herons", "Basketball | Hilltop Otters vs Stonebridge Herons",
+            "Hilltop Otters at Herons", "Otters at Stonebridge Herons", "New Rivertown | Hilltop Otters at Lakeside Herons",
+        ])
+        check(.names, ottersAtHerons, [
+            "Rivertown Otters at Lakeside Herons", "Otters at Herons", "Hilltop | Otters at Herons", "RT Otters at LS Herons", "River Otters at Lake Herons",
+        ])
+        // The other direction: the college game takes no professional title.
+        let schools = college(Samples.school("Hilltop", "Otters"), Samples.school("Stonebridge", "Herons"), Self.collegeBasketball)
+        check(.none, schools, ["Rivertown Otters at Lakeside Herons", "Otters at Herons"])
+        check(.names, schools, ["Hilltop Otters at Stonebridge Herons"])
+
+        let channel = Samples.channel("x", "Channel A", "Hilltop Otters at Stonebridge Herons")
+        XCTAssertEqual(ranked(ottersAtHerons, [channel]), [])
+        XCTAssertEqual(ranked(schools, [channel]).sureKeys, ["x"])
+    }
+
+    func testTwoLeaguesWithTheSameNicknamesAreToldApartByThePlace() {
+        let football = Samples.game(Self.nfl, Samples.pro("New York", "Giants"), Samples.pro("Arizona", "Cardinals"))
+        let baseball = Samples.game("baseball/mlb", Samples.pro("San Francisco", "Giants"), Samples.pro("St. Louis", "Cardinals"))
+        for title in ["New York Giants at Arizona Cardinals", "NY Giants at ARI Cardinals", "NY Giants vs Ariz. Cardinals"] {
+            check(.names, football, [title])
+            check(.none, baseball, [title])
+        }
+        for title in ["San Francisco Giants at St. Louis Cardinals", "SF Giants at STL Cardinals", "Frisco Giants at St Louis Cardinals"] {
+            check(.none, football, [title])
+            check(.names, baseball, [title])
+        }
+    }
+
+    func testShortCitiesAndWordsOfTitlesBeforeANicknameAreNoOtherPlace() {
+        let eagles = Samples.pro("Philadelphia", "Eagles"), bengals = Samples.pro("Cincinnati", "Bengals")
+        check(.names, Samples.game(Self.nfl, eagles, bengals), [
+            "Philly Eagles at Cincy Bengals", "PHI Eagles at CIN Bengals", "Phil Eagles at Cinci Bengals", "Monday Night Eagles at Bengals",
+            "Sunday Night Football Eagles at Bengals", "TNF Eagles vs Bengals", "ESPN+ Eagles vs Bengals", "NFL Network Eagles vs Bengals",
+            "Eagles against Bengals", "Bengals host Eagles", "Week 12 Eagles at Bengals", "NFL 03: Eagles at Bengals", "Tonight Eagles at Bengals",
+        ])
+        check(.names, Samples.game(Self.nfl, Samples.pro("Minnesota", "Vikings"), Samples.pro("Jacksonville", "Jaguars")), [
+            "Minn Vikings at Jax Jaguars", "Minnesota Vikings at Jacksonville Jaguars",
+        ])
+        // ESPN's own name of this one team holds the short form.
+        let clippers = Samples.game(Self.nba, Samples.pro("LA", "Clippers"), Samples.pro("Dallas", "Mavericks"))
+        check(.names, clippers, ["Los Angeles Clippers at Dallas Mavericks", "LA Clippers at Dallas Mavericks", "L.A. Clippers at Mavericks"])
+    }
+
     func testATagMakesPlacesSureOnlyWhereTeamsAreCalledByThem() {
         check(.places, cowboysAtTexans, ["NFL: Dallas at Houston", "NFL Football | Dallas at Houston"])
         check(.places, mavericksAtRockets, ["NBA: Dallas at Houston", "NBA Basketball | Dallas at Houston"])
@@ -236,6 +283,23 @@ final class SportsChannelRuleTests: XCTestCase {
             XCTAssertEqual(list.map(\.namesOnlyPlaces), [true, true, true, true, true, false])
             XCTAssertEqual(list[1].reasons, [.channelName])
         }
+    }
+
+    func testOnlyPlacesAreNotSureOnAServiceWithManyGames() {
+        for service in ["ESPN+", "Peacock", "Apple TV"] {
+            let game = Samples.game("hockey/nhl", Samples.pro("Rivertown", "Otters"), Samples.pro("Lakeside", "Herons"), on: [service])
+            let list = ranked(game, [
+                Samples.channel("listing", "\(service) 041: Rivertown vs. Lakeside"),
+                Samples.channel("guide", "\(service) 41", "Rivertown vs. Lakeside"),
+                Samples.channel("names", "\(service) 42", "Rivertown Otters vs. Lakeside Herons"),
+            ])
+            XCTAssertEqual(Set(list.keys), ["listing", "guide", "names"], service)
+            XCTAssertEqual(list.sureKeys, ["names"], service)
+            XCTAssertEqual(list.namedKeys, ["names"], service)
+        }
+        // One game at a time.
+        let game = Samples.game(Self.nfl, Samples.pro("Dallas", "Cowboys"), Samples.pro("Houston", "Texans"), on: ["Prime Video"])
+        XCTAssertEqual(ranked(game, [Samples.channel("x", "Prime Video", "Dallas at Houston")]).sureKeys, ["x"])
     }
 
     func testAListingThatHoldsTheGamesNetworkIsSure() {
