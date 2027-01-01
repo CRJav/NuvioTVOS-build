@@ -53,6 +53,34 @@ final class IPTVXMLTVTests: XCTestCase {
         XCTAssertEqual(programmes.map(\.title), ["20280229100000+0000"])
     }
 
+    func testKeepsSubtitlesOnlyWhenAsked() throws {
+        let long = String(repeating: "é", count: 250)
+        let bodies = [
+            "<title>A</title><sub-title>\n Home &amp; Away </sub-title><sub-title>Second</sub-title>",
+            "<sub-title> </sub-title><title>B</title><sub-title lang=\"en\">After a blank one</sub-title>",
+            "<title>C</title><sub-title> C </sub-title>",
+            "<title>D</title><sub-title/>",
+            "<title>E</title>",
+            "<title>F</title><credits><sub-title>Too deep</sub-title></credits>",
+            "<title>G</title><sub-title>\(long)</sub-title>",
+            "<title>\(long)</title><sub-title>\(long)</sub-title>",
+        ]
+        let rows = bodies.enumerated().map {
+            #"<programme channel="a" start="2027011510\#(10 + $0.offset)00 +0000" stop="20270115110000 +0000">\#($0.element)</programme>"#
+        }
+        let data = Data(("<tv>" + rows.joined() + "</tv>").utf8)
+        let window = Date(timeIntervalSince1970: 0)..<Date(timeIntervalSince1970: 2_000_000_000)
+
+        let kept = try IPTVXMLTV.parse(data, channelIDs: ["a"], window: window, keepsSubtitles: true)
+        XCTAssertEqual(kept.map(\.subtitle), [
+            "Home & Away", "After a blank one", nil, nil, nil, nil, String(repeating: "é", count: 200), nil,
+        ])
+        let plain = try IPTVXMLTV.parse(data, channelIDs: ["a"], window: window)
+        XCTAssertEqual(plain.map(\.subtitle), Array(repeating: nil, count: bodies.count))
+        XCTAssertEqual(plain.map(\.title), ["A", "B", "C", "D", "E", "F", "G", long])
+        XCTAssertEqual(kept.map(\.title), plain.map(\.title))
+    }
+
     func testMeasuresReadingAGuideOf28800Programmes() throws {
         // 300 channels with a programme every 15 minutes for a day: 57,600 timestamps.
         func stamp(_ slot: Int) -> String {

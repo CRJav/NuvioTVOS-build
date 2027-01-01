@@ -487,6 +487,12 @@ struct LiveTVGlassBackupPool {
         self.excluded = excluded
     }
 
+    /// 2.6 T9: also every stream of a provider that had no free stream for this game.
+    func excludedKeys(closedProviderIDs: Set<String>) -> Set<LiveTVGlassBackupKey> {
+        guard !closedProviderIDs.isEmpty else { return excluded }
+        return excluded.union(candidates.filter { closedProviderIDs.contains($0.providerID) }.map(\.key))
+    }
+
     /// The stream at `backupIndex` of `channel` (0 = the channel itself, i = `backups[i - 1]`).
     static func candidate(channel: IPTVBaseChannel, backupIndex: Int) -> LiveTVGlassBackupCandidate {
         if backupIndex > 0, channel.backups.indices.contains(backupIndex - 1) {

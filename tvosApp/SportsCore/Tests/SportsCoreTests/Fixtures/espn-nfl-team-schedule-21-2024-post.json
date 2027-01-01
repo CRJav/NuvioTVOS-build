@@ -1,0 +1,609 @@
+{
+ "team": {
+  "id": "21",
+  "abbreviation": "PHI",
+  "displayName": "Philadelphia Eagles"
+ },
+ "season": {
+  "year": 2026,
+  "type": 2,
+  "name": "Regular Season",
+  "displayName": "2026",
+  "half": 1
+ },
+ "events": [
+  {
+   "id": "401671880",
+   "date": "2025-01-12T21:30Z",
+   "name": "Green Bay Packers at Philadelphia Eagles",
+   "shortName": "GB @ PHI",
+   "season": {
+    "year": 2024,
+    "displayName": "2024"
+   },
+   "seasonType": {
+    "id": "3",
+    "type": 3,
+    "name": "Postseason",
+    "abbreviation": "post"
+   },
+   "week": {
+    "number": 1,
+    "text": "Wild Card"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401671880",
+     "date": "2025-01-12T21:30Z",
+     "attendance": 69879,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Fox"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "21",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 22.0,
+        "displayValue": "22"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "14-3"
+        },
+        {
+         "type": "home",
+         "displayValue": "8-1"
+        }
+       ],
+       "team": {
+        "id": "21",
+        "location": "Philadelphia",
+        "abbreviation": "PHI",
+        "displayName": "Philadelphia Eagles",
+        "shortDisplayName": "Eagles",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/phi.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/phi.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "9",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 10.0,
+        "displayValue": "10"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "11-6"
+        },
+        {
+         "type": "home",
+         "displayValue": "6-3"
+        }
+       ],
+       "team": {
+        "id": "9",
+        "location": "Green Bay",
+        "abbreviation": "GB",
+        "displayName": "Green Bay Packers",
+        "shortDisplayName": "Packers",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/gb.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/gb.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401671937",
+   "date": "2025-01-19T20:00Z",
+   "name": "Los Angeles Rams at Philadelphia Eagles",
+   "shortName": "LAR @ PHI",
+   "season": {
+    "year": 2024,
+    "displayName": "2024"
+   },
+   "seasonType": {
+    "id": "3",
+    "type": 3,
+    "name": "Postseason",
+    "abbreviation": "post"
+   },
+   "week": {
+    "number": 2,
+    "text": "Divisional Round"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401671937",
+     "date": "2025-01-19T20:00Z",
+     "attendance": 69879,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "NBC"
+       }
+      },
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Peacock"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "21",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 28.0,
+        "displayValue": "28"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "14-3"
+        },
+        {
+         "type": "home",
+         "displayValue": "8-1"
+        }
+       ],
+       "team": {
+        "id": "21",
+        "location": "Philadelphia",
+        "abbreviation": "PHI",
+        "displayName": "Philadelphia Eagles",
+        "shortDisplayName": "Eagles",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/phi.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/phi.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "14",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 22.0,
+        "displayValue": "22"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "10-7"
+        },
+        {
+         "type": "home",
+         "displayValue": "5-4"
+        }
+       ],
+       "team": {
+        "id": "14",
+        "location": "Los Angeles",
+        "abbreviation": "LAR",
+        "displayName": "Los Angeles Rams",
+        "shortDisplayName": "Rams",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/lar.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/lar.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401671888",
+   "date": "2025-01-26T20:00Z",
+   "name": "Washington Commanders at Philadelphia Eagles",
+   "shortName": "WSH @ PHI",
+   "season": {
+    "year": 2024,
+    "displayName": "2024"
+   },
+   "seasonType": {
+    "id": "3",
+    "type": 3,
+    "name": "Postseason",
+    "abbreviation": "post"
+   },
+   "week": {
+    "number": 3,
+    "text": "Conference Championships"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401671888",
+     "date": "2025-01-26T20:00Z",
+     "attendance": 69879,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Fox"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "21",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 55.0,
+        "displayValue": "55"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "14-3"
+        },
+        {
+         "type": "home",
+         "displayValue": "8-1"
+        }
+       ],
+       "team": {
+        "id": "21",
+        "location": "Philadelphia",
+        "abbreviation": "PHI",
+        "displayName": "Philadelphia Eagles",
+        "shortDisplayName": "Eagles",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/phi.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/phi.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "28",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 23.0,
+        "displayValue": "23"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "12-5"
+        },
+        {
+         "type": "home",
+         "displayValue": "7-2"
+        }
+       ],
+       "team": {
+        "id": "28",
+        "location": "Washington",
+        "abbreviation": "WSH",
+        "displayName": "Washington Commanders",
+        "shortDisplayName": "Commanders",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/wsh.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/wsh.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401671889",
+   "date": "2025-02-09T23:30Z",
+   "name": "Kansas City Chiefs at Philadelphia Eagles",
+   "shortName": "KC VS PHI",
+   "season": {
+    "year": 2024,
+    "displayName": "2024"
+   },
+   "seasonType": {
+    "id": "3",
+    "type": 3,
+    "name": "Postseason",
+    "abbreviation": "post"
+   },
+   "week": {
+    "number": 5,
+    "text": "Super Bowl"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401671889",
+     "date": "2025-02-09T23:30Z",
+     "attendance": 65719,
+     "timeValid": true,
+     "neutralSite": true,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Fox"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "21",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 40.0,
+        "displayValue": "40"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "14-3"
+        },
+        {
+         "type": "home",
+         "displayValue": "8-1"
+        }
+       ],
+       "team": {
+        "id": "21",
+        "location": "Philadelphia",
+        "abbreviation": "PHI",
+        "displayName": "Philadelphia Eagles",
+        "shortDisplayName": "Eagles",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/phi.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/phi.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "12",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 22.0,
+        "displayValue": "22"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "15-2"
+        },
+        {
+         "type": "home",
+         "displayValue": "8-0"
+        }
+       ],
+       "team": {
+        "id": "12",
+        "location": "Kansas City",
+        "abbreviation": "KC",
+        "displayName": "Kansas City Chiefs",
+        "shortDisplayName": "Chiefs",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/kc.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/kc.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

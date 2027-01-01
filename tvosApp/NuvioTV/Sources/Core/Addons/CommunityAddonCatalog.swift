@@ -109,6 +109,46 @@ enum CommunityAddonCatalog {
         return true
     }
 
+    /// What came of an add-on address sent from the "Set Up From Phone" page.
+    enum PhoneAddResult: Equatable {
+        case added
+        case alreadyInstalled
+        /// The profile uses the first profile's add-ons: its list is pulled from there, so nothing is stored or sent.
+        case usesFirstProfileAddons
+        case invalidAddress
+    }
+
+    /// Adds an add-on from the phone page the way Manage Add-ons does: the full list is stored and announced with
+    /// the profile's id, so account sync sends it and the next pull keeps it. Links go through `install` alone.
+    static func addFromPhone(manifestURL raw: String, isReadOnly: Bool) -> PhoneAddResult {
+        guard let url = CinemetaCatalogRepository.normalizedManifestURL(from: raw) else { return .invalidAddress }
+        guard !isReadOnly else { return .usesFirstProfileAddons }
+
+        let existing = CinemetaCatalogRepository.configuredStreamAddonPreferences.first {
+            $0.url.caseInsensitiveCompare(url.absoluteString) == .orderedSame
+        }
+        let isCinemeta = url.absoluteString.caseInsensitiveCompare(cinemetaManifestURL) == .orderedSame
+        // Listed as on, but still marked as disabled, Cinemeta is off: then it is added again, not "already installed".
+        let isMarkedDisabled = isCinemeta && ProfileSettings.current.bool(forKey: SettingsKey.cinemetaDisabled)
+        if existing?.enabled == true, !isMarkedDisabled { return .alreadyInstalled }
+
+        if isCinemeta { clearCinemetaRemovalMarks() }
+        // The stored spelling, so an address in other capitals switches the add-on on instead of doubling it.
+        return install(manifestURL: existing?.url ?? url.absoluteString) ? .added : .invalidAddress
+    }
+
+    private static let cinemetaManifestURL = "https://v3-cinemeta.strem.io/manifest.json"
+
+    /// The same two marks Manage Add-ons clears when Cinemeta is added by its address.
+    private static func clearCinemetaRemovalMarks() {
+        CinemetaCatalogRepository.setCinemetaDisabled(false)
+        let defaults = ProfileSettings.current
+        guard let data = defaults.data(forKey: SettingsKey.deletedLocalAddons),
+              let deleted = try? JSONDecoder().decode([String].self, from: data),
+              let remaining = try? JSONEncoder().encode(deleted.filter { $0 != "cinemeta" }) else { return }
+        defaults.set(remaining, forKey: SettingsKey.deletedLocalAddons)
+    }
+
     static func isInstalled(_ manifestURL: String) -> Bool {
         guard let url = CinemetaCatalogRepository.normalizedManifestURL(from: manifestURL) else {
             return false

@@ -1,0 +1,421 @@
+{
+ "leagues": [
+  {}
+ ],
+ "events": [
+  {
+   "id": "401879232",
+   "uid": "s:600~l:700~e:401879232",
+   "date": "2026-11-21T17:30Z",
+   "name": "Arsenal at Newcastle United",
+   "shortName": "ARS @ NEW",
+   "season": {
+    "year": 2026,
+    "type": 14308,
+    "slug": "2026-27-english-premier-league"
+   },
+   "competitions": [
+    {
+     "id": "401879232",
+     "date": "2026-11-21T17:30Z",
+     "attendance": 52661,
+     "timeValid": true,
+     "status": {
+      "clock": 5400.0,
+      "displayClock": "90'+10'",
+      "period": 2,
+      "type": {
+       "id": "28",
+       "name": "STATUS_FULL_TIME",
+       "state": "post",
+       "completed": true,
+       "detail": "FT",
+       "shortDetail": "FT"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": "national",
+       "names": [
+        "USA Net",
+        "Tele"
+       ]
+      }
+     ],
+     "geoBroadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "USA Net"
+       }
+      },
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Tele"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "361",
+       "homeAway": "home",
+       "winner": false,
+       "score": "2",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "3-4-4"
+        }
+       ],
+       "team": {
+        "id": "361",
+        "location": "Newcastle United",
+        "name": "Newcastle United",
+        "abbreviation": "NEW",
+        "displayName": "Newcastle United",
+        "shortDisplayName": "Newcastle",
+        "color": "000000",
+        "alternateColor": "0B1B3D",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/361.png"
+       }
+      },
+      {
+       "id": "359",
+       "homeAway": "away",
+       "winner": false,
+       "score": "2",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "9-1-1"
+        }
+       ],
+       "team": {
+        "id": "359",
+        "location": "Arsenal",
+        "name": "Arsenal",
+        "abbreviation": "ARS",
+        "displayName": "Arsenal",
+        "shortDisplayName": "Arsenal",
+        "color": "e20520",
+        "alternateColor": "003399",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/359.png"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401882806",
+   "uid": "s:600~l:740~e:401882806",
+   "date": "2026-11-21T13:00Z",
+   "name": "Deportivo at Alavés",
+   "shortName": "DEP @ ALA",
+   "season": {
+    "year": 2026,
+    "type": 14357,
+    "slug": "2026-27-laliga"
+   },
+   "competitions": [
+    {
+     "id": "401882806",
+     "date": "2026-11-21T13:00Z",
+     "attendance": 0,
+     "timeValid": true,
+     "status": {
+      "clock": 5400.0,
+      "displayClock": "90'+6'",
+      "period": 2,
+      "type": {
+       "id": "28",
+       "name": "STATUS_FULL_TIME",
+       "state": "post",
+       "completed": true,
+       "detail": "FT",
+       "shortDetail": "FT"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": "national",
+       "names": [
+        "ESPN Deportes",
+        "ESPN+"
+       ]
+      }
+     ],
+     "geoBroadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "ESPN Deportes"
+       }
+      },
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "ESPN+"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "96",
+       "homeAway": "home",
+       "winner": true,
+       "score": "3",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "4-4-5"
+        }
+       ],
+       "team": {
+        "id": "96",
+        "location": "Alavés",
+        "name": "Alavés",
+        "abbreviation": "ALA",
+        "displayName": "Alavés",
+        "shortDisplayName": "Alavés",
+        "color": "0000ff",
+        "alternateColor": "FFC0CB",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/96.png"
+       }
+      },
+      {
+       "id": "90",
+       "homeAway": "away",
+       "winner": false,
+       "score": "1",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "3-6-4"
+        }
+       ],
+       "team": {
+        "id": "90",
+        "location": "Deportivo",
+        "name": "Deportivo",
+        "abbreviation": "DEP",
+        "displayName": "Deportivo",
+        "shortDisplayName": "Deportivo",
+        "color": "3366CC",
+        "alternateColor": "000000",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/90.png"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401902853",
+   "uid": "s:600~l:8097~e:401902853",
+   "date": "2026-11-21T12:45Z",
+   "name": "Chelsea at Liverpool",
+   "shortName": "CHE @ LIV",
+   "season": {
+    "year": 2026,
+    "type": 14452,
+    "slug": "2026-27-english-womens-super-league"
+   },
+   "competitions": [
+    {
+     "id": "401902853",
+     "date": "2026-11-21T12:45Z",
+     "attendance": 0,
+     "timeValid": true,
+     "status": {
+      "clock": 5400.0,
+      "displayClock": "90'+4'",
+      "period": 2,
+      "type": {
+       "id": "28",
+       "name": "STATUS_FULL_TIME",
+       "state": "post",
+       "completed": true,
+       "detail": "FT",
+       "shortDetail": "FT"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": "national",
+       "names": [
+        "Paramount+"
+       ]
+      }
+     ],
+     "geoBroadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Paramount+"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "19971",
+       "homeAway": "home",
+       "winner": false,
+       "score": "0",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "3-3-5"
+        }
+       ],
+       "team": {
+        "id": "19971",
+        "location": "Liverpool",
+        "name": "Liverpool",
+        "abbreviation": "LIV",
+        "displayName": "Liverpool",
+        "shortDisplayName": "Liverpool ",
+        "color": "dc0714",
+        "alternateColor": "ffffff",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/19971.png"
+       }
+      },
+      {
+       "id": "19970",
+       "homeAway": "away",
+       "winner": false,
+       "score": "0",
+       "records": [
+        {
+         "name": "All Splits",
+         "type": "total",
+         "summary": "8-3-0"
+        }
+       ],
+       "team": {
+        "id": "19970",
+        "location": "Chelsea",
+        "name": "Chelsea",
+        "abbreviation": "CHE",
+        "displayName": "Chelsea",
+        "shortDisplayName": "Chelsea ",
+        "color": "0000dd",
+        "alternateColor": "ffffff",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/19970.png"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401933739",
+   "uid": "s:600~l:770~e:401933739",
+   "date": "2026-11-21T23:00Z",
+   "name": "Columbus Crew at Inter Miami CF",
+   "shortName": "CLB @ MIA",
+   "season": {
+    "year": 2026,
+    "type": 13841,
+    "slug": "eastern-conference-playoffs---round-one"
+   },
+   "competitions": [
+    {
+     "id": "401933739",
+     "date": "2026-11-21T23:00Z",
+     "attendance": 0,
+     "timeValid": true,
+     "status": {
+      "clock": 5400.0,
+      "displayClock": "90'+3'",
+      "period": 2,
+      "type": {
+       "id": "28",
+       "name": "STATUS_FULL_TIME",
+       "state": "post",
+       "completed": true,
+       "detail": "FT",
+       "shortDetail": "FT"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": "national",
+       "names": [
+        "Apple TV"
+       ]
+      }
+     ],
+     "geoBroadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Apple TV"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "20232",
+       "homeAway": "home",
+       "winner": false,
+       "score": "0",
+       "team": {
+        "id": "20232",
+        "location": "Inter Miami CF",
+        "name": "Inter Miami CF",
+        "abbreviation": "MIA",
+        "displayName": "Inter Miami CF",
+        "shortDisplayName": "Miami",
+        "color": "231f20",
+        "alternateColor": "f7b5cd",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/20232.png"
+       }
+      },
+      {
+       "id": "183",
+       "homeAway": "away",
+       "winner": true,
+       "score": "3",
+       "team": {
+        "id": "183",
+        "location": "Columbus Crew",
+        "name": "Columbus Crew",
+        "abbreviation": "CLB",
+        "displayName": "Columbus Crew",
+        "shortDisplayName": "Columbus",
+        "color": "000000",
+        "alternateColor": "fedd00",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/183.png"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

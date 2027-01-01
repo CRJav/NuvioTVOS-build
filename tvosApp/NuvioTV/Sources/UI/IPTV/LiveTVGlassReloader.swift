@@ -603,7 +603,8 @@ import Combine
                 window: window,
                 userAgent: payload.source.customUserAgent,
                 channelNamesByID: channelNamesByID,
-                timeOffsetSeconds: timeOffsetSeconds
+                timeOffsetSeconds: timeOffsetSeconds,
+                keepsSubtitles: true
             ) { programmes in
                 await onBatch(LiveTVGlassReloader.scoped(programmes, sourceID: sourceID))
             }
@@ -627,7 +628,8 @@ import Combine
                 channelID: IPTVPreparedLineup.scopedGuideID(sourceID: sourceID, rawGuideID: $0.channelID),
                 title: $0.title,
                 start: $0.start,
-                end: $0.end
+                end: $0.end,
+                subtitle: $0.subtitle
             )
         }
     }

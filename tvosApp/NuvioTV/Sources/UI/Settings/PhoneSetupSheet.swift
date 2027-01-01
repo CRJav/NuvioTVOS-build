@@ -127,24 +127,14 @@ struct PhoneSetupSheet: View {
             return .json(["addons": addons])
 
         case .addAddon:
-            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  let rawURL = (json["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let url = URL(string: rawURL),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "https" || scheme == "http" else {
-                return .json(["error": "Enter a valid http(s) manifest URL."], status: 400)
+            return await MainActor.run { () -> PhoneSetupWebServer.Response in
+                let answer = Self.addAddon(
+                    body: body,
+                    isReadOnly: NuvioSyncManager.current?.isActiveProfileAddonsReadOnly == true
+                )
+                if answer.added { statusMessage = "Added add-on from phone." }
+                return answer.response
             }
-            let message = await MainActor.run { () -> String in
-                var urls = Self.currentAddonURLs()
-                if urls.contains(where: { $0.caseInsensitiveCompare(rawURL) == .orderedSame }) {
-                    return "Add-on is already installed."
-                }
-                urls.append(rawURL)
-                ProfileSettings.current.set(urls.joined(separator: "\n"), forKey: SettingsKey.streamAddonManifestURLs)
-                statusMessage = "Added add-on from phone."
-                return "Added! Return to Apple TV."
-            }
-            return .json(["message": message])
 
         case .getTemplates:
             let payload = await MainActor.run { Self.templatePayload() }
@@ -166,6 +156,34 @@ struct PhoneSetupSheet: View {
 
         case .notFound:
             return .text("Not found", status: 404)
+        }
+    }
+
+    /// Adds the add-on named in the page's request and gives the page's answer.
+    @MainActor
+    static func addAddon(body: Data, isReadOnly: Bool) -> (response: PhoneSetupWebServer.Response, added: Bool) {
+        let invalidAddress = PhoneSetupWebServer.Response.json(
+            ["error": "Enter a valid http(s) manifest URL."],
+            status: 400
+        )
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rawURL = (json["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let scheme = URL(string: rawURL)?.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return (invalidAddress, false)
+        }
+        switch CommunityAddonCatalog.addFromPhone(manifestURL: rawURL, isReadOnly: isReadOnly) {
+        case .added:
+            return (.json(["message": "Added! Return to Apple TV."]), true)
+        case .alreadyInstalled:
+            return (.json(["message": "Add-on is already installed."]), false)
+        case .usesFirstProfileAddons:
+            return (.json(
+                ["error": "This profile uses the first profile's add-ons. Add it in the first profile."],
+                status: 400
+            ), false)
+        case .invalidAddress:
+            return (invalidAddress, false)
         }
     }
 

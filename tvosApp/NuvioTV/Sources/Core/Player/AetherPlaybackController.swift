@@ -2961,6 +2961,7 @@ final class IPTVLivePreviewHandoffStore: ObservableObject {
     func stage(_ session: Session) {
         if let old = pending, old.engine !== session.engine {
             old.engine.stop(resetDisplayCriteria: false)
+            SportsStreamStops.shared.note() // 2.6 T9
         }
         pending = session
     }
@@ -2978,6 +2979,7 @@ final class IPTVLivePreviewHandoffStore: ObservableObject {
     func discard() {
         if let old = pending {
             old.engine.stop(resetDisplayCriteria: false)
+            SportsStreamStops.shared.note() // 2.6 T9
             pending = nil
         }
     }
@@ -3028,6 +3030,7 @@ final class IPTVLivePreviewHandoffStore: ObservableObject {
         let hadPendingReturn = pendingReturn != nil
         if let old = pendingReturn {
             old.engine.stop(resetDisplayCriteria: true)
+            SportsStreamStops.shared.note() // 2.6 T9
             pendingReturn = nil
         }
         if notify && hadPendingReturn {

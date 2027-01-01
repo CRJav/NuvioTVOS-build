@@ -399,7 +399,7 @@ struct LiveTVGlassFolderChoice: Equatable {
     static func load(profileID: String) async -> [LiveTVGlassFolderChoice] {
         let sections: [LiveTVGlassModel.ProviderSection]
         let groups: [(id: String, name: String)]
-        if let model = LiveTVGlassModel.current, model.profileID == profileID, !model.preparedLineup.baseChannels.isEmpty {
+        if let model = LiveTVGlassModel.current, model.profileID == profileID, model.answersForLiveTV {
             sections = model.providerSections
             groups = model.groups.map { (id: $0.id, name: $0.name) }
         } else {
@@ -925,7 +925,7 @@ struct LiveTVGlassFavoritesOrder: View {
     /// The favourites the glass Favorites list shows, in its order, one row per favourite key.
     @MainActor
     static func load(profileID: String) async -> [Row] {
-        if let model = LiveTVGlassModel.current, model.profileID == profileID, !model.preparedLineup.baseChannels.isEmpty {
+        if let model = LiveTVGlassModel.current, model.profileID == profileID, model.answersForLiveTV {
             return unique(model.favoriteOrderRows().map { Row(key: $0.key, name: $0.name) })
         }
         guard !profileID.isEmpty else { return [] }

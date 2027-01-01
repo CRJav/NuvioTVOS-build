@@ -46,6 +46,14 @@ enum LiveTVGlassStores {
     static let useVodOffKey = "nuvio.tv.livetv.glass.useVodOff.v1"
     /// 2.5 T9: what was seen while film copies played (`IPTVFilmQualityStore`).
     static let filmQualityKey = "nuvio.tv.livetv.glass.filmQuality.v1"
+    /// 2.6 T6: the Sports tab (`SportsSettingsStore`).
+    static let sportsFollowedTeamsKey = "nuvio.tv.livetv.glass.sportsFollowedTeams.v1"
+    static let sportsStarredSportsKey = "nuvio.tv.livetv.glass.sportsStarredSports.v1"
+    static let sportsStarredSoccerLeaguesKey = "nuvio.tv.livetv.glass.sportsStarredSoccerLeagues.v1"
+    static let sportsShowScoreSpoilersKey = "nuvio.tv.livetv.glass.sportsShowScoreSpoilers.v1"
+    static let sportsChooseChannelOnClickKey = "nuvio.tv.livetv.glass.sportsChooseChannelOnClick.v1"
+    static let sportsProviderOrderKey = "nuvio.tv.livetv.glass.sportsProviderOrder.v1"
+    static let sportsHomeCityKey = "nuvio.tv.livetv.glass.sportsHomeCity.v1"
 
     private static let allKeys = [
         groupsKey, lockedFoldersKey, pinHashKey, pinSaltKey, remindersKey,
@@ -54,7 +62,9 @@ enum LiveTVGlassStores {
         guideThemeKey, showCountryPrefixKey, showFpsCounterKey, openToKey, openToFolderKey,
         lastDestinationKey, previewBeforeFullScreenKey, startOnLastChannelKey, favoriteAddedAtKey,
         backupEnabledKey, backupAfterKey, rejoinAfterColdStartKey, catchUpAfterTuneInKey,
-        filmsKey, useVodOffKey, filmQualityKey // 2.5 T6, T7, T9
+        filmsKey, useVodOffKey, filmQualityKey, // 2.5 T6, T7, T9
+        sportsFollowedTeamsKey, sportsStarredSportsKey, sportsStarredSoccerLeaguesKey, sportsShowScoreSpoilersKey,
+        sportsChooseChannelOnClickKey, sportsProviderOrderKey, sportsHomeCityKey // 2.6 T6
     ]
 
     /// Posted by `LiveTVGlassProviders` after it writes favourites or a removed provider's data;

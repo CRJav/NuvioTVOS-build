@@ -85,11 +85,27 @@ import Combine
     private(set) static weak var current: LiveTVGlassModel?
     /// "Open Live TV to" ran in this process (once per launch, Android _openToHandled); "Where I left off" is saved
     /// only after it, so the first empty provider list never overwrites it (Android LiveTvScreen.kt:258-263).
-    private static var openToHandled = false
+    /// Not private: each test starts as a new launch.
+    static var openToHandled = false
     /// Per profile, for this launch (2.2.1 T25): the open place and the last focused channel, which Android's view
     /// model keeps across a tab change; the screen and this model are rebuilt when the tab leaves the tree.
     private static var rememberedSelections: [String: Selection] = [:]
     private static var rememberedChannelIDs: [String: String] = [:]
+    /// Profiles whose lineup or guide changed while only Sports read it (2.6 T7): the favourites order is not reconciled
+    /// and Home's snapshot not published yet. Static, as the `LoadedCache` entry outlives the model.
+    private static var skippedForSports: Set<String> = []
+    /// A provider version's last failed fetch: `refreshChannelNames` leaves it alone for `failurePause`.
+    private static var failedFetches: [UUID: (source: IPTVSource, at: Date)] = [:]
+    private static let failurePause: TimeInterval = 10 * 60
+    /// The network calls; tests put in their own.
+    static var fetchPayload: @Sendable (IPTVSource, URL) async throws -> IPTVLoadedSourcePayload = {
+        try await LiveTVGlassReloader.fetchSourcePayload(for: $0, url: $1)
+    }
+    static var fetchGuide: @Sendable (
+        IPTVLoadedSourcePayload, Range<Date>, IPTVGuideLoader, @escaping @MainActor @Sendable ([IPTVProgramme]) async -> Void
+    ) async throws -> IPTVGuideBatch = {
+        try await LiveTVGlassReloader.loadGuide(for: $0, window: $1, guideLoader: $2, onBatch: $3)
+    }
     /// This visit is Start on the last channel's (2.2.1 T7): "Open Live TV to" waits for the user's own visit.
     private var startLastVisit = false
 
@@ -100,8 +116,22 @@ import Combine
     private let guideLoader = IPTVGuideLoader()
 
     private(set) var isActive = false
+    /// The Sports tab reads this model (2.6 T7): it then loads without Live TV, but runs none of Live TV's arrival steps.
+    private(set) var isReadBySports = false
+    /// No Live TV screen holds this model.
+    private var heldOnlyBySports = false
+    private var wasReadBySports = false
+    /// A newer model took over from this one, which only Sports held.
+    private var isRetired = false
+    /// The Live TV screen that appeared last, until it disappears.
+    private var shownScreenID: UUID?
+    private var isAdopting = false
+    /// Rises with every change of the lineup, guide, hidden channels, locks, guide overrides or sources.
+    private(set) var lineupRevision = 0
 
-    @Published private(set) var sources: [IPTVSource] = []
+    @Published private(set) var sources: [IPTVSource] = [] {
+        didSet { if sources != oldValue { lineupRevision &+= 1 } }
+    }
     @Published private(set) var sourcesLoaded = false
     /// A pending auto-tune (Home's row, a reminder's Watch) is skipped while loading (its consume runs inside the
     /// rebuild, before `loading` clears), so it is taken when loading ends (2.2.1 T23; build 97 evidence 3 A-C:
@@ -111,13 +141,19 @@ import Combine
     }
     @Published private(set) var errorMessage: String?
     @Published private(set) var loadingSourceIDs: Set<UUID> = []
-    @Published private(set) var preparedLineup = IPTVPreparedLineup.empty
+    @Published private(set) var preparedLineup = IPTVPreparedLineup.empty {
+        didSet { lineupRevision &+= 1 }
+    }
     @Published private(set) var favoriteKeys: [String: String] = [:]
     @Published private(set) var favorites: Set<String> = []
     @Published private(set) var favoriteOrder: [String] = []
-    @Published private(set) var channelPreferences = IPTVChannelPreferences.empty
+    @Published private(set) var channelPreferences = IPTVChannelPreferences.empty {
+        didSet { if channelPreferences.hiddenChannelKeys != oldValue.hiddenChannelKeys { lineupRevision &+= 1 } }
+    }
     @Published private(set) var recentChannelKeys: [String] = []
-    @Published private(set) var guideByChannel: [String: [IPTVProgramme]] = [:]
+    @Published private(set) var guideByChannel: [String: [IPTVProgramme]] = [:] {
+        didSet { lineupRevision &+= 1 }
+    }
     @Published private(set) var guideRevision = 0
     @Published private(set) var guideNow = Date()
     @Published private(set) var guideNextRefresh: Date?
@@ -127,6 +163,7 @@ import Combine
     /// Every change after "Open Live TV to" ran is saved as "Where I left off" (2.2.1 T7).
     @Published private(set) var selection: Selection? {
         didSet {
+            guard !isAdopting else { return }
             Self.rememberedSelections[profileID] = selection
             saveLastDestination(previous: oldValue)
         }
@@ -138,12 +175,16 @@ import Combine
     /// My Groups (filled in 2.2).
     @Published private(set) var groups: [Group] = []
     /// "Show locked" is on for this profile (`LiveTVGlassLockSession`).
-    @Published private(set) var showingLocked = false
+    @Published private(set) var showingLocked = false {
+        didSet { if showingLocked != oldValue { lineupRevision &+= 1 } }
+    }
     @Published private(set) var reminders: [LiveTVGlassReminder] = []
     @Published private(set) var isPinSet = false
     /// Guide-source overrides, channel key to EPG id (`LiveTVGlassGuideOverrideStore`), kept in memory so
     /// `programmes(for:)` reads no store and rows redraw on a change.
-    @Published private(set) var guideOverrides: [String: String] = [:]
+    @Published private(set) var guideOverrides: [String: String] = [:] {
+        didSet { if guideOverrides != oldValue { lineupRevision &+= 1 } }
+    }
     /// Per-provider refresh state (2.2 T6), keyed by source id: this profile's `LiveTVGlassReloader` runs.
     @Published private(set) var providerRefresh: [UUID: ProviderRefresh] = [:]
     /// This profile's film refreshes (2.5 T7, `LiveTVGlassFilmRefresher`), keyed by source id. Apart from
@@ -157,12 +198,23 @@ import Combine
     private var requestID = UUID()
     private var guideTask: Task<Void, Never>?
     private var guideRequestID: UUID?
+    /// `refreshChannelNames`' run (2.6 T7).
+    private var namesRun: (id: UUID, task: Task<Bool, Never>)?
+    private var rebuildSerial = 0
+    /// The providers in `preparedLineup`, in order, as they were saved when it was built.
+    private var lineupSources: [IPTVSource] = []
+    /// Lineups being built from payloads already in memory (no `loadTask`).
+    private var memoryRebuilds = 0
     private var categoryPreferencesBySource: [UUID: IPTVCategoryPreferences] = [:]
     /// Payload channel names keyed "\(sourceID.uuidString)|\(rawChannelID)", for search by original name.
     private var originalNamesByKey: [String: String] = [:]
     /// Stored My Groups, ordered (`LiveTVGlassGroupStore`).
-    private var glassGroups: [LiveTVGlassGroup] = []
-    private var lockedFolders: Set<LiveTVGlassLockedFolder> = []
+    private var glassGroups: [LiveTVGlassGroup] = [] {
+        didSet { if glassGroups != oldValue { lineupRevision &+= 1 } }
+    }
+    private var lockedFolders: Set<LiveTVGlassLockedFolder> = [] {
+        didSet { if lockedFolders != oldValue { lineupRevision &+= 1 } }
+    }
     private var lockSessionObserver: AnyCancellable?
     /// Reloads `reminders` when the store saves (this model, or the reminder pop-up's Dismiss/Watch; 2.2 T8).
     private var reminderStoreObserver: AnyCancellable?
@@ -184,6 +236,7 @@ import Combine
     init(profileID: String, loadedCache: IPTVLiveView.LoadedCache) {
         self.profileID = profileID
         self.loadedCache = loadedCache
+        if let previous = Self.current, previous.heldOnlyBySports { previous.retire() }
         Self.current = self
         showingLocked = LiveTVGlassLockSession.shared.isShowingLocked(profileID: profileID)
         lockSessionObserver = LiveTVGlassLockSession.shared.$unlockedProfileID.sink { [weak self] unlockedID in
@@ -210,7 +263,7 @@ import Combine
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if self.isActive { self.restoreSources() } else { self.reloadStoredData() }
+                    if self.isActive || self.isReadBySports { self.restoreSources() } else { self.reloadStoredData() }
                 }
             }
         settingsDataObserver = NotificationCenter.default.publisher(for: LiveTVGlassStores.settingsDataDidChange)
@@ -258,12 +311,18 @@ import Combine
     // MARK: - Lifecycle
 
     func setActive(_ active: Bool) {
+        if isReadBySports, !isActive {
+            guard active else { return }
+            // Before `isActive`: the end of `loading` would hand a waiting channel Sports' unfinished lineup.
+            cancelSportsWork()
+        }
         isActive = active
         if active {
             restoreSources()
         } else {
             startLastVisit = false
             cancelSourceAndGuideWork()
+            if isReadBySports { restoreSources() }
         }
     }
 
@@ -287,6 +346,249 @@ import Combine
     func reloadRecents() {
         recentChannelKeys = IPTVRecentChannelStore(defaults: ProfileSettings.store(for: profileID)).loadAll()
         recomputeChannels()
+    }
+
+    // MARK: - One lineup owner per profile (2.6 T7)
+
+    /// Live TV's model: the one Sports is reading, as a new one would look, else a new one.
+    static func forScreen(profileID: String, loadedCache: IPTVLiveView.LoadedCache) -> LiveTVGlassModel {
+        guard let model = current, model.profileID == profileID, model.loadedCache === loadedCache,
+              model.isReadBySports else {
+            return LiveTVGlassModel(profileID: profileID, loadedCache: loadedCache)
+        }
+        model.adoptForScreen()
+        return model
+    }
+
+    /// Sports' model: also one that a Live TV screen holds. Asked for anew on every visit, then `beginSportsReading()`:
+    /// one kept from an earlier visit may have been replaced.
+    static func forSports(profileID: String, loadedCache: IPTVLiveView.LoadedCache) -> LiveTVGlassModel {
+        if let model = current, model.profileID == profileID, model.loadedCache === loadedCache { return model }
+        let model = LiveTVGlassModel(profileID: profileID, loadedCache: loadedCache)
+        model.heldOnlyBySports = true
+        return model
+    }
+
+    func beginSportsReading() {
+        guard !isReadBySports, !isRetired else { return }
+        isReadBySports = true
+        wasReadBySports = true
+        if shownScreenID == nil {
+            heldOnlyBySports = true
+            // Its screen went before Sports came; SwiftUI had not let go of the model yet.
+            if isActive {
+                setActive(false)
+                return
+            }
+        }
+        if !isActive { restoreSources() }
+    }
+
+    func endSportsReading() {
+        guard isReadBySports else { return }
+        isReadBySports = false
+        if !isActive { cancelSportsWork() }
+    }
+
+    func screenAppeared(_ id: UUID) {
+        shownScreenID = id
+        heldOnlyBySports = false
+    }
+
+    /// A screen that leaves after its successor appeared changes nothing.
+    func screenDisappeared(_ id: UUID) {
+        guard shownScreenID == id else { return }
+        shownScreenID = nil
+        guard isReadBySports else { return }
+        heldOnlyBySports = true
+        setActive(false)
+    }
+
+    /// Sports' minute clock: the guide check `tick` makes for Live TV.
+    func refreshGuideForSportsIfDue(now: Date) {
+        guard isReadBySports else { return }
+        refreshGuideIfDue(now: now)
+    }
+
+    /// Whether Sports skipped Live TV's part of a rebuild for this profile; forgets it.
+    static func takeSkippedForSports(profileID: String) -> Bool {
+        skippedForSports.remove(profileID) != nil
+    }
+
+    /// Members of locked groups; none while locked ones are shown.
+    var hiddenLockedGroupKeys: Set<String> { showingLocked ? [] : lockedGroupKeys }
+
+    /// Enabled providers whose channels in the lineup belong to the provider as it is saved now.
+    var loadedSourceIDs: Set<UUID> {
+        Set(enabledSources.filter(lineupSources.contains).map(\.id))
+    }
+
+    /// A load is running and some enabled provider has no channels yet.
+    var isFirstLoadRunning: Bool {
+        guard loadTask != nil || memoryRebuilds > 0 else { return false }
+        return preparedLineup.baseChannels.isEmpty || enabledSources.contains { !lineupSources.contains($0) }
+    }
+
+    /// The lists here may stand for Live TV's (Settings, Home): with only Sports reading, once every enabled provider is in.
+    var answersForLiveTV: Bool {
+        guard !preparedLineup.baseChannels.isEmpty else { return false }
+        guard isOnlyForSports else { return true }
+        return isReadBySports && lineupSources == enabledSources
+    }
+
+    private var isOnlyForSports: Bool { !isActive && (isReadBySports || heldOnlyBySports) }
+
+    /// Work begun for Sports stores nothing once this is false.
+    private var sportsMayStore: Bool {
+        !isRetired && ProfileSettings.activeProfileID == profileID && LiveTVGlassSwitch.isOn(profileID: profileID)
+    }
+
+    private func skipsForSports(_ begunForSports: Bool) -> Bool { !isActive && (begunForSports || isOnlyForSports) }
+
+    /// True when a load begun for Sports may not store any more; it is stopped.
+    private func stopsForSports(_ begunForSports: Bool) -> Bool {
+        guard begunForSports, !sportsMayStore else { return false }
+        cancelSourceAndGuideWork()
+        return true
+    }
+
+    private func cancelSportsWork() {
+        namesRun?.task.cancel()
+        namesRun = nil
+        cancelSourceAndGuideWork()
+    }
+
+    /// The view state of a new model, without touching what `selection` stores.
+    private func adoptForScreen() {
+        heldOnlyBySports = false
+        isAdopting = true
+        if selection != nil { selection = nil }
+        isAdopting = false
+        if !channels.isEmpty { channels = [] }
+        if autoTuneChannelID != nil { autoTuneChannelID = nil }
+        if startLastPlay != nil { startLastPlay = nil }
+        startLastVisit = false
+        if errorMessage != nil { errorMessage = nil }
+        dismissedRefreshRunIDs = []
+        mirrorReloaderRuns(LiveTVGlassReloader.shared.runs)
+    }
+
+    /// Two models never work for one profile: this one stops listening and loading.
+    private func retire() {
+        isRetired = true
+        isReadBySports = false
+        cancelSportsWork()
+        lockSessionObserver = nil
+        reminderStoreObserver = nil
+        sourcesObserver = nil
+        settingsDataObserver = nil
+        displayOptionsObserver = nil
+        reloaderRunsObserver = nil
+        reloaderResultObserver = nil
+        filmRunsObserver = nil
+        favoritesObserver = nil
+    }
+
+    /// On Live TV's visit, for a lineup that is not rebuilt: what `rebuildLineupFromLoadedSources` left out for Sports.
+    private func finishSkippedForSports() {
+        guard isActive, Self.takeSkippedForSports(profileID: profileID) else { return }
+        reconcileFavoriteOrder(with: preparedLineup)
+        publishHomeLiveSnapshot()
+    }
+
+    /// Fetches again the channel names older than `age`, without the guide. True when at least one provider was renewed.
+    /// One run at a time; a cancelled caller stops waiting, the run goes on. Does nothing while Live TV is shown.
+    func refreshChannelNames(olderThan age: TimeInterval) async -> Bool {
+        if let namesRun { return await Self.outcome(of: namesRun.task) }
+        guard isReadBySports, !isActive, sportsMayStore else { return false }
+        let now = Date()
+        let due = enabledSources.compactMap { source -> IPTVLoadedSourcePayload? in
+            guard let payload = loadedSourcesByID[source.id], payload.source == source,
+                  now.timeIntervalSince(payload.loadedAt) > age,
+                  !loadingSourceIDs.contains(source.id),
+                  !LiveTVGlassReloader.shared.isRunning(profileID: profileID, sourceID: source.id),
+                  !LiveTVGlassProviderLock.shared.isHeld(.init(profileID: profileID, sourceID: source.id)) else { return nil }
+            if let failed = Self.failedFetches[source.id], failed.source == source,
+               now.timeIntervalSince(failed.at) < Self.failurePause { return nil }
+            return payload
+        }
+        guard !due.isEmpty else { return false }
+        let id = UUID()
+        let task = Task { @MainActor in
+            let renewed = await self.renewNames(of: due)
+            if self.namesRun?.id == id { self.namesRun = nil }
+            return renewed
+        }
+        namesRun = (id, task)
+        return await Self.outcome(of: task)
+    }
+
+    private static func outcome(of task: Task<Bool, Never>) async -> Bool {
+        let (stream, continuation) = AsyncStream<Bool>.makeStream()
+        Task {
+            continuation.yield(await task.value)
+            continuation.finish()
+        }
+        for await renewed in stream { return renewed }
+        return false
+    }
+
+    private func renewNames(of due: [IPTVLoadedSourcePayload]) async -> Bool {
+        let fetch = Self.fetchPayload
+        var fetched: [(old: IPTVLoadedSourcePayload, new: IPTVLoadedSourcePayload)] = []
+        await withTaskGroup(of: (IPTVLoadedSourcePayload, Result<IPTVLoadedSourcePayload, Error>).self) { group in
+            var waiting = due.makeIterator()
+            func enqueueNext() {
+                guard let old = waiting.next() else { return }
+                group.addTask {
+                    do {
+                        guard let url = URL(string: old.source.playlistURL) else { throw IPTVSourceStoreError.invalidSource }
+                        return (old, .success(try await fetch(old.source, url)))
+                    } catch {
+                        return (old, .failure(error))
+                    }
+                }
+            }
+            for _ in 0..<4 { enqueueNext() }
+            while let (old, result) = await group.next() {
+                switch result {
+                case .success(let new): fetched.append((old, new))
+                case .failure(let error): if !Task.isCancelled { Self.noteFailedFetch(of: old.source, error) }
+                }
+                enqueueNext()
+            }
+        }
+        guard !Task.isCancelled, sportsMayStore else { return false }
+        var renewed = false
+        // Not a provider removed, turned off or changed meanwhile, nor one that another load has renewed.
+        for (old, new) in fetched
+        where enabledSources.contains(old.source) && loadedSourcesByID[old.source.id]?.loadedAt == old.loadedAt {
+            ingestReloadedPayload(new)
+            persistLineupToDisk(new)
+            LiveTVGlassRefreshStore(profileID: profileID)?.recordPlaylist(sourceID: new.source.id, at: new.loadedAt)
+            Self.failedFetches[new.source.id] = nil
+            renewed = true
+        }
+        guard renewed else { return false }
+        errorMessage = nil
+        await rebuildLineupFromLoadedSources(preserveSelection: true)
+        return true
+    }
+
+    private static func noteFailedFetch(of source: IPTVSource, _ error: Error) {
+        guard !(error is CancellationError) else { return }
+        failedFetches[source.id] = (source, Date())
+    }
+
+    /// At the end of a load for Sports: providers added or changed while it ran, each version once.
+    private func loadChangedSourcesForSports(attempted: [IPTVSource]) -> Bool {
+        guard isReadBySports, !isActive else { return false }
+        let changed = enabledSources.filter { loadedSourcesByID[$0.id]?.source != $0 && !attempted.contains($0) }
+        guard !changed.isEmpty else { return false }
+        loadEnabledSources(
+            changed, showLoadingSpinner: preparedLineup.baseChannels.isEmpty, attempted: attempted, isSportsFollowUp: true
+        )
+        return true
     }
 
     // MARK: - Selection and derived state
@@ -447,7 +749,9 @@ import Combine
         recomputeGroups()
         // A folder whose provider is still loading keeps the selection; it clears once the provider is
         // disabled or loaded without that folder, or the folder is locked and hidden.
-        if case .folder(let sourceID, let folderID)? = selection,
+        // With only Sports reading, Live TV's place is not judged.
+        let keepsSelection = isOnlyForSports
+        if !keepsSelection, case .folder(let sourceID, let folderID)? = selection,
            loadedSourcesByID[sourceID] != nil || !sources.contains(where: { $0.id == sourceID && $0.isEnabled })
             || (!showingLocked && isFolderLocked(sourceID: sourceID, folderID: folderID)),
            !providerSections.contains(where: { section in
@@ -455,7 +759,7 @@ import Combine
            }) {
             selection = nil
         }
-        if case .group(let id)? = selection, !groups.contains(where: { $0.id == id }) {
+        if !keepsSelection, case .group(let id)? = selection, !groups.contains(where: { $0.id == id }) {
             selection = nil
         }
         recomputeChannels()
@@ -981,7 +1285,7 @@ import Combine
         store.save(favorites)
         store.saveOrder(order)
         NotificationCenter.default.post(name: favoritesDidChange, object: profileID)
-        let modelPublishes = current.map { $0.profileID == profileID && !$0.preparedLineup.baseChannels.isEmpty } ?? false
+        let modelPublishes = current.map { $0.profileID == profileID && $0.answersForLiveTV } ?? false
         if !modelPublishes {
             IPTVHomeLiveSnapshotStore.shared.refreshFromDiskCache(profileID: profileID)
         }
@@ -996,7 +1300,7 @@ import Combine
         if selection == .favorites {
             recomputeChannels()
         }
-        if !preparedLineup.baseChannels.isEmpty { publishHomeLiveSnapshot() }
+        if answersForLiveTV { publishHomeLiveSnapshot() }
     }
 
     // As IPTVLiveView.swift:1728 setChannelHidden.
@@ -1327,12 +1631,14 @@ import Combine
     /// As `loadGuides(replaceAll: false)`'s success tail with no failed feed: the source's guide prefix is
     /// replaced, the others kept.
     private func replaceSourceGuide(sourceID: UUID, programmes: [IPTVProgramme]) async {
+        let begunForSports = isOnlyForSports
         let prefix = IPTVPreparedLineup.guidePrefix(for: sourceID)
         let retainedBase = guideByChannel.filter { key, _ in !key.hasPrefix(prefix) }
         let finishedAt = Date()
         let updatedGuide = retainedBase.isEmpty
             ? await groupedGuide(programmes)
             : await mergedGuide(programmes, retaining: retainedBase, at: finishedAt)
+        if begunForSports, !sportsMayStore { return }
         guideNow = finishedAt
         guideByChannel = updatedGuide
         guideRevision &+= 1
@@ -1341,7 +1647,15 @@ import Combine
         guideNextRefresh = IPTVGuideRefreshPolicy.nextRefresh(after: allProgrammes, loadedAt: finishedAt)
         guideUnavailable = false
         storeGuideCache()
-        publishHomeLiveSnapshot()
+        publishHomeAfterGuide(begunForSports: begunForSports)
+    }
+
+    private func publishHomeAfterGuide(begunForSports: Bool) {
+        if skipsForSports(begunForSports) {
+            Self.skippedForSports.insert(profileID)
+        } else {
+            publishHomeLiveSnapshot()
+        }
     }
 
     // MARK: - Home snapshot and auto-tune
@@ -1385,12 +1699,12 @@ import Combine
         loadGlassStores()
         recomputeLists()
         // A model that never loaded a lineup would publish an empty Home Live TV row.
-        if !preparedLineup.baseChannels.isEmpty { publishHomeLiveSnapshot() }
+        if answersForLiveTV { publishHomeLiveSnapshot() }
     }
 
     // Copied from IPTVLiveView.swift:3762
     private func restoreSources() {
-        guard isActive else { return }
+        guard isActive || (isReadBySports && sportsMayStore) else { return }
         do {
             sources = try sourceStore.load(profileID: profileID)
             sourcesLoaded = true
@@ -1471,18 +1785,24 @@ import Combine
                 if !appliedReload, preparedLineup.baseChannels.isEmpty, let cachedLineup = cached?.preparedLineup {
                     preparedLineup = cachedLineup
                     favoriteKeys = cachedLineup.favoriteKeys
+                    lineupSources = enabled
+                    finishSkippedForSports()
                     recomputeDerived()
                     refreshGuideIfDue(now: now)
                     consumePendingAutoTuneIfNeeded()
                     applyOpenToIfNeeded()
-                } else if appliedReload || Set(loadedSourcesByID.keys) != enabledIDs || preparedLineup.baseChannels.isEmpty {
+                } else if appliedReload || Set(loadedSourcesByID.keys) != enabledIDs || preparedLineup.baseChannels.isEmpty
+                            || (wasReadBySports && lineupSources != enabled) {
+                    memoryRebuilds += 1
                     Task { @MainActor in
                         await rebuildLineupFromLoadedSources(preserveSelection: true)
+                        memoryRebuilds -= 1
                         refreshGuideIfDue(now: Date())
                         applyOpenToIfNeeded()
                     }
                 } else {
                     if loadedCache.entry == nil { storeLoadedCache() }
+                    finishSkippedForSports()
                     recomputeDerived()
                     refreshGuideIfDue(now: now)
                     consumePendingAutoTuneIfNeeded()
@@ -1513,6 +1833,7 @@ import Combine
         requestID = token
         loadingSourceIDs = Set(missingSources.map(\.id))
         let currentProfileID = profileID
+        let begunForSports = isOnlyForSports
         let shouldShowBlockingSpinner = preparedLineup.baseChannels.isEmpty
         if shouldShowBlockingSpinner {
             loading = true
@@ -1555,6 +1876,7 @@ import Combine
             }.value
 
             guard !Task.isCancelled, requestID == token else { return }
+            if stopsForSports(begunForSports) { return }
             let (restoredPayloads, staleSources, uncachedSources, restoredProgrammes, restoredGuideSourceCount) = diskResult
 
             if !restoredPayloads.isEmpty {
@@ -1587,6 +1909,7 @@ import Combine
                 }
                 await rebuildLineupFromLoadedSources(preserveSelection: true)
                 guard !Task.isCancelled, requestID == token else { return }
+                if stopsForSports(begunForSports) { return }
                 loading = false
                 // Every enabled provider restored from disk: "Open Live TV to" need not wait for the refresh.
                 if enabledSources.allSatisfy({ loadedSourcesByID[$0.id] != nil }) { applyOpenToIfNeeded() }
@@ -1599,6 +1922,7 @@ import Combine
                     loadTask = nil
                     loadingSourceIDs = []
                 }
+                if begunForSports, loadChangedSourcesForSports(attempted: missingSources) { return }
                 refreshGuideIfDue(now: Date())
                 return
             }
@@ -1606,7 +1930,7 @@ import Combine
             // If we already have channels from memory or disk cache, refresh
             // stale/missing sources silently in the background without blanking the UI.
             let showSpinner = preparedLineup.baseChannels.isEmpty && existingPayloads.isEmpty
-            loadEnabledSources(sourcesToFetch, showLoadingSpinner: showSpinner)
+            loadEnabledSources(sourcesToFetch, showLoadingSpinner: showSpinner, attempted: missingSources)
         }
     }
 
@@ -1702,6 +2026,9 @@ import Combine
 
     // Copied from IPTVLiveView.swift:4246
     private func rebuildLineupFromLoadedSources(preserveSelection: Bool) async {
+        let begunForSports = isOnlyForSports
+        rebuildSerial &+= 1
+        let serial = rebuildSerial
         let liveBadge = L10n.string("iptv_live_badge", fallback: "Live")
         let miscCategory = L10n.string("iptv_category_misc", fallback: "Other")
         // The view's @AppStorage("iptv.groupDuplicateChannels") reads .standard.
@@ -1716,6 +2043,7 @@ import Combine
                 addonChannels: payload.addonChannels
             )
         }
+        let builtSources = orderedInputs.map(\.source)
         let lineup = await Task.detached(priority: .userInitiated) {
             IPTVPreparedLineup.build(
                 sources: orderedInputs,
@@ -1726,23 +2054,44 @@ import Combine
             )
         }.value
 
+        // Begun for Sports: nothing for a profile or switch that is gone, nor over a newer build.
+        if begunForSports, serial != rebuildSerial || !sportsMayStore { return }
         preparedLineup = lineup
+        lineupSources = builtSources
         favoriteKeys = lineup.favoriteKeys
-        let favoriteStore = IPTVFavoritesStore(defaults: ProfileSettings.store(for: profileID))
-        favoriteOrder = favoriteStore.reconciledOrder(favoriteOrder, playlistOrder: lineup.orderedFavoriteKeys, favorites: favorites)
-        favoriteStore.saveOrder(favoriteOrder)
+        let skipsLiveTVPart = skipsForSports(begunForSports)
+        if !skipsLiveTVPart { reconcileFavoriteOrder(with: lineup) }
 
         // The view's channel selection and inline preview have no counterpart here;
         // `selection` is kept unless its provider or folder is gone (recomputeDerived).
         recomputeDerived()
         storeLoadedCache()
-        publishHomeLiveSnapshot()
+        if skipsLiveTVPart {
+            Self.skippedForSports.insert(profileID)
+        } else {
+            Self.skippedForSports.remove(profileID)
+            publishHomeLiveSnapshot()
+        }
         consumePendingAutoTuneIfNeeded()
     }
 
+    private func reconcileFavoriteOrder(with lineup: IPTVPreparedLineup) {
+        let favoriteStore = IPTVFavoritesStore(defaults: ProfileSettings.store(for: profileID))
+        favoriteOrder = favoriteStore.reconciledOrder(favoriteOrder, playlistOrder: lineup.orderedFavoriteKeys, favorites: favorites)
+        favoriteStore.saveOrder(favoriteOrder)
+    }
+
     // Copied from IPTVLiveView.swift:4382
-    private func loadEnabledSources(_ targets: [IPTVSource], showLoadingSpinner: Bool = true) {
+    /// `attempted` and `isSportsFollowUp` (2.6 T7): `loadChangedSourcesForSports`.
+    private func loadEnabledSources(
+        _ targets: [IPTVSource],
+        showLoadingSpinner: Bool = true,
+        attempted: [IPTVSource] = [],
+        isSportsFollowUp: Bool = false
+    ) {
         guard !targets.isEmpty else { return }
+        let begunForSports = isOnlyForSports
+        let fetch = Self.fetchPayload
         loadTask?.cancel()
         let token = UUID()
         requestID = token
@@ -1767,7 +2116,7 @@ import Combine
                             guard let url = URL(string: source.playlistURL) else {
                                 throw IPTVSourceStoreError.invalidSource
                             }
-                            let payload = try await LiveTVGlassReloader.fetchSourcePayload(for: source, url: url)
+                            let payload = try await fetch(source, url)
                             return (source, .success(payload))
                         } catch {
                             return (source, .failure(error))
@@ -1784,6 +2133,8 @@ import Combine
                     loadingSourceIDs.remove(completedSource.id)
                     switch result {
                     case .success(let payload):
+                        // Begun for Sports: not for a provider removed, turned off or changed meanwhile.
+                        if begunForSports, !sportsMayStore || !enabledSources.contains(payload.source) { break }
                         loadedPayloads.append(payload)
                         if !Task.isCancelled && requestID == token {
                             loadedSourcesByID[payload.source.id] = payload
@@ -1806,6 +2157,7 @@ import Combine
                         if !(error is CancellationError), firstError == nil {
                             firstError = error
                         }
+                        if !Task.isCancelled { Self.noteFailedFetch(of: completedSource, error) }
                     }
                     if nextIndex < targets.count {
                         enqueue(nextIndex)
@@ -1825,8 +2177,11 @@ import Combine
 
             await rebuildLineupFromLoadedSources(preserveSelection: true)
             guard !Task.isCancelled, requestID == token else { return }
+            if stopsForSports(begunForSports) { return }
+            if begunForSports, loadChangedSourcesForSports(attempted: attempted + targets) { return }
 
-            let guideTargets = loadedPayloads.filter(\.hasGuideSource)
+            // A follow-up also loads the guides its first load left to it.
+            let guideTargets = isSportsFollowUp ? activeGuidePayloads : loadedPayloads.filter(\.hasGuideSource)
             if !guideTargets.isEmpty {
                 loadGuides(for: guideTargets, replaceAll: guideByChannel.isEmpty)
             } else {
@@ -1863,7 +2218,7 @@ import Combine
         let payloads = activeGuidePayloads
         let hasMatchableChannels = preparedLineup.hasGuideIDs || payloads.contains { $0.source.epgNameMatchingEnabled }
         // A provider reload of this profile also loads a guide: the scheduled load waits, the tick retries.
-        guard isActive, !loading,
+        guard isActive || (isReadBySports && sportsMayStore), !loading,
               !LiveTVGlassReloader.shared.isRunning(profileID: profileID),
               !payloads.isEmpty,
               hasMatchableChannels,
@@ -1893,6 +2248,8 @@ import Combine
         let previousGuideByChannel = guideByChannel
         let token = UUID()
         let guideLoader = self.guideLoader
+        let fetchGuide = Self.fetchGuide
+        let begunForSports = isOnlyForSports
         guideRequestID = token
         guideTask?.cancel()
         let targetSourceIDs = Set(validPayloads.map(\.source.id))
@@ -1901,6 +2258,7 @@ import Combine
             @MainActor func stillCurrent() -> Bool {
                 !Task.isCancelled && self.guideRequestID == token
                     && ProfileSettings.activeProfileID == self.profileID
+                    && (!begunForSports || self.sportsMayStore)
             }
 
             var accumulatedScopedProgrammes: [IPTVProgramme] = []
@@ -1916,11 +2274,7 @@ import Combine
                     let sourceID = payload.source.id
                     group.addTask {
                         do {
-                            let batch = try await LiveTVGlassReloader.loadGuide(
-                                for: payload,
-                                window: window,
-                                guideLoader: guideLoader
-                            ) { scoped in
+                            let batch = try await fetchGuide(payload, window, guideLoader) { scoped in
                                 guard stillCurrent() else { return }
                                 let merged = await self.mergedGuide(scoped, retaining: self.guideByChannel, at: Date())
                                 guard stillCurrent() else { return }
@@ -1950,7 +2304,7 @@ import Combine
                         totalFailedFeeds += batch.failedFeedCount
                         accumulatedScopedProgrammes.append(contentsOf: batch.programmes)
                         if let payload = validPayloads.first(where: { $0.source.id == sourceID }),
-                           !batch.programmes.isEmpty {
+                           !batch.programmes.isEmpty, !begunForSports || stillCurrent() {
                             LiveTVGlassRefreshStore(profileID: profileID)?.recordGuide(sourceID: sourceID, at: Date())
                             let currentProfileID = profileID
                             let source = payload.source
@@ -2019,7 +2373,7 @@ import Combine
                 guideUnavailable = guideByChannel.isEmpty
             }
             storeGuideCache()
-            publishHomeLiveSnapshot()
+            publishHomeAfterGuide(begunForSports: begunForSports)
             guideTask = nil
         }
         return guideTask

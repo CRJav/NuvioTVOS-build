@@ -8,6 +8,8 @@ struct IPTVProgramme: Equatable, Codable, Sendable {
     let title: String
     let start: Date
     let end: Date
+    /// Only from a parse that keeps subtitles; absent in guides stored before 2.6.
+    var subtitle: String? = nil
 }
 
 enum IPTVXMLTVError: Error, Equatable { case invalidDocument, tooLarge }
@@ -17,6 +19,7 @@ enum IPTVXMLTVError: Error, Equatable { case invalidDocument, tooLarge }
 enum IPTVXMLTV {
     static let maximumXMLBytes = 128 * 1024 * 1024
     static let maximumProgrammes = 150_000
+    static let maximumSubtitleLength = 200
     private static let epgShareChannelIDRegex = try! NSRegularExpression(
         pattern: #"^(.+)\.[^.]+\.\(([A-Z]{2}),[^()]+\)\.([a-z]{2})$"#
     )
@@ -27,7 +30,8 @@ enum IPTVXMLTV {
         window: Range<Date>,
         allowEPGShareAliases: Bool = false,
         channelNamesByID: [String: [String]] = [:],
-        timeOffsetSeconds: TimeInterval = 0
+        timeOffsetSeconds: TimeInterval = 0,
+        keepsSubtitles: Bool = false
     ) throws -> [IPTVProgramme] {
         guard data.count <= maximumXMLBytes else { throw IPTVXMLTVError.tooLarge }
         let parser = XMLParser(data: data)
@@ -37,7 +41,8 @@ enum IPTVXMLTV {
             window: window,
             allowEPGShareAliases: allowEPGShareAliases,
             channelNamesByID: channelNamesByID,
-            timeOffsetSeconds: timeOffsetSeconds
+            timeOffsetSeconds: timeOffsetSeconds,
+            keepsSubtitles: keepsSubtitles
         )
     }
 
@@ -48,7 +53,8 @@ enum IPTVXMLTV {
         window: Range<Date>,
         allowEPGShareAliases: Bool = false,
         channelNamesByID: [String: [String]] = [:],
-        timeOffsetSeconds: TimeInterval = 0
+        timeOffsetSeconds: TimeInterval = 0,
+        keepsSubtitles: Bool = false
     ) throws -> [IPTVProgramme] {
         guard byteCount <= maximumXMLBytes else { throw IPTVXMLTVError.tooLarge }
         guard let stream = InputStream(url: fileURL) else { throw IPTVXMLTVError.invalidDocument }
@@ -59,7 +65,8 @@ enum IPTVXMLTV {
             window: window,
             allowEPGShareAliases: allowEPGShareAliases,
             channelNamesByID: channelNamesByID,
-            timeOffsetSeconds: timeOffsetSeconds
+            timeOffsetSeconds: timeOffsetSeconds,
+            keepsSubtitles: keepsSubtitles
         )
     }
 
@@ -69,7 +76,8 @@ enum IPTVXMLTV {
         window: Range<Date>,
         allowEPGShareAliases: Bool,
         channelNamesByID: [String: [String]],
-        timeOffsetSeconds: TimeInterval
+        timeOffsetSeconds: TimeInterval,
+        keepsSubtitles: Bool
     ) throws -> [IPTVProgramme] {
         let aliases = allowEPGShareAliases ? channelAliases(for: channelIDs) : [:]
         let reader = Reader(
@@ -77,7 +85,8 @@ enum IPTVXMLTV {
             aliases: aliases,
             channelNamesByID: channelNamesByID,
             timeOffsetSeconds: timeOffsetSeconds,
-            window: window
+            window: window,
+            keepsSubtitles: keepsSubtitles
         )
         parser.delegate = reader
         parser.shouldResolveExternalEntities = false
@@ -116,6 +125,7 @@ enum IPTVXMLTV {
         let channelNamesByID: [String: [String]]
         let timeOffsetSeconds: TimeInterval
         let window: Range<Date>
+        let keepsSubtitles: Bool
         var programmes: [IPTVProgramme] = []
         var nameMatchedTargets: [String: [String]] = [:]
         var sawRoot = false
@@ -127,6 +137,8 @@ enum IPTVXMLTV {
         var readingDisplayName = false
         var title = ""
         var readingTitle = false
+        var subtitle = ""
+        var readingSubtitle = false
         let formatter: DateFormatter = {
             let result = DateFormatter()
             result.locale = Locale(identifier: "en_US_POSIX")
@@ -141,13 +153,15 @@ enum IPTVXMLTV {
             aliases: [String: String],
             channelNamesByID: [String: [String]],
             timeOffsetSeconds: TimeInterval,
-            window: Range<Date>
+            window: Range<Date>,
+            keepsSubtitles: Bool
         ) {
             self.channelIDs = channelIDs
             self.aliases = aliases
             self.channelNamesByID = channelNamesByID
             self.timeOffsetSeconds = timeOffsetSeconds
             self.window = window
+            self.keepsSubtitles = keepsSubtitles
         }
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
@@ -165,6 +179,7 @@ enum IPTVXMLTV {
             } else if elementName == "programme", depth == 2 {
                 current = nil
                 title = ""
+                subtitle = ""
                 guard let rawID = attributes["channel"] else { return }
                 let targets = matchedChannelIDs(rawID)
                 guard !targets.isEmpty,
@@ -176,11 +191,17 @@ enum IPTVXMLTV {
                 current = (targets, start, end)
             } else if elementName == "title", depth == 3, current != nil, title.isEmpty {
                 readingTitle = true
+            } else if keepsSubtitles, elementName == "sub-title", depth == 3, current != nil, subtitle.isEmpty {
+                readingSubtitle = true
             }
         }
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
             if readingTitle { title.append(string) }
+            if readingSubtitle {
+                // The text mostly comes in one piece: taking it as it is saves a copy.
+                if subtitle.isEmpty { subtitle = string } else { subtitle.append(string) }
+            }
             if readingDisplayName { displayName.append(string) }
         }
 
@@ -203,16 +224,30 @@ enum IPTVXMLTV {
                 readingDisplayName = false
             }
             if elementName == "title", depth == 3 { readingTitle = false }
+            if readingSubtitle, elementName == "sub-title", depth == 3 {
+                readingSubtitle = false
+                // A blank one leaves room for the next.
+                // Text that starts and ends in printable ASCII has nothing to trim, and the trim costs more than reading it.
+                let printable = UInt8(0x21)...UInt8(0x7E)
+                if let first = subtitle.utf8.first, let last = subtitle.utf8.last,
+                   !printable.contains(first) || !printable.contains(last) {
+                    subtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
             if elementName == "programme", depth == 2, let entry = current {
                 let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
+                    // Counting bytes first spares nearly every subtitle the walk over its characters.
+                    let limit = IPTVXMLTV.maximumSubtitleLength
+                    let keptSubtitle = subtitle.isEmpty || subtitle == trimmed
+                        ? nil : subtitle.utf8.count <= limit ? subtitle : String(subtitle.prefix(limit))
                     for targetChannelID in entry.channels {
                         guard programmes.count < IPTVXMLTV.maximumProgrammes else {
                             exceededLimit = true
                             parser.abortParsing()
                             return
                         }
-                        programmes.append(IPTVProgramme(channelID: targetChannelID, title: trimmed, start: entry.start, end: entry.end))
+                        programmes.append(IPTVProgramme(channelID: targetChannelID, title: trimmed, start: entry.start, end: entry.end, subtitle: keptSubtitle))
                     }
                 }
                 current = nil

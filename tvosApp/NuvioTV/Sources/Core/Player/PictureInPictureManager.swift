@@ -398,7 +398,10 @@ final class PictureInPictureManager: NSObject, ObservableObject {
         activeContext = nil
         clearController()
         LiveTVGlassRecordingAuthRenewal.discardParked() // 2.4 T22 (R4-2); no-op unless a recording's renewal is parked
-        if activeCoordinator !== retainedCoordinator { retainedCoordinator?.stopAll() }
+        if activeCoordinator !== retainedCoordinator {
+            retainedCoordinator?.stopAll()
+            SportsStreamStops.shared.note() // 2.6 T9
+        }
     }
 }
 

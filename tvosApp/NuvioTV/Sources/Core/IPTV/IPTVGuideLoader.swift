@@ -49,7 +49,8 @@ struct IPTVGuideLoader {
         window: Range<Date>,
         userAgent: String? = nil,
         channelNamesByID: [String: [String]] = [:],
-        timeOffsetSeconds: TimeInterval = 0
+        timeOffsetSeconds: TimeInterval = 0,
+        keepsSubtitles: Bool = false
     ) async throws -> [IPTVProgramme] {
         try Task.checkCancellation()
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -79,7 +80,8 @@ struct IPTVGuideLoader {
                         window: window,
                         allowEPGShareAliases: allowEPGShareAliases,
                         channelNamesByID: channelNamesByID,
-                        timeOffsetSeconds: timeOffsetSeconds
+                        timeOffsetSeconds: timeOffsetSeconds,
+                        keepsSubtitles: keepsSubtitles
                     )
                 }
             } else {
@@ -92,7 +94,8 @@ struct IPTVGuideLoader {
                         window: window,
                         allowEPGShareAliases: allowEPGShareAliases,
                         channelNamesByID: channelNamesByID,
-                        timeOffsetSeconds: timeOffsetSeconds
+                        timeOffsetSeconds: timeOffsetSeconds,
+                        keepsSubtitles: keepsSubtitles
                     )
                 case .file(let file):
                     parsed = try withExtendedLifetime(file) {
@@ -103,7 +106,8 @@ struct IPTVGuideLoader {
                             window: window,
                             allowEPGShareAliases: allowEPGShareAliases,
                             channelNamesByID: channelNamesByID,
-                            timeOffsetSeconds: timeOffsetSeconds
+                            timeOffsetSeconds: timeOffsetSeconds,
+                            keepsSubtitles: keepsSubtitles
                         )
                     }
                 }
@@ -127,6 +131,7 @@ struct IPTVGuideLoader {
         userAgent: String? = nil,
         channelNamesByID: [String: [String]] = [:],
         timeOffsetSeconds: TimeInterval = 0,
+        keepsSubtitles: Bool = false,
         onUpdate: @escaping @MainActor @Sendable ([IPTVProgramme]) async -> Void
     ) async throws -> IPTVGuideBatch {
         guard !urls.isEmpty else { return IPTVGuideBatch(programmes: [], failedFeedCount: 0) }
@@ -149,7 +154,8 @@ struct IPTVGuideLoader {
                             window: window,
                             userAgent: userAgent,
                             channelNamesByID: channelNamesByID,
-                            timeOffsetSeconds: timeOffsetSeconds
+                            timeOffsetSeconds: timeOffsetSeconds,
+                            keepsSubtitles: keepsSubtitles
                         ))
                     } catch is CancellationError {
                         throw CancellationError()

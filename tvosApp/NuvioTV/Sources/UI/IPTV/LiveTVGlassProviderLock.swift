@@ -54,6 +54,8 @@ import Foundation
         next.continuation.resume()
     }
 
+    func isHeld(_ key: Key) -> Bool { held.contains(key) }
+
     private func stopWaiting(_ id: UUID, for key: Key) {
         guard var waiting = waiters[key], let index = waiting.firstIndex(where: { $0.id == id }) else { return }
         let waiter = waiting.remove(at: index)

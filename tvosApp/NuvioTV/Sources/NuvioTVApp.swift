@@ -437,8 +437,29 @@ private enum DetailsReturnDestination {
     case main
 }
 
+/// The tab Back from a Live TV player shows.
+enum LiveTVPlayerReturnTab {
+    static func tab(
+        selected: TVTab,
+        liveTVGlassOn: Bool,
+        isFromSports: Bool,
+        startLastTab: TVTab?,
+        liveTVEnabled: Bool
+    ) -> TVTab {
+        if liveTVGlassOn {
+            // 2.6 T9: a channel opened from Sports returns to Sports.
+            if isFromSports, selected == .sports { return .sports }
+            // 2.2.1 T7: Back from "Start on the last channel"'s player returns to the tab shown before.
+            if let startLastTab { return startLastTab }
+            // 2.2 T10: a channel played from Home's Live TV row returns to Home.
+            if selected == .home { return .home }
+        }
+        return liveTVEnabled ? .liveTV : .home
+    }
+}
+
 enum TVTab: Hashable, Identifiable, CaseIterable {
-    case profile, home, party, search, discover, library, downloads, calendar, settings, liveTV, surprise
+    case profile, home, party, search, discover, library, downloads, calendar, settings, liveTV, sports, surprise
     /// Streaming Home (1.2 T5): Home's rows filtered by type; only in `streamingTabs`, never in `allCases`.
     case shows, movies
     case collection(CollectionHomeID)
@@ -451,6 +472,7 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         tabs.append(.library)
         if isDownloadsShown { tabs.append(.downloads) }
         if ProfileSettings.current.bool(forKey: SettingsKey.nativeIPTVEnabled) { tabs.append(.liveTV) }
+        if isSportsShown { tabs.append(.sports) }
         if isCalendarEnabled { tabs.append(.calendar) }
         if ProfileSettings.current.bool(forKey: SettingsKey.showSurpriseMeTab) { tabs.append(.surprise) }
         tabs.append(.settings)
@@ -472,6 +494,15 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         ProfileSettings.current.object(forKey: SettingsKey.showDownloadsTab) as? Bool ?? false
     }
 
+    /// With Live TV and its "Nuvio Home Live TV" switch on, whether or not there is a provider (2.6 T8).
+    static var isSportsShown: Bool {
+        let defaults = ProfileSettings.current
+        return SportsTabRule.isShown(
+            showsLiveTV: defaults.bool(forKey: SettingsKey.nativeIPTVEnabled),
+            glassLiveTV: LiveTVGlassSwitch.isOn(in: defaults)
+        )
+    }
+
     /// Settings → Appearance → Sidebar → Watch Party (on unless turned off).
     static var isWatchPartyEnabled: Bool {
         WatchPartyConfiguration.isEnabled
@@ -490,6 +521,7 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         case .settings: return "Settings"
         case .party: return "Watch Party"
         case .liveTV: return "Live TV"
+        case .sports: return "Sports"
         case .surprise: return "Surprise Me"
         case .shows: return "shows"
         case .movies: return "movies"
@@ -508,6 +540,7 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         case .settings: return L10n.string("nav_settings", fallback: "Settings")
         case .party: return L10n.string("nav_watch_party", fallback: "Watch Party")
         case .liveTV: return L10n.string("nav_live_tv", fallback: "Live TV")
+        case .sports: return L10n.string("nav_sports", fallback: "Sports")
         case .surprise: return L10n.string("nav_surprise_me", fallback: "Surprise Me")
         case .shows: return L10n.string("trakt_stat_shows", fallback: "Shows")
         case .movies: return L10n.string("nav_movies", fallback: "Movies")
@@ -526,6 +559,7 @@ enum TVTab: Hashable, Identifiable, CaseIterable {
         case .settings: return "gearshape"
         case .party: return "person.2.fill"
         case .liveTV: return "tv"
+        case .sports: return "sportscourt"
         case .surprise: return "dice"
         case .shows: return "play.tv"
         case .movies: return "film"
@@ -1919,7 +1953,7 @@ struct ContentView: View {
         case .surprise: return .surprise
         case .shows: return .shows
         case .movies: return .movies
-        case .discover, .downloads: return .other // the release's tabs; no word of their own in the state line
+        case .discover, .downloads, .sports: return .other // no word of their own in the state line
         case .collection: return .collection
         }
     }
@@ -4577,6 +4611,8 @@ struct ContentView: View {
                 .transition(.leavingScreen)
                 .onDisappear {
                     detailsDidDisappearGeneration &+= 1
+                    // 2.6 T9: a turn later, so the player's own clean-up has run.
+                    DispatchQueue.main.async { SportsStreamStops.shared.playerHasLeft() }
                     // 2.2.1 T23: a reminder's channel waiting for this player (nil, no-op, with Live TV glass off).
                     if let channelID = liveTVReminderTuneAfterPlayer {
                         DispatchQueue.main.async { releaseLiveTVReminderTuneAfterPlayer(channelID) }
@@ -6092,6 +6128,9 @@ struct ContentView: View {
         subtitle: String,
         protectsBackHandoff: Bool = false
     ) {
+        if activeScreen.isPlayer { SportsStreamStops.shared.playerIsLeaving() } // 2.6 T9
+        // 2.6 T9: read now, the player's clean-up ends the session.
+        let isFromSports = LiveTVGlassPlayerSession.shared.isFromSports
         let isTrailer = subtitle == PlaybackMarkers.trailerSubtitle
         let isActionPlaybackSession = playbackIsActionPlaybackSession
         if protectsBackHandoff {
@@ -6145,17 +6184,16 @@ struct ContentView: View {
                 activeScreen = .cloudLibrary
             case .liveTV:
                 detailsLibraryWatchedContext = nil
-                // 2.2 T10: with the Live TV switch on, a channel played from Home's Live TV row returns to Home.
-                let liveTVGlassOn = LiveTVGlassSwitch.isOn(in: ProfileSettings.current)
-                let staysOnHome = liveTVGlassOn && selectedTab == .home
-                // 2.2.1 T7: Back from "Start on the last channel"'s player returns to the tab shown before.
                 // Review 1 finding 5: always taken (a stale tab never outlives this Back), used only with the switch on.
                 let startLastReturnTab = LiveTVGlassStartLast.shared.takePlayerReturnTab()
-                if liveTVGlassOn, let startLastTab = startLastReturnTab {
-                    selectedTab = startLastTab
-                } else if !staysOnHome {
-                    selectedTab = ProfileSettings.current.bool(forKey: SettingsKey.nativeIPTVEnabled) ? .liveTV : .home
-                }
+                let returnTab = LiveTVPlayerReturnTab.tab(
+                    selected: selectedTab,
+                    liveTVGlassOn: LiveTVGlassSwitch.isOn(in: ProfileSettings.current),
+                    isFromSports: isFromSports,
+                    startLastTab: startLastReturnTab,
+                    liveTVEnabled: ProfileSettings.current.bool(forKey: SettingsKey.nativeIPTVEnabled)
+                )
+                if returnTab != selectedTab { selectedTab = returnTab }
                 activeScreen = .main
             case .downloads:
                 detailsLibraryWatchedContext = nil
@@ -7569,6 +7607,8 @@ private struct TVMainTabView: View {
     @StateObject private var profileTabAvatar = ProfileTabAvatarRenderer()
     @State private var showingReauthSheet = false
     @State private var liveTVLoadedCache = IPTVLiveView.LoadedCache()
+    /// The Sports tab's models by profile; empty while the tab is not shown (2.6 T8).
+    @State private var sports = SportsModels()
     /// Android `hasLiveTvProvider` (MainActivity.kt:1255): the profile has a saved source; read only with
     /// "Nuvio Home Live TV" on (`refreshLiveTVHasProvider`), so `false` and unread with the switch off (2.1 T9).
     @State private var liveTVHasProvider = false
@@ -7623,11 +7663,19 @@ private struct TVMainTabView: View {
     /// Live TV after Home in the sidebar builders (switch on); off: after Library, as before (`docs/live-tv-switch.md`).
     /// Android hides Live TV until a provider is saved (`LiveTvTabOrder.kt:35-38`; D40).
     private var liveTVAfterHome: Bool { nativeIPTVEnabled && liveTVGlassEnabled && liveTVHasProvider }
+    /// Sports, directly after Live TV's place after Home; also while Live TV is hidden for want of a provider (2.6 T8).
+    private var showsSportsTab: Bool {
+        SportsTabRule.isShown(showsLiveTV: nativeIPTVEnabled, glassLiveTV: liveTVGlassEnabled)
+    }
 
     /// Re-reads the provider gate: on appear, a profile change, a switch toggle and `.iptvSourcesDidChange`.
     private func refreshLiveTVHasProvider() {
         guard liveTVGlassEnabled, let id = profileID, !id.isEmpty else {
             if liveTVHasProvider { liveTVHasProvider = false }
+            // 2.6 T7: the classic view must not take a lineup whose favourites order only Sports has seen.
+            if !liveTVGlassEnabled, LiveTVGlassModel.takeSkippedForSports(profileID: profileID ?? "") {
+                liveTVLoadedCache.clear()
+            }
             return
         }
         let hasProvider = !((try? IPTVSourceStore().load(profileID: id)) ?? []).isEmpty
@@ -7699,6 +7747,11 @@ private struct TVMainTabView: View {
         }
         .onChange(of: nativeIPTVEnabled) { _, enabled in
             if !enabled, selectedTab == .liveTV { selectedTab = .home }
+        }
+        .onChange(of: showsSportsTab) { _, isShown in
+            guard !isShown else { return }
+            if selectedTab == .sports { selectedTab = .home }
+            sports.keepOnly(nil)
         }
         // 2.4 T67 (review 12, 2): Down or Select on the Live TV tab may enter it by press, with or without a hold.
         .onChange(
@@ -7936,6 +7989,22 @@ private struct TVMainTabView: View {
             isCovered: isFullScreenOverlayPresented,
             detailsClosedGeneration: detailsDidDisappearGeneration,
             onOpenDetails: { meta in onNavigateToDetails(meta.id, meta.type) }
+        )
+            .id(activeProfile?.id ?? "none")
+    }
+
+    /// Made only while `showsSportsTab`. The model outlives the screen, which a tab change can rebuild.
+    private var sportsTabContent: some View {
+        let id = activeProfile?.id ?? ""
+        return SportsScreen(
+            profileID: id,
+            model: sports.model(for: id) { SportsScreenModel(profileID: id, loadedCache: liveTVLoadedCache) },
+            isSelected: selectedTab == .sports,
+            isCovered: isFullScreenOverlayPresented,
+            sidebarShell: !useTopNavigation && !useNuvioRail,
+            isStillSelected: { selectedTab == .sports },
+            onPlayLiveChannel: onPlayLiveChannel,
+            onOpenLiveTV: { selectedTab = .liveTV }
         )
             .id(activeProfile?.id ?? "none")
     }
@@ -8195,6 +8264,11 @@ private struct TVMainTabView: View {
                     .tabItem { liveTVTabLabel }
                     .tag(TVTab.liveTV)
             }
+            if showsSportsTab {
+                sportsTabContent
+                    .tabItem { Label(TVTab.sports.title, systemImage: TVTab.sports.symbol) }
+                    .tag(TVTab.sports)
+            }
             if WatchPartyConfiguration.isEnabled && showWatchPartyTab {
                 partyTabContent
                     .tabItem { Label(TVTab.party.title, systemImage: TVTab.party.symbol) }
@@ -8260,7 +8334,7 @@ private struct TVMainTabView: View {
         }
     }
 
-    /// Streaming Home top bar: Search (icon only), Home, Shows, Movies, My List, Live TV, Settings (icon only),
+    /// Streaming Home top bar: Search (icon only), Home, Shows, Movies, My List, Live TV, Sports and Settings (icon only),
     /// folders and collections; Watch Party and Downloads last, each only while it is the selected tab. Tags as in `standardTabs`.
     private var streamingTabs: some View {
         TabView(selection: activeTabBinding) {
@@ -8289,6 +8363,19 @@ private struct TVMainTabView: View {
                 liveTVTabContent
                     .tabItem { liveTVTabLabel }
                     .tag(TVTab.liveTV)
+            }
+            if showsSportsTab {
+                sportsTabContent
+                    .tabItem {
+                        if SportsTabRule.showsTitleInStreamingBar {
+                            Label(TVTab.sports.title, systemImage: TVTab.sports.symbol)
+                        } else {
+                            Label(TVTab.sports.title, systemImage: TVTab.sports.symbol)
+                                .labelStyle(.iconOnly)
+                                .accessibilityLabel(TVTab.sports.title)
+                        }
+                    }
+                    .tag(TVTab.sports)
             }
             settingsTabContent
                 .tabItem {
@@ -8371,6 +8458,11 @@ private struct TVMainTabView: View {
         if liveTVAfterHome {
             Tab(TVTab.liveTV.title, systemImage: TVTab.liveTV.symbol, value: TVTab.liveTV) {
                 liveTVTabContent
+            }
+        }
+        if showsSportsTab {
+            Tab(TVTab.sports.title, systemImage: TVTab.sports.symbol, value: TVTab.sports) {
+                sportsTabContent
             }
         }
         if WatchPartyConfiguration.isEnabled && showWatchPartyTab {
@@ -8477,6 +8569,7 @@ private struct TVMainTabView: View {
     private var nuvioRailTabs: [TVTab] {
         var tabs: [TVTab] = [.home]
         if liveTVAfterHome { tabs.append(.liveTV) }
+        if showsSportsTab { tabs.append(.sports) }
         if WatchPartyConfiguration.isEnabled && showWatchPartyTab { tabs.append(.party) }
         tabs.append(.search)
         if showDiscoverTab { tabs.append(.discover) }
@@ -8572,6 +8665,7 @@ private struct TVMainTabView: View {
         case .library: libraryTabContent
         case .downloads: downloadsTabContent
         case .liveTV: liveTVTabContent
+        case .sports: sportsTabContent
         case .calendar: calendarTabContent
         case .surprise: surpriseMeTabContent
         case .settings: settingsTabContent
@@ -8616,6 +8710,7 @@ private struct TVMainTabView: View {
             // Streaming Home: the bar is configured again at each tab change, as before the 2.4.1 merge.
             + (tabSettings.streamingHomeActive ? "|streaming|\(selectedTab.rawValue)" : "")
             + (liveTVGlassEnabled ? "|liveTVAfterHome|\(liveTVHasProvider)" : "") // 2.1 T9: switch off adds nothing
+            + (showsSportsTab ? "|sports" : "")
     }
 
     private var tabs: some View {
@@ -8675,6 +8770,7 @@ private struct TVMainTabView: View {
         }
         .onChange(of: activeProfile?.id) { _, newProfileID in
             if observedTabSettings?.profileID != newProfileID { observedTabSettings = nil }
+            sports.keepOnly(newProfileID) // before the cache is cleared: it ends the reading of the old profile's lineup
             liveTVLoadedCache.clear()
             refreshCollectionDestinations()
         }

@@ -279,6 +279,9 @@ private enum LiveTVGlassProbeAttempt {
     /// Android STREAM_PROBE_CEILING_MS 8000.
     static let ceilingNanoseconds: UInt64 = 8_000_000_000
 
+    /// 2.6 T9: the guide's probe, so an open from Sports can stop it.
+    private(set) static weak var current: LiveTVGlassProbe?
+
     private let profileID: String
     private let store: LiveTVGlassStreamQualityStore?
     private var task: Task<Void, Never>?
@@ -290,6 +293,7 @@ private enum LiveTVGlassProbeAttempt {
         self.profileID = profileID
         store = LiveTVGlassStreamQualityStore(profileID: profileID)
         samples = store?.load() ?? [:]
+        Self.current = self
     }
 
     static func key(for channel: IPTVBaseChannel) -> String {
@@ -526,6 +530,7 @@ private enum LiveTVGlassProbeAttempt {
         task = nil
         gate = nil
         engine?.stop(resetDisplayCriteria: false)
+        if engine != nil { SportsStreamStops.shared.note() } // 2.6 T9
         engine = nil
         running = false
         endMessage = message

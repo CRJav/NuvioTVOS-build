@@ -480,6 +480,9 @@ class PlayerViewModel: ObservableObject {
     private var liveTVGlassErrorRetryCount = 0
     private var liveTVGlassErrorRetryTask: Task<Void, Never>?
     private var liveTVGlassErrorHandledGeneration: UInt64?
+    /// 2.6 T9: the running question to the game for another channel, and the load that gave up. Nil without a game.
+    private var liveTVGlassGameRun: (token: UUID, load: UInt64)?
+    private var liveTVGlassGameTask: Task<Void, Never>?
     /// 2.4 T29 (F4): the refusal retry chain (`LiveTVGlassRefusalRetry`): tries so far, and the uptime of the chain's
     /// first (non-retry) open with the glass stop seen then (the retries' own stops do not move it).
     private var liveTVGlassRefusalTries = 0
@@ -6543,6 +6546,10 @@ class PlayerViewModel: ObservableObject {
         if isLiveTVGlassPlayer, !didHandBackLivePreview, !didHandOffToMultiview {
             LiveTVGlassStreamSettle.noteStop(reason: "player-close", url: liveTVGlassActiveURL)
         }
+        // 2.6 T9: a film, a replay or a recording is not on the guide's clock; an open from Sports waits for it too.
+        if !isLiveTVGlassPlayer, !didHandBackLivePreview, !didHandOffToMultiview {
+            SportsStreamStops.shared.note()
+        }
         if didHandBackLivePreview {
             // The running AetherEngine has been handed back to IPTVLiveView's inline preview.
             // Release all non-Aether coordinator/PiP resources without stopping that engine.
@@ -6627,7 +6634,9 @@ class PlayerViewModel: ObservableObject {
     }
 
     private func resolveLivePreviewReturnChannelID(preservingPictureInPicture: Bool) -> String? {
-        Self.livePreviewReturnChannelID(
+        // 2.6 T9: Back goes to Sports, where no preview would take the stream.
+        if isLiveTVGlassPlayer, LiveTVGlassPlayerSession.shared.isFromSports { return nil }
+        return Self.livePreviewReturnChannelID(
             preservingPictureInPicture: preservingPictureInPicture,
             isLiveStream: isLiveStream,
             isPictureInPictureActive: PictureInPictureManager.shared.isPictureInPictureActive,
@@ -10679,7 +10688,7 @@ class PlayerViewModel: ObservableObject {
                 channelList: context.channelList
             )
             // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(picked)
+            LiveTVGlassPlayerSession.shared.moveOn(to: picked)
             self.liveTVGlass = picked
             await opening.value // 2.3 T20: the change token spans the settle and the open
         }
@@ -11022,19 +11031,181 @@ class PlayerViewModel: ObservableObject {
     /// The stall watch's give-up, after its reopens are used.
     @MainActor
     private func liveTVGlassStallGaveUp(cause: LiveTVGlassGiveUpCause) {
+        guard liveTVGlassGiveUpStep != .wait else { return } // 2.6 T9
         // 2.3 T8: backup stream first (Android STALL); the give-up screen is what runs when there is none.
         let showGaveUp: @MainActor () -> Void = { [weak self] in self?.showLiveTVGlassGaveUpError(cause: cause) }
-        if startLiveTVGlassBackup(.stall, onNoBackup: showGaveUp) { return }
-        showLiveTVGlassGaveUpError(cause: cause)
+        let giveUp: @MainActor () -> Void = { [weak self] in self?.openNextChannelOfGame(otherwise: showGaveUp) }
+        if startLiveTVGlassBackup(.stall, onNoBackup: giveUp) { return }
+        giveUp()
     }
 
     /// The stream-end handler's give-up, after its reconnects are used.
     @MainActor
     private func liveTVGlassStreamEndGaveUp() {
+        guard liveTVGlassGiveUpStep != .wait else { return } // 2.6 T9
         // 2.3 T8: backup stream first (STALL); the stream-ended screen is what runs when there is none.
         let showEnded: @MainActor () -> Void = { [weak self] in self?.showLiveTVGlassStreamEndedError() }
-        if startLiveTVGlassBackup(.stall, onNoBackup: showEnded) { return }
-        showLiveTVGlassStreamEndedError()
+        let giveUp: @MainActor () -> Void = { [weak self] in self?.openNextChannelOfGame(otherwise: showEnded) }
+        if startLiveTVGlassBackup(.stall, onNoBackup: giveUp) { return }
+        giveUp()
+    }
+
+    // MARK: - Another channel for the game Sports opened (2.6 T9)
+
+    /// Nil for every open that is not from Sports, and in a player left in Picture in Picture once another player holds the
+    /// session.
+    private var liveTVGlassGame: (any SportsPlayerQuestion)? {
+        let session = LiveTVGlassPlayerSession.shared
+        guard let liveTVGlass, session.current?.token == liveTVGlass.token else { return nil }
+        return session.game
+    }
+
+    private var liveTVGlassGiveUpStep: LiveTVGlassGiveUpStep {
+        // A cancelled question (a zap, LIVE, Sources) no longer decides anything.
+        let isAsking = liveTVGlassGameTask.map { !$0.isCancelled } ?? false
+        return LiveTVGlassGiveUpStep.of(
+            hasGame: liveTVGlassGame != nil,
+            askedLoad: isAsking ? liveTVGlassGameRun?.load : nil,
+            load: sessionCoordinator.loadGeneration
+        )
+    }
+
+    /// Where the player would show its error: with a game, its next channel opens instead. It runs as the change task
+    /// (`liveZapTask`), so a zap, Sources, LIVE, the release for the background and shutdown end it, and it holds the change
+    /// token until the new stream is open. `isInUse`: the provider has no free stream.
+    @MainActor
+    private func openNextChannelOfGame(isInUse: Bool = false, otherwise showError: @escaping @MainActor () -> Void) {
+        switch liveTVGlassGiveUpStep {
+        case .showError:
+            showError()
+            return
+        case .wait:
+            return
+        case .askGame:
+            break
+        }
+        guard let game = liveTVGlassGame, let context = liveTVGlass else { return }
+        // The copy on screen may be a backup of another provider than the channel's.
+        let failedProviderID = liveTVGlassBackupShowing.map {
+            LiveTVGlassBackupPool.candidate(channel: $0.channel, backupIndex: $0.backupIndex).providerID
+        } ?? context.providerID.uuidString
+        print("[LiveTVGlass] live give-up asks for another channel of the game inUse=\(isInUse)")
+        PlaybackDiagnosticLogStore.shared.append(source: "LiveTVGlass", message: "live give-up asks for another channel of the game inUse=\(isInUse)")
+        dropLiveTVGlassBackupRun()
+        liveZapTask?.cancel()
+        let changeToken = beginLiveTVGlassChange()
+        let runToken = UUID()
+        liveTVGlassGameRun = (token: runToken, load: sessionCoordinator.loadGeneration)
+        let searching = L10n.string("sports_trying_another_channel", fallback: "Trying another channel…")
+        liveTVGlassBannerTask?.cancel()
+        liveTVGlassBannerName = searching
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.endLiveTVGlassChange(changeToken)
+                    if self.liveTVGlassGameRun?.token == runToken {
+                        self.liveTVGlassGameRun = nil
+                        self.liveTVGlassGameTask = nil
+                    }
+                }
+            }
+            let step = await game.next(afterFailureAt: failedProviderID, isInUse: isInUse)
+            guard let self else { return }
+            guard self.mayOpenForGame(game) else {
+                self.clearLiveTVGlassGameBanner(searching, run: runToken)
+                return
+            }
+            switch step {
+            case .open(let next):
+                next.willOpen()
+                await self.openLiveTVGlassGameChannel(next).value
+                guard self.mayOpenForGame(game) else {
+                    self.clearLiveTVGlassGameBanner(searching, run: runToken)
+                    return
+                }
+                self.liveTVGlassBannerTask?.cancel()
+                self.liveTVGlassBannerTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.liveTVGlassBannerName = nil
+                }
+            case .ended(let finalScore):
+                self.showLiveTVGlassGameEnded(finalScore: finalScore)
+            case .giveUp:
+                self.clearLiveTVGlassGameBanner(searching, run: runToken)
+                showError()
+            }
+        }
+        liveTVGlassGameTask = task
+        liveZapTask = task
+    }
+
+    /// After a wait inside the question's task: the viewer, the app and the session are still where it was asked.
+    @MainActor
+    private func mayOpenForGame(_ game: any SportsPlayerQuestion) -> Bool {
+        !Task.isCancelled && !didShutdown && liveTVGlassGame === game
+            && aetherController?.liveReleasedForBackground != true
+            && UIApplication.shared.applicationState == .active
+    }
+
+    /// A newer question shows the same words: they are its own then.
+    @MainActor
+    private func clearLiveTVGlassGameBanner(_ text: String, run: UUID) {
+        guard liveTVGlassBannerName == text, liveTVGlassGameRun?.token == run else { return }
+        liveTVGlassBannerTask?.cancel()
+        liveTVGlassBannerName = nil
+    }
+
+    /// Opens the game's next channel as a Sources pick does; for the stall watch it is a new channel with the one 15 s open
+    /// wait of a zap, so a channel that stays silent gives up too.
+    @MainActor
+    private func openLiveTVGlassGameChannel(_ next: SportsPlayerChannel) -> Task<Void, Never> {
+        let stream = next.stream
+        liveTVGlassOpenRequestGeneration = sessionCoordinator.loadGeneration
+        let opening = reopenLiveTVGlassStream(stream, site: "player-sports")
+        let copy = LiveTVGlassBackupPool.candidate(channel: stream.channel, backupIndex: stream.backupIndex)
+        let context = LiveTVGlassPlayerContext(
+            channelID: stream.channel.id,
+            channelName: next.name,
+            logoURL: stream.channel.logoURL,
+            providerID: UUID(uuidString: copy.providerID) ?? stream.channel.sourceID,
+            providerName: copy.providerName,
+            channel: stream.channel,
+            programmes: stream.programmes,
+            channelList: []
+        )
+        // The session follows, so the player's stop (`end(token:)`) still ends it.
+        LiveTVGlassPlayerSession.shared.moveOn(to: context, keepsGame: true)
+        liveTVGlass = context
+        liveTVGlassZapOpenKey = PlayerViewModel.liveTVGlassWatchKey(context)
+        return opening
+    }
+
+    /// The game is over: the engine stops under the screen, as under the give-up's.
+    @MainActor
+    private func showLiveTVGlassGameEnded(finalScore: String?) {
+        liveTVGlassBannerTask?.cancel()
+        liveTVGlassBannerName = nil
+        if activeEngineKind == .aether {
+            if aetherController?.engine.state != .idle {
+                LiveTVGlassStreamSettle.noteStop(reason: "player-game-ended", url: liveTVGlassActiveURL)
+            }
+            aetherController?.engine.stop(resetDisplayCriteria: false)
+        }
+        presentLiveTVGlassErrorScreen(.gameEnded(finalScore: finalScore))
+    }
+
+    /// The timer and a copy it is still resolving: the game chooses what opens next. The copy is no longer the pending one,
+    /// else the same stream chosen by the game would count as a backup and keep the tried set.
+    @MainActor
+    private func dropLiveTVGlassBackupRun() {
+        liveTVGlassBackupTimerTask?.cancel()
+        liveTVGlassBackupTimerTask = nil
+        liveTVGlassBackupTask?.cancel()
+        liveTVGlassBackupTask = nil
+        liveTVGlassBackupRun = nil
+        liveTVGlassBackupNoBackup = nil
+        liveTVGlassBackup.backupFailedToStart(generation: liveTVGlassBackup.generation)
     }
 
     /// Android `showLiveGaveUpError`: the headline and the cause line; the engine stops under it, so its sound stops
@@ -12183,7 +12354,13 @@ class PlayerViewModel: ObservableObject {
     /// when Android has none).
     @MainActor
     private func runLiveTVGlassOpenError(_ reason: String, generation: UInt64) {
+        guard liveTVGlassGiveUpStep != .wait else { return } // 2.6 T9
         let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
+        // 2.6 T9: no free stream there: no copy by the clock, the game chooses the next channel after the retries below.
+        if liveTVGlassGame != nil, LiveTVGlassLiveErrorWords.isConnectionOrUserStreamLimit(info) {
+            liveTVGlassBackupTimerTask?.cancel()
+            liveTVGlassBackupTimerTask = nil
+        }
         let showing = liveTVGlassBackupShowing.map {
             LiveTVGlassBackupPool.candidate(channel: $0.channel, backupIndex: $0.backupIndex)
         }
@@ -12204,7 +12381,8 @@ class PlayerViewModel: ObservableObject {
             let showNoPicture: @MainActor () -> Void = { [weak self] in
                 self?.showLiveTVGlassOpenErrorScreen(.noPicture(text))
             }
-            if !startLiveTVGlassBackup(.fatal, onNoBackup: showNoPicture) { showNoPicture() }
+            let giveUp: @MainActor () -> Void = { [weak self] in self?.openNextChannelOfGame(otherwise: showNoPicture) }
+            if !startLiveTVGlassBackup(.fatal, onNoBackup: giveUp) { giveUp() }
             return
         }
         let screen: LiveTVGlassErrorScreenState
@@ -12277,7 +12455,7 @@ class PlayerViewModel: ObservableObject {
         }
         // Retrying won't free a connection: the message now, no retries and no backup (Android liveConnectionLimitHit).
         if LiveTVGlassLiveErrorWords.isConnectionOrUserStreamLimit(info) {
-            showError()
+            openNextChannelOfGame(isInUse: true, otherwise: showError)
             return
         }
         if liveTVGlassErrorRetryCount < 2 {
@@ -12312,7 +12490,8 @@ class PlayerViewModel: ObservableObject {
             }
             return
         }
-        if !startLiveTVGlassBackup(.retriesExhausted, onNoBackup: showError) { showError() }
+        let giveUp: @MainActor () -> Void = { [weak self] in self?.openNextChannelOfGame(otherwise: showError) }
+        if !startLiveTVGlassBackup(.retriesExhausted, onNoBackup: giveUp) { giveUp() }
     }
 
     /// 2.4 T29 (F4): an open went out; a non-retry open starts a new refusal chain (tries 0, anchored now).
@@ -12413,7 +12592,8 @@ class PlayerViewModel: ObservableObject {
                     generation: generation,
                     current: current,
                     candidates: pool.candidates,
-                    excluded: pool.excluded,
+                    // 2.6 T9: read each time, a provider can close meanwhile.
+                    excluded: pool.excludedKeys(closedProviderIDs: self.liveTVGlassGame?.closedProviderIDs ?? []),
                     followOwns: false
                 )
                 switch decision {
@@ -12439,6 +12619,10 @@ class PlayerViewModel: ObservableObject {
                         continue
                     }
                     guard generation == self.liveTVGlassBackup.generation, !self.didShutdown else { return }
+                    if self.liveTVGlassGame?.closedProviderIDs.contains(candidate.providerID) == true { // 2.6 T9
+                        self.liveTVGlassBackup.backupFailedToStart(generation: generation)
+                        continue
+                    }
                     // 2.3 T18 (R2-1): a backup never opens from the background or after the release.
                     guard self.aetherController?.liveReleasedForBackground != true,
                           UIApplication.shared.applicationState == .active else { return }
@@ -12521,7 +12705,7 @@ class PlayerViewModel: ObservableObject {
                 channelIndex: resolved.channel.id == context.channelID ? context.channelIndex : nil
             )
             // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(backupContext)
+            LiveTVGlassPlayerSession.shared.moveOn(to: backupContext, keepsGame: true)
             liveTVGlass = backupContext
         }
         return opening
@@ -12652,7 +12836,7 @@ class PlayerViewModel: ObservableObject {
                 channelIndex: index
             )
             // The session follows, so the player's stop (`end(token:)`) still ends it.
-            LiveTVGlassPlayerSession.shared.begin(zapped)
+            LiveTVGlassPlayerSession.shared.moveOn(to: zapped)
             self.liveTVGlass = zapped
             // 2.3 T7: Android `liveZapOpenKey`: the stall watch arms this channel's one 15 s open wait.
             self.liveTVGlassZapOpenKey = PlayerViewModel.liveTVGlassWatchKey(zapped)

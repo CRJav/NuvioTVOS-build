@@ -628,6 +628,21 @@ enum LiveTVGlassErrorScreenPolicy {
     static func stopsPlayer(_ screen: Screen) -> Bool { screen == .gaveUp }
 }
 
+/// 2.6 T9: what the player does where it would show its error, after its own retries and copies.
+enum LiveTVGlassGiveUpStep: Equatable {
+    case showError
+    /// Opened by Sports for a game: ask it for another channel first.
+    case askGame
+    /// This load already asked; the answer decides.
+    case wait
+
+    /// `askedLoad`: the load a question is running for.
+    static func of(hasGame: Bool, askedLoad: UInt64?, load: UInt64) -> LiveTVGlassGiveUpStep {
+        guard hasGame else { return .showError }
+        return askedLoad == load ? .wait : .askGame
+    }
+}
+
 /// 2.3 T10, Android `P/LiveBackgroundPolicy.kt:7-31`: Home on a live channel releases the stream for the background,
 /// and the way back opens exactly one stream.
 enum LiveTVGlassBackgroundPolicy {
@@ -671,6 +686,24 @@ struct LiveTVGlassErrorScreenState: Equatable {
             ),
             message: "",
             offline: false
+        ))
+    }
+
+    /// 2.6 T9: the game Sports opened the channel for is over. `.gaveUp`'s rules: the engine stops under it, Retry reopens.
+    static func gameEnded(finalScore: String?) -> LiveTVGlassErrorScreenState {
+        let message = finalScore.map {
+            L10n.format("sports_player_game_ended", fallback: "This game has ended (%1$s)", $0)
+        } ?? L10n.string("sports_player_game_ended_no_score", fallback: "This game has ended")
+        // Its own badge: nothing went wrong with the stream.
+        return LiveTVGlassErrorScreenState(screen: .gaveUp, diagnostic: PlaybackErrorDiagnostic(
+            origin: .playerEngine,
+            badgeText: "GAME ENDED",
+            badgeIconName: "flag.checkered",
+            title: L10n.string("sports_player_game_ended_title", fallback: "Game ended"),
+            message: message,
+            suggestedAction: "",
+            technicalDetails: nil,
+            host: nil
         ))
     }
 

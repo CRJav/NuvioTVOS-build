@@ -1,0 +1,539 @@
+{
+ "team": {
+  "id": "26",
+  "abbreviation": "SEA",
+  "displayName": "Seattle Seahawks"
+ },
+ "season": {
+  "year": 2026,
+  "type": 2,
+  "name": "Regular Season",
+  "displayName": "2026",
+  "half": 1
+ },
+ "events": [
+  {
+   "id": "401872943",
+   "date": "2026-09-20T20:25Z",
+   "name": "Seattle Seahawks at Arizona Cardinals",
+   "shortName": "SEA @ ARI",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "seasonType": {
+    "id": "2",
+    "type": 2,
+    "name": "Regular Season",
+    "abbreviation": "reg"
+   },
+   "week": {
+    "number": 2,
+    "text": "Week 2"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401872943",
+     "date": "2026-09-20T20:25Z",
+     "attendance": 63191,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "Fox"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "22",
+       "homeAway": "home",
+       "winner": false,
+       "score": {
+        "value": 7.0,
+        "displayValue": "7"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "1-1"
+        },
+        {
+         "type": "home",
+         "displayValue": "0-1"
+        }
+       ],
+       "team": {
+        "id": "22",
+        "location": "Arizona",
+        "abbreviation": "ARI",
+        "displayName": "Arizona Cardinals",
+        "shortDisplayName": "Cardinals",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/ari.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/ari.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "26",
+       "homeAway": "away",
+       "winner": true,
+       "score": {
+        "value": 31.0,
+        "displayValue": "31"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "2-0"
+        },
+        {
+         "type": "home",
+         "displayValue": "1-0"
+        }
+       ],
+       "team": {
+        "id": "26",
+        "location": "Seattle",
+        "abbreviation": "SEA",
+        "displayName": "Seattle Seahawks",
+        "shortDisplayName": "Seahawks",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/sea.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/sea.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401873108",
+   "date": "2026-12-08T01:15Z",
+   "name": "Dallas Cowboys at Seattle Seahawks",
+   "shortName": "DAL @ SEA",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "seasonType": {
+    "id": "2",
+    "type": 2,
+    "name": "Regular Season",
+    "abbreviation": "reg"
+   },
+   "week": {
+    "number": 13,
+    "text": "Week 13"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401873108",
+     "date": "2026-12-08T01:15Z",
+     "attendance": 68680,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 4,
+      "type": {
+       "id": "3",
+       "name": "STATUS_FINAL",
+       "state": "post",
+       "completed": true,
+       "detail": "Final",
+       "shortDetail": "Final"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "ESPN"
+       }
+      },
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "ABC"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "26",
+       "homeAway": "home",
+       "winner": true,
+       "score": {
+        "value": 36.0,
+        "displayValue": "36"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "7-5"
+        },
+        {
+         "type": "home",
+         "displayValue": "5-2"
+        }
+       ],
+       "team": {
+        "id": "26",
+        "location": "Seattle",
+        "abbreviation": "SEA",
+        "displayName": "Seattle Seahawks",
+        "shortDisplayName": "Seahawks",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/sea.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/sea.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "6",
+       "homeAway": "away",
+       "winner": false,
+       "score": {
+        "value": 10.0,
+        "displayValue": "10"
+       },
+       "curatedRank": {
+        "current": 99
+       },
+       "record": [
+        {
+         "type": "total",
+         "displayValue": "5-8"
+        },
+        {
+         "type": "home",
+         "displayValue": "2-5"
+        }
+       ],
+       "team": {
+        "id": "6",
+        "location": "Dallas",
+        "abbreviation": "DAL",
+        "displayName": "Dallas Cowboys",
+        "shortDisplayName": "Cowboys",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/dal.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/dal.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401873167",
+   "date": "2027-01-03T18:00Z",
+   "name": "Seattle Seahawks at Carolina Panthers",
+   "shortName": "SEA @ CAR",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "seasonType": {
+    "id": "2",
+    "type": 2,
+    "name": "Regular Season",
+    "abbreviation": "reg"
+   },
+   "week": {
+    "number": 17,
+    "text": "Week 17"
+   },
+   "timeValid": true,
+   "competitions": [
+    {
+     "id": "401873167",
+     "date": "2027-01-03T18:00Z",
+     "attendance": 0,
+     "timeValid": true,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 0,
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "detail": "Sun, January 3rd at 1:00 PM EST",
+       "shortDetail": "1/3 - 1:00 PM EST"
+      }
+     },
+     "broadcasts": [
+      {
+       "market": {
+        "id": "1",
+        "type": "National"
+       },
+       "media": {
+        "shortName": "CBS"
+       }
+      }
+     ],
+     "competitors": [
+      {
+       "id": "29",
+       "homeAway": "home",
+       "curatedRank": {
+        "current": 99
+       },
+       "team": {
+        "id": "29",
+        "location": "Carolina",
+        "abbreviation": "CAR",
+        "displayName": "Carolina Panthers",
+        "shortDisplayName": "Panthers",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/car.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/car.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "26",
+       "homeAway": "away",
+       "curatedRank": {
+        "current": 99
+       },
+       "team": {
+        "id": "26",
+        "location": "Seattle",
+        "abbreviation": "SEA",
+        "displayName": "Seattle Seahawks",
+        "shortDisplayName": "Seahawks",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/sea.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/sea.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "401873185",
+   "date": "2027-01-10T05:00Z",
+   "name": "Seattle Seahawks at Los Angeles Rams",
+   "shortName": "SEA @ LAR",
+   "season": {
+    "year": 2026,
+    "displayName": "2026"
+   },
+   "seasonType": {
+    "id": "2",
+    "type": 2,
+    "name": "Regular Season",
+    "abbreviation": "reg"
+   },
+   "week": {
+    "number": 18,
+    "text": "Week 18"
+   },
+   "timeValid": false,
+   "competitions": [
+    {
+     "id": "401873185",
+     "date": "2027-01-10T05:00Z",
+     "attendance": 0,
+     "timeValid": false,
+     "neutralSite": false,
+     "status": {
+      "clock": 0.0,
+      "displayClock": "0:00",
+      "period": 0,
+      "type": {
+       "id": "1",
+       "name": "STATUS_SCHEDULED",
+       "state": "pre",
+       "completed": false,
+       "detail": "1/10 - TBD",
+       "shortDetail": "TBD"
+      }
+     },
+     "broadcasts": [],
+     "competitors": [
+      {
+       "id": "14",
+       "homeAway": "home",
+       "curatedRank": {
+        "current": 99
+       },
+       "team": {
+        "id": "14",
+        "location": "Los Angeles",
+        "abbreviation": "LAR",
+        "displayName": "Los Angeles Rams",
+        "shortDisplayName": "Rams",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/lar.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/lar.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      },
+      {
+       "id": "26",
+       "homeAway": "away",
+       "curatedRank": {
+        "current": 99
+       },
+       "team": {
+        "id": "26",
+        "location": "Seattle",
+        "abbreviation": "SEA",
+        "displayName": "Seattle Seahawks",
+        "shortDisplayName": "Seahawks",
+        "logos": [
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500/sea.png",
+          "rel": [
+           "full",
+           "default"
+          ]
+         },
+         {
+          "href": "https://a.espncdn.com/i/teamlogos/nfl/500-dark/sea.png",
+          "rel": [
+           "full",
+           "dark"
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

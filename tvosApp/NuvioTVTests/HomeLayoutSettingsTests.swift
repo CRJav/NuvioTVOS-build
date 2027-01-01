@@ -3098,6 +3098,34 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertEqual(TVTab.discover.symbol, "safari")
     }
 
+    func testTVTabSportsFollowsLiveTVOnlyWithBothSwitches() {
+        let defaults = ProfileSettings.current
+        let keys = [SettingsKey.nativeIPTVEnabled, LiveTVGlassSwitch.storageKey]
+        let originals = keys.map { defaults.object(forKey: $0) }
+        defer {
+            for (key, original) in zip(keys, originals) {
+                if let original {
+                    defaults.set(original, forKey: key)
+                } else {
+                    defaults.removeObject(forKey: key)
+                }
+            }
+        }
+
+        for showsLiveTV in [false, true] {
+            for glassLiveTV in [false, true] {
+                defaults.set(showsLiveTV, forKey: SettingsKey.nativeIPTVEnabled)
+                defaults.set(glassLiveTV, forKey: LiveTVGlassSwitch.storageKey)
+                let cases = TVTab.allCases
+                XCTAssertEqual(cases.contains(.liveTV), showsLiveTV)
+                XCTAssertEqual(cases.contains(.sports), showsLiveTV && glassLiveTV)
+                if let liveTV = cases.firstIndex(of: .liveTV), let sports = cases.firstIndex(of: .sports) {
+                    XCTAssertEqual(sports, liveTV + 1)
+                }
+            }
+        }
+    }
+
     func testStartupGraceRemainingNanosecondsAndDuration() {
         XCTAssertEqual(TVHomePrefetchPlanner.startupGraceDuration, 1.5, accuracy: 0.0001)
         XCTAssertEqual(

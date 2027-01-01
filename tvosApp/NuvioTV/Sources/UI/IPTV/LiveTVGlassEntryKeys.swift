@@ -18,8 +18,8 @@ enum LiveTVGlassEntryKeys {
     private(set) static var moves = 0
     private static weak var recognizer: LiveTVGlassEntryKeyRecognizer?
 
-    /// Once per window; called with each checked claim of Live TV, so never with Streaming Home off, and by the source
-    /// picker in every profile. It takes nothing: every key works as without it.
+    /// Once per window; called with each checked claim of Live TV (Streaming Home on only), with each claim of Sports
+    /// and by the source picker in every profile. It takes nothing: every key works as without it.
     static func install(on window: UIWindow?) {
         guard let window, recognizer?.view !== window else { return }
         if let old = recognizer { old.view?.removeGestureRecognizer(old) }

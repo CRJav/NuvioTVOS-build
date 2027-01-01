@@ -26,6 +26,8 @@ struct LiveTVGlassScreen: View {
     @Environment(\.isEnabled) private var inheritedEnabled
 
     @StateObject private var model: LiveTVGlassModel
+    /// Tells this screen from a rebuilt one that shares its model (2.6 T7).
+    @State private var screenID = UUID()
     @StateObject private var preview = LiveTVGlassPreview()
     /// The stream probe and quality samples (2.2 T7, `LiveTVGlassProbe.swift`).
     @StateObject private var streamProbe: LiveTVGlassProbe
@@ -173,7 +175,7 @@ struct LiveTVGlassScreen: View {
         self.loadedCache = loadedCache
         self.onPlay = onPlay
         self.onOpenMultiview = onOpenMultiview
-        _model = StateObject(wrappedValue: LiveTVGlassModel(profileID: profileID, loadedCache: loadedCache))
+        _model = StateObject(wrappedValue: LiveTVGlassModel.forScreen(profileID: profileID, loadedCache: loadedCache))
         _streamProbe = StateObject(wrappedValue: LiveTVGlassProbe(profileID: profileID))
         // A tab change rebuilds this screen (2.2.1 T25): the first guide focuses this profile's last channel.
         _restoreChannelID = State(initialValue: LiveTVGlassModel.rememberedChannelID(profileID: profileID))
@@ -185,6 +187,7 @@ struct LiveTVGlassScreen: View {
                 LiveTVGlassLiveTrace.start() // 2.4 T29 (F2): the glass live trace
                 // 2.4 T5: a rebuilt screen with the corner window showing focuses the session's first channel.
                 applyCornerReturnFocus()
+                model.screenAppeared(screenID)
                 syncActive()
                 if isActive { beginVisit() }
                 syncPreview()
@@ -239,6 +242,8 @@ struct LiveTVGlassScreen: View {
                 // open the player over another tab; a task that reached play() has already handed off (C0021).
                 playTask?.cancel()
                 playTask = nil
+                // 2.6 T7: the model outlives this screen while Sports reads it.
+                model.screenDisappeared(screenID)
             }
             // Back (Android liveTvGlassBackAction, LiveTvGlassLayout.kt:86-95): an overlay's own handler fires
             // first; this is the fallback when focus is not inside it (`screenBackAction`).
@@ -2610,7 +2615,7 @@ private struct LiveTVGlassBar<Content: View>: View {
 }
 
 /// Android GlassButton content (GlassControls.kt:322-345): icon 22dp, label titleSmall, optional trailing icon.
-private struct LiveTVGlassPillLabel: View {
+struct LiveTVGlassPillLabel: View {
     let icon: String
     let text: String
     var trailingIcon: String?
@@ -2639,7 +2644,7 @@ private struct LiveTVGlassPillLabel: View {
 
 /// Pill control: padding lg / sm+xxs (GlassControls.kt:327-331); focused = white-ish fill, dark content, scale 1.03;
 /// no ring in the top row (Android F8, LiveTvGlassScreen.kt:700-707).
-private struct LiveTVGlassPillButtonStyle: ButtonStyle {
+struct LiveTVGlassPillButtonStyle: ButtonStyle {
     let selected: Bool
     var standalone = false
 
@@ -2648,7 +2653,7 @@ private struct LiveTVGlassPillButtonStyle: ButtonStyle {
     }
 }
 
-private struct LiveTVGlassPillBody<Label: View>: View {
+struct LiveTVGlassPillBody<Label: View>: View {
     let label: Label
     let selected: Bool
     let standalone: Bool

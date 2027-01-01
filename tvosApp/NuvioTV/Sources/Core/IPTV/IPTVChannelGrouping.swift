@@ -84,6 +84,8 @@ struct IPTVChannelBackup: Identifiable, Equatable, Sendable {
     let guideID: String?
     let logoURL: URL?
     var catchupInfo: IPTVCatchupInfo? = nil
+    /// The folder this copy came from.
+    var group: String = ""
 }
 
 struct IPTVBaseChannel: Identifiable, Equatable, Sendable {
@@ -268,7 +270,8 @@ enum IPTVChannelGrouping {
                     streamURL: member.streamURL,
                     guideID: member.guideID,
                     logoURL: member.logoURL,
-                    catchupInfo: member.catchupInfo
+                    catchupInfo: member.catchupInfo,
+                    group: member.group
                 ))
             }
 

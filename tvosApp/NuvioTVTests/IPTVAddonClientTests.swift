@@ -688,4 +688,36 @@ final class IPTVAddonClientTests: XCTestCase {
         diskCache.removeProfile("profile-a")
         XCTAssertNil(diskCache.loadLineup(profileID: "profile-a", source: source, now: now.addingTimeInterval(60)))
     }
+
+    func testStoredGuidesOpenWithAndWithoutSubtitles() throws {
+        // A guide as stored before the subtitle existed.
+        let old = #"{"version":1,"sourceID":"6F1C9B52-3C0B-4E0E-9E59-0A6C1F0B7A11","sourceFingerprint":"f","savedAt":771692800,"programmes":[{"channelID":"c1","title":"Evening News","start":771692200,"end":771695800}]}"#
+        let opened = try JSONDecoder().decode(IPTVLineupDiskCache.GuideSnapshot.self, from: Data(old.utf8))
+        let start = Date(timeIntervalSinceReferenceDate: 771_692_200)
+        let end = Date(timeIntervalSinceReferenceDate: 771_695_800)
+        XCTAssertEqual(opened.programmes, [IPTVProgramme(channelID: "c1", title: "Evening News", start: start, end: end)])
+
+        // The shape before the field reads a file that has it.
+        struct OldProgramme: Codable, Equatable { let channelID: String; let title: String; let start: Date; let end: Date }
+        struct OldSnapshot: Codable { let version: Int; let programmes: [OldProgramme] }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IPTVLineupDiskCacheTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let diskCache = IPTVLineupDiskCache(baseDirectory: tempDir)
+        let source = IPTVSource(id: UUID(), name: "Guide", playlistURL: "https://guide.example/list.m3u")
+        let programmes = [
+            IPTVProgramme(channelID: "c1", title: "Football", start: start, end: end, subtitle: "Home v Away"),
+            IPTVProgramme(channelID: "c2", title: "Evening News", start: start, end: end),
+        ]
+        diskCache.saveGuide(profileID: "profile-a", source: source, programmes: programmes, savedAt: start)
+        XCTAssertEqual(diskCache.loadGuide(profileID: "profile-a", source: source, now: start), programmes)
+        let paths = try FileManager.default.subpathsOfDirectory(atPath: tempDir.path).filter { $0.hasSuffix(".json") }
+        let stored = try Data(contentsOf: tempDir.appendingPathComponent(XCTUnwrap(paths.first)))
+        let read = try JSONDecoder().decode(OldSnapshot.self, from: stored)
+        XCTAssertEqual(read.version, 1)
+        XCTAssertEqual(read.programmes, [
+            OldProgramme(channelID: "c1", title: "Football", start: start, end: end),
+            OldProgramme(channelID: "c2", title: "Evening News", start: start, end: end),
+        ])
+    }
 }

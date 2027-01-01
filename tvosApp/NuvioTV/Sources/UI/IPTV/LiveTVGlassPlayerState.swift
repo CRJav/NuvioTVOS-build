@@ -208,9 +208,29 @@ final class LiveTVGlassPlayerSession {
     /// `onChannelTuned` then skips Recently Watched, written on the backup's first frame (Android
     /// `P/PlayerLiveBackup.kt:224-232`).
     var defersRecentRecord = false
+    /// 2.6 T9: the game Sports opened this channel for; asked when the player would show an error. Nil for every other open.
+    private(set) var game: (any SportsPlayerQuestion)?
+    /// 2.6 T9: Sports opened this player: Back returns there, and no preview takes the stream back. Stays over a channel
+    /// change inside the player.
+    private(set) var isFromSports = false
 
+    /// A player that is about to open (the guide, a Home row, Multiview's full screen, Sports).
     func begin(_ context: LiveTVGlassPlayerContext) {
         current = context
+        dropSports()
+    }
+
+    /// Sports, right after `begin`.
+    func setGame(_ game: any SportsPlayerQuestion) {
+        self.game = game
+        isFromSports = true
+    }
+
+    /// A channel change inside the player. The viewer's own choice ends the game's search for a channel; `keepsGame`: a copy
+    /// or a channel the player itself went to.
+    func moveOn(to context: LiveTVGlassPlayerContext, keepsGame: Bool = false) {
+        current = context
+        if !keepsGame { game = nil }
     }
 
     func setSourceCandidates(_ provider: @escaping @MainActor () -> [IPTVBaseChannel]) {
@@ -232,6 +252,7 @@ final class LiveTVGlassPlayerSession {
             current = nil
             sourceCandidates = nil
             channelLockCheck = nil
+            dropSports()
         }
     }
 
@@ -239,6 +260,12 @@ final class LiveTVGlassPlayerSession {
         current = nil
         sourceCandidates = nil
         channelLockCheck = nil
+        dropSports()
+    }
+
+    private func dropSports() {
+        game = nil
+        isFromSports = false
     }
 }
 

@@ -50,7 +50,7 @@ let signingXCConfig: Path = .relativeToManifest("Configurations/Signing.xcconfig
 
 let bundleID = "com.pyksel.nuviotvos"
 let marketingVersion = "3.6.1"
-let projectVersion = "113"
+let projectVersion = "92"
 // LibTrueHD 3.0.0 requires tvOS 18; APAC rendering itself is gated to tvOS 26+.
 let tvOSDeployment = "18.0"
 
@@ -206,6 +206,8 @@ let appTarget: Target = .target(
         .package(product: "NodeMobile"),
         // The OpenJDK Zero VM for CloudStream plugins (Core/CS3): Vendor/OpenJDKRuntime.
         .package(product: "OpenJDKRuntime"),
+        // The rules of the Sports tab, tested on their own: tvosApp/SportsCore.
+        .package(product: "SportsCore"),
     ],
     settings: .settings(
         base: [
@@ -339,6 +341,7 @@ let project = Project(
         .local(path: "../MPVKit"),
         .local(path: "../Vendor/NodeMobile"),
         .local(path: "../Vendor/OpenJDKRuntime"),
+        .local(path: "SportsCore"),
         .package(url: "https://github.com/mihai8804858/swift-libass.git", from: "1.5.0"),
         .package(url: "https://github.com/supabase/supabase-swift.git", .exact("2.55.4")),
         // HTML parsing for plugins' cheerio (jsoup on Android; SwiftSoup is its port).

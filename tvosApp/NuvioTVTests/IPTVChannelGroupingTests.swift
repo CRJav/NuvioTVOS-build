@@ -18,7 +18,7 @@ final class IPTVChannelGroupingTests: XCTestCase {
 
         let sd = IPTVBaseChannel(
             id: "c1", sourceID: s1, sourceName: "Provider A", rawChannelID: "1",
-            name: "US: ESPN SD", logoURL: nil, group: "Sports", category: "Sports",
+            name: "US: ESPN SD", logoURL: nil, group: "US Sports", category: "Sports",
             guideID: nil, brandColorIndex: 0, logoText: "ESP",
             streamURL: URL(string: "https://a.example/espn_sd.m3u8")
         )
@@ -45,6 +45,7 @@ final class IPTVChannelGroupingTests: XCTestCase {
         XCTAssertEqual(grouped.count, 2)
         XCTAssertEqual(grouped[0].id, "c3")
         XCTAssertEqual(grouped[0].backups.map(\.id), ["c2", "c1"])
+        XCTAssertEqual(grouped[0].backups.map(\.group), ["Sports", "US Sports"])
         XCTAssertEqual(grouped[0].memberSourceIDs, Set([s1, s2, s3]))
         XCTAssertEqual(grouped[0].guideID, "\(s2.uuidString)|espn.us")
         XCTAssertEqual(grouped[0].logoURL, URL(string: "https://cdn.example/espn.png"))
