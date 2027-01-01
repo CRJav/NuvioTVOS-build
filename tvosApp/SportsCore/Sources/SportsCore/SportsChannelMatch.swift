@@ -46,6 +46,9 @@ public struct SportsChannelMatch<Key: Hashable> {
     public let network: String?
     /// Whether guide and name hold nothing better than the places of the teams ("Dallas at Houston").
     public let namesOnlyPlaces: Bool
+    /// Whether this is a professional game on a service that shows many at the same time. There two places do not tell
+    /// which one is meant; for a school the place is its usual name.
+    public let isOneOfManyGames: Bool
 
     public init(
         key: Key,
@@ -54,7 +57,8 @@ public struct SportsChannelMatch<Key: Hashable> {
         reasons: Set<SportsMatchReason>,
         score: Int,
         network: String? = nil,
-        namesOnlyPlaces: Bool = false
+        namesOnlyPlaces: Bool = false,
+        isOneOfManyGames: Bool = false
     ) {
         self.key = key
         self.providerID = providerID
@@ -63,13 +67,15 @@ public struct SportsChannelMatch<Key: Hashable> {
         self.score = score
         self.network = network
         self.namesOnlyPlaces = namesOnlyPlaces
+        self.isOneOfManyGames = isOneOfManyGames
     }
 
     /// Whether the channel itself names the game: good enough to record. Places alone fit the games of several
-    /// leagues, so they count only on a network of this game, and not on a service that shows many games at once.
+    /// leagues, so they count only on a network of this game, and not for a professional one on a service that
+    /// shows many at once.
     public var isNamed: Bool {
         guard reasons.contains(.guide) || reasons.contains(.channelName) else { return false }
-        return !namesOnlyPlaces || network.map(SportsNetwork.showsManyGames) == false
+        return !namesOnlyPlaces || (network != nil && !isOneOfManyGames)
     }
 
     /// Whether the channel may play without asking.

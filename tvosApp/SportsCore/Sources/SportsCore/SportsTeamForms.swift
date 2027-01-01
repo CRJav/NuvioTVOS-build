@@ -36,9 +36,14 @@ struct SportsTeamForms {
     /// What follows the place in the full name; empty when the name does not begin with it.
     private var nickname: [Substring] = []
     private var ownWords: Set<Substring> = []
-    /// What stands before the nickname in the full name, without spaces ("newyork"), and other names of that city.
+    /// What stands before the nickname in the full name, without spaces ("newyork"), other names of that city and the
+    /// team's abbreviation.
     private var city = ""
     private var cityNames: Set<Substring> = []
+    /// The ways the team's place is written out: "golden state", "golden st".
+    private var placeNames: [[Substring]] = []
+    /// What short forms of the team add to those of the city: "VGK", "CHW" and "CWS".
+    private var nicknameInitials: [String] = []
     private let isCollege: Bool
 
     /// The first words of all forms: a text with none of them does not hold the team.
@@ -67,7 +72,10 @@ struct SportsTeamForms {
             add(short, .nickname)
             let place = full.hasSuffix(" " + short) ? String(full.dropLast(short.count + 1)) : location ?? ""
             city = place.filter { $0 != " " }
-            cityNames = Self.otherCityNames[place] ?? []
+            cityNames = (Self.otherCityNames[place] ?? []).union((abbreviation ?? "").sportsWords)
+            placeNames = [place, location, shortLocation].compactMap { $0?.sportsWords }.filter { !$0.isEmpty }
+            let initials = String(short.sportsWords.compactMap(\.first))
+            nicknameInitials = [initials, String(initials.prefix(1))].filter { !$0.isEmpty }
         }
         if let location, full.hasPrefix(location + " ") {
             nickname = String(full.dropFirst(location.count)).sportsWords
@@ -141,24 +149,60 @@ extension SportsTeamForms {
         }
     }
 
-    /// Whether the word before a nickname names another place: "Oklahoma State Cowboys" are not the Cowboys, "Golden State
-    /// Warriors" are the Warriors. A longer word that is not known counts as a place; a viewer who is asked loses less than one
-    /// who gets another game.
+    /// Whether a nickname belongs to another place: "Oklahoma State Cowboys" are not the Cowboys, "Golden State Warriors"
+    /// are the Warriors. A separator parts it from the words before: "Hilltop | Otters", "Eagles-Cardinals". The dot of a
+    /// short form and a closing bracket do not: "Ariz. Cardinals", "Miami (FL) Hurricanes".
     private func followsAnotherPlace(_ range: Range<Int>, in title: SportsTitle) -> Bool {
-        guard let before = title.word(at: range.lowerBound - 1), !title.hasBreak(before: range.lowerBound),
-              !ownWords.contains(before) else { return false }
-        if Self.schoolSuffixes.contains(before) { return true }
-        if isShortCity(before) || Self.isNeutral(before) || Self.wordsBeforeNicknames.contains(before) { return false }
-        return before.count >= 4 || Self.shortPlaces.contains(before)
+        var gap = title.gap(before: range.lowerBound)
+        // Alone in its brackets it belongs to the word before them: "Toledo (Rockets) at Buffalo (Bulls)".
+        if title.gap(before: range.upperBound).contains(.closing) { gap.remove(.opening) }
+        guard range.lowerBound > 0, gap.isDisjoint(with: Self.separators) else { return false }
+        return isAnotherPlace(endingAt: range.lowerBound - 1, in: title)
     }
 
-    /// Whether a word is a short form of the team's city: "NY", "STL", "Minn", "Philly".
+    /// Whether the word at `index`, which stands before a nickname or a part of the team's place, names another place. Every
+    /// word does that is neither the team's own nor known from titles: a viewer who is asked loses less than one who gets
+    /// another game.
+    private func isAnotherPlace(endingAt index: Int, in title: SportsTitle) -> Bool {
+        func precedes(_ start: Int) -> Bool {
+            start > 0 && title.gap(before: start).isDisjoint(with: Self.separators) && isAnotherPlace(endingAt: start - 1, in: title)
+        }
+        // "Texas A&M" is read as "texas a and m".
+        if title.stands(["a", "and", "m"], at: index - 2) { return true }
+
+        // A part of the place that does not begin it can end another: "Jersey Devils", but "Wayne State Warriors". So can
+        // "St.", which begins St. Louis: "Ball St. Cardinals".
+        var first = index + 1
+        while first > 0, first > index || title.gap(before: first).isDisjoint(with: Self.separators),
+              placeNames.contains(where: { $0.contains(title.words[first - 1]) }) { first -= 1 }
+        if first <= index {
+            let part = title.words[first...index]
+            return !(placeNames.contains { $0.starts(with: part) } && Array(part) != ["st"]) && precedes(first)
+        }
+
+        let (word, start) = title.wholeWord(endingAt: index)
+        // "Tonight's Eagles", "Saint Joseph's Hawks".
+        if word == "s", start > 0, title.gap(before: start) == .sign { return isAnotherPlace(endingAt: start - 1, in: title) }
+        return !isShortCity(word) && !Self.isTitleWord(word, after: start > 0 ? title.wholeWord(endingAt: start - 1).word : nil)
+    }
+
+    /// Whether a word is a short form of the team's city, also with the first letters of the nickname: "NY", "STL", "Minn",
+    /// "Philly", "NYJ", "VGK".
     private func isShortCity(_ word: Substring) -> Bool {
         if cityNames.contains(word) { return true }
         if word.count >= 4 { return city.hasPrefix(word) }
-        guard let first = word.first, first == city.first else { return false }
+        // "Ball St. Seahawks": the letters of "st" stand in "seattle" too.
+        if Self.schoolSuffixes.contains(word) { return false }
+        return isMadeOfCity(word) || (word.count == 3 && nicknameInitials.contains {
+            word.count > $0.count && word.hasSuffix($0) && isMadeOfCity(word.dropLast($0.count))
+        })
+    }
+
+    /// Whether the letters stand in the city's name in this order, the first one at its beginning.
+    private func isMadeOfCity(_ letters: Substring) -> Bool {
+        guard let first = letters.first, first == city.first else { return false }
         var rest = city[...]
-        return word.allSatisfy { letter in
+        return letters.allSatisfy { letter in
             guard let index = rest.firstIndex(of: letter) else { return false }
             rest = rest[rest.index(after: index)...]
             return true
@@ -169,21 +213,33 @@ extension SportsTeamForms {
     /// belong to it, so the word after them counts: "Kansas City" is a place, "Kansas City Chiefs" a team.
     private func standsAlone(_ range: Range<Int>, in title: SportsTitle) -> Bool {
         var (first, end) = (range.lowerBound, range.upperBound)
-        while first > 0, !title.hasBreak(before: first), ownWords.contains(title.words[first - 1]) { first -= 1 }
+        while first > 0, !title.hasBreakBeyondDot(before: first), ownWords.contains(title.words[first - 1]) { first -= 1 }
         while end < title.words.count, !title.hasBreak(before: end), ownWords.contains(title.words[end]) { end += 1 }
-        return (first == 0 || title.hasBreak(before: first) || Self.isNeutral(title.words[first - 1]))
+        // "W. Virginia" is not Virginia, "vs. Houston" is Houston.
+        func isPlain(_ word: Substring) -> Bool {
+            // A dot can also end a sentence: "Tonight. Dallas at Houston".
+            Self.isNeutral(word) || (title.gap(before: first).contains(.dot) && Self.isTitleWord(word, after: nil))
+        }
+        return (first == 0 || title.hasBreakBeyondDot(before: first) || isPlain(title.wholeWord(endingAt: first - 1).word))
             && (end == title.words.count || title.hasBreak(before: end) || Self.isNeutral(title.words[end]))
     }
 
-    /// Whether the words around a school's name make it a longer name: "SOUTH FLORIDA", "MICHIGAN ST", "MIAMI (OH)".
+    /// Whether the words around a school's name make it a longer name: "SOUTH FLORIDA", "S. Florida", "MICHIGAN ST",
+    /// "MIAMI (OH)".
     /// A sign ends the name: "TNT (East) | Dallas", "Dallas @ St. Louis".
     private func isInsideOtherSchool(_ range: Range<Int>, in title: SportsTitle) -> Bool {
-        if let before = title.word(at: range.lowerBound - 1), !title.hasBreak(before: range.lowerBound),
-           Self.schoolPrefixes.contains(before) { return true }
+        if range.lowerBound > 0, !title.hasBreakBeyondDot(before: range.lowerBound) {
+            let before = title.wholeWord(endingAt: range.lowerBound - 1).word
+            if Self.schoolPrefixes.contains(before) { return true }
+            if title.gap(before: range.lowerBound).contains(.dot), Self.shortSchoolPrefixes.contains(before) { return true }
+        }
         guard let after = title.word(at: range.upperBound) else { return false }
         let gap = title.gap(before: range.upperBound)
+        if !gap.isDisjoint(with: [.sign, .dot]) || gap.isSuperset(of: [.hyphen, .space]) { return false }
         // "Dallas-St. Louis": only side by side is "St" the short form of "State".
-        if gap == .sign || (gap == .joint && after == "st") { return false }
+        if after == "st", title.hasBreak(before: range.upperBound) { return false }
+        // "Miami-Ohio State" are two teams.
+        if after == "ohio", gap.contains(.opening) { return true }
         // "FL" is no such state: "Miami (FL)" is ESPN's "Miami". "Texas A&M" is read as "texas a and m".
         return Self.schoolSuffixes.contains(after) || ["oh", "pa", "md", "mn"].contains(after)
             || title.stands(["a", "and", "m"], at: range.upperBound)
@@ -204,6 +260,9 @@ extension SportsTeamForms {
         "north", "south", "east", "west", "northern", "southern", "eastern", "western", "central", "middle",
         "northeast", "northeastern", "northwest", "southeast", "southeastern", "southwest", "southwestern",
     ]
+
+    /// The same with a dot: "N. Carolina", "So. Florida", "C. Michigan".
+    private static let shortSchoolPrefixes: Set<Substring> = ["n", "s", "e", "w", "c", "no", "so"]
 
     private static let schoolSuffixes: Set<Substring> = [
         "state", "st", "tech", "southern", "christian", "atlantic", "international", "am", "baptist", "gulf", "poly",
@@ -226,32 +285,59 @@ extension SportsTeamForms {
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
     ]).union(SportsCompetition.sportWords.keys).union(SportsNetwork.firstWords)
 
+    /// What ends the look for a place before a nickname.
+    private static let separators: SportsWordGap = [.sign, .hyphen, .opening]
+
+    /// Whether a word before a nickname belongs to the title and is no place. Some do only after a certain word.
+    private static func isTitleWord(_ word: Substring, after before: Substring?) -> Bool {
+        if word.contains(where: \.isASCIIDigit) { return true }
+        // "1PM Eastern Eagles", but "Eastern Eagles"; "9:30 AM Jaguars", but "Texas AM Jaguars".
+        let isAfterTime = before.map { $0.contains(where: \.isASCIIDigit) || ["am", "pm"].contains($0) } == true
+        if word == "am" || timeZones.contains(word) { return isAfterTime }
+        switch before {
+        case "nfc", "afc", "al", "nl": if ["north", "south", "central"].contains(word) { return true } // "NFC North Packers"
+        case "play": if word == "in" { return true } // "Play-In Bulls"
+        case "bowl": if word.allSatisfy("ivxlcdm".contains) { return true } // "Super Bowl LXI Eagles"
+        default: break
+        }
+        // "USA Jaguars" are South Alabama's; "USA Network Eagles" end in "network".
+        return word != "usa" && (isNeutral(word) || wordsBeforeNicknames.contains(word))
+    }
+
+    private static let timeZones: Set<Substring> = [
+        "eastern", "central", "mountain", "pacific", "est", "edt", "ct", "cst", "cdt", "mt", "mst", "mdt", "pt", "pst", "pdt",
+        "gmt", "utc", "bst",
+    ]
+
     /// Words that stand before a nickname and are no place: "Monday Night Giants at Cowboys", "ESPN+ Stars vs Lightning".
     private static let wordsBeforeNicknames: Set<Substring> = [
         "night", "morning", "afternoon", "evening", "tonight", "today", "tomorrow", "primetime", "next", "upcoming", "showcase",
         "matchup", "kickoff", "coverage", "feed", "home", "away", "road", "team", "your", "channel", "event", "stream", "series",
-        "round", "bowl", "super", "classic", "rivalry", "opener", "opening", "conference", "division", "championship", "quarterfinal",
+        "round", "bowl", "classic", "rivalry", "opener", "opening", "conference", "division", "championship", "quarterfinal",
         "quarterfinals", "semifinal", "semifinals", "regular", "exhibition", "doubleheader", "encore", "rerun", "replay", "east",
         "west", "spanish", "english", "french", "espanol", "against", "contra", "contre", "with", "from", "between", "featuring",
         "host", "hosts", "visit", "visits", "face", "faces", "battle", "battles", "play", "plays", "meet", "meets",
         "plus", "network", "sports", "deportes", "video", "pass", "zone", "radio", "local", "alternate", "extra", "bonus", "ticket",
         "center", "innings", "league", "unlimited", "unltd", "unlmtd",
-    ]
-
-    /// Places and schools of less than four letters. Other words as short ("TNF", "PPV") are no place.
-    private static let shortPlaces: Set<Substring> = [
-        "ny", "nyg", "nyj", "nyr", "nyi", "nym", "nyy", "nj", "la", "lar", "lac", "lad", "laa", "sf", "sj", "sjs", "kc", "gb", "ne", "tb", "lv",
-        "dc", "stl", "okc", "ari", "atl", "bal", "bos", "buf", "car", "chi", "cin", "cle", "col", "dal", "den", "det", "fla", "hou", "ind",
-        "jax", "mia", "mil", "mtl", "ott", "phi", "phx", "pit", "sac", "sea", "ten", "tex", "tor", "van", "wpg", "wsh", "edm", "cgy",
-        "bc", "byu", "ecu", "fsu", "lsu", "msu", "niu", "osu", "smu", "tcu", "ucf", "unc", "usc", "usf",
-        "red", // "Texas Tech Red Raiders"
+        // Not "super": "Lucknow Super Giants".
+        "card", "wildcard", "divisional", "postseason", "training", "alcs", "nlcs", "alds", "nlds", "elimination", "pennant",
+        "qualifier", "tournament", "cup", "nfc", "afc", "al", "nl", "wc", "wcf", "ecf", "pro", "star", "all",
+        "thanksgiving", "christmas", "holiday", "eve", "winter", "heritage", "special", "weekend", "weekday", "midnight", "noon",
+        "day", "sun", "wk", "gm", "games", "new", "now", "tbd",
+        "hosting", "visiting", "y", "seven", "canada", "stadium", "arena", "area", "main", "simulcast", "broadcast", "telecast", "presents", "pregame",
+        "postgame", "condensed", "highlights", "full", "repeat", "premiere", "multi", "backup", "raw", "vip", "ppv", "snf", "mnf",
+        "tnf", "hevc", "hdr", "fps", "tv", "net", "for", "of", "to", "los", "les", "en", "vivo", "us", "uk", "eng", "esp", "es", "fr",
+        "nesn", "sportsnet", "dazn", "netflix", "spectrum", "bally", "fanduel", "masn", "nbcsn", "action", "sport", "fubo", "hulu",
+        "sling", "directv", "youtube", "tubi", "roku", "viaplay", "eurosport", "sny", "yes", "msg", "bsn", "rsn", "sn", "tsn", "rds",
+        "tva", "wgn", "sky", "itv", "bbc", "cbc", "ctv", "hbo", "max", "accnx", "app",
     ]
 
     /// By the place in the full name. Forms that are its beginning or some of its letters need no line.
     private static let otherCityNames: [String: Set<Substring>] = [
         "la": ["angeles"], "los angeles": ["anaheim"], "philadelphia": ["philly"], "indianapolis": ["indy"], "indiana": ["indy"],
-        "cincinnati": ["cincy"], "jacksonville": ["jax"], "minnesota": ["minny", "minneapolis"], "new orleans": ["nola"],
-        "washington": ["dc"], "san francisco": ["frisco"], "golden state": ["gsw"], "baltimore": ["bmore"],
+        "cincinnati": ["cincy"], "jacksonville": ["jax"], "minnesota": ["minny", "minneapolis", "mpls"], "new orleans": ["nola"],
+        "washington": ["dc"], "san francisco": ["frisco"], "baltimore": ["bmore"],
+        "vegas": ["lv"], "st louis": ["saint"], "sacramento": ["sacto"], "new york": ["nyc"],
     ]
 
     /// Words many clubs share; none of them tells a club from the others.

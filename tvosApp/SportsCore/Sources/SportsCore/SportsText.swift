@@ -1,12 +1,19 @@
 import Foundation
 
-/// What stands between two words of a text.
-enum SportsWordGap {
-    case space
-    /// A bracket, or a hyphen without spaces: "Miami (OH)", "Louisiana-Monroe".
-    case joint
-    /// Any other sign: `|`, `@`, `:`, `#`, " - ", a small raised letter, ...
-    case sign
+/// The marks between two words of a text, as they are: what they mean depends on the words beside them.
+struct SportsWordGap: OptionSet {
+    let rawValue: UInt8
+
+    static let space = SportsWordGap(rawValue: 1)
+    static let hyphen = SportsWordGap(rawValue: 2)
+    /// "(" and "[".
+    static let opening = SportsWordGap(rawValue: 4)
+    /// ")" and "]".
+    static let closing = SportsWordGap(rawValue: 8)
+    /// Not the dot of "St.".
+    static let dot = SportsWordGap(rawValue: 16)
+    /// Any other sign: `|`, `@`, `:`, `#`, an apostrophe, a small raised letter, ...
+    static let sign = SportsWordGap(rawValue: 32)
 }
 
 extension String {
@@ -17,18 +24,18 @@ extension String {
         return sportsNormalizedText(gaps: &gaps)
     }
 
-    /// The same form, and for each of its words what stood before it. The dot of "St." is no sign.
+    /// The same form, and for each of its words what stood before it; the last gap is what follows the last word.
     func sportsNormalizedText(gaps: inout [SportsWordGap]) -> String {
         var result = String.UnicodeScalarView()
         var startsWord = false
-        var (hasSign, hasSpace, hasHyphen, hasBracket) = (false, false, false, false)
+        var gap: SportsWordGap = []
         func add(_ scalars: some Sequence<Unicode.Scalar>) {
             if startsWord || result.isEmpty {
                 if !result.isEmpty { result.append(" ") }
-                gaps.append(hasSign || (hasHyphen && hasSpace) ? .sign : hasHyphen || hasBracket ? .joint : .space)
+                gaps.append(gap)
             }
             startsWord = false
-            (hasSign, hasSpace, hasHyphen, hasBracket) = (false, false, false, false)
+            gap = []
             result.append(contentsOf: scalars)
         }
         for scalar in decomposedStringWithCanonicalMapping.unicodeScalars {
@@ -39,21 +46,24 @@ extension String {
                 add(scalar.properties.lowercaseMapping.unicodeScalars)
             case "+", "&":
                 startsWord = true
-                hasSign = true
+                gap.insert(.sign)
                 add((scalar == "+" ? "plus" : "and").unicodeScalars)
                 startsWord = true
-                hasSign = true
+                gap.insert(.sign)
             case " ", "\t", "\n", "\r":
                 startsWord = true
-                hasSpace = true
+                gap.insert(.space)
             case "-":
                 startsWord = true
-                hasHyphen = true
-            case "(", ")", "[", "]":
+                gap.insert(.hyphen)
+            case "(", "[":
                 startsWord = true
-                hasBracket = true
+                gap.insert(.opening)
+            case ")", "]":
+                startsWord = true
+                gap.insert(.closing)
             case ".":
-                if startsWord || !result.endsWithSaint { hasSign = true }
+                if startsWord || !result.endsWithSaint { gap.insert(.dot) }
                 startsWord = true
             default:
                 // An accent stands between the letters of one word.
@@ -61,12 +71,13 @@ extension String {
                 if category == .nonspacingMark { continue }
                 startsWord = true
                 if category == .spaceSeparator {
-                    hasSpace = true
+                    gap.insert(.space)
                 } else if category != .format {
-                    hasSign = true
+                    gap.insert(.sign)
                 }
             }
         }
+        gaps.append(gap)
         return String(result)
     }
 

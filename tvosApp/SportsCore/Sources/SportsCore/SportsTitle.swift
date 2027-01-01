@@ -5,7 +5,7 @@ struct SportsTitle {
     let text: String
     /// The words of `sportsNormalized`.
     let words: [Substring]
-    /// For each word, what stands between it and the word before.
+    /// For each word, what stands between it and the word before, and what follows the last word.
     private let gaps: [SportsWordGap]
 
     init(_ text: String) {
@@ -15,17 +15,38 @@ struct SportsTitle {
         self.gaps = gaps
     }
 
-    /// Whether a sign stands between the word at `index` and the one before it.
+    /// Whether more than a space stands between the word at `index` and the one before it.
     func hasBreak(before index: Int) -> Bool {
-        gaps[index] != .space
+        !gaps[index].isSubset(of: .space)
     }
 
+    /// The same, but the dot of a short form is no break: "W. Virginia", "vs. Houston".
+    func hasBreakBeyondDot(before index: Int) -> Bool {
+        !gaps[index].isSubset(of: [.space, .dot])
+    }
+
+    /// What stands before the word at `index`; at `words.count`, what follows the last word.
     func gap(before index: Int) -> SportsWordGap {
         gaps[index]
     }
 
     func word(at index: Int) -> Substring? {
         words.indices.contains(index) ? words[index] : nil
+    }
+
+    /// The word that ends at `index`, and where it begins. Initials are one word: "N.Y.", "N. Y.", "9:30P.M.".
+    func wholeWord(endingAt index: Int) -> (word: Substring, start: Int) {
+        // "Rangers v. N.Y. Giants": a letter between two teams is no initial.
+        func isInitial(_ index: Int) -> Bool {
+            words[index].count == 1 && !words[index].allSatisfy(\.isASCIIDigit)
+                && !(["v", "x"].contains(words[index]) && !gaps[index].contains(.dot))
+        }
+        guard isInitial(index) else { return (words[index], index) }
+        var start = index
+        while start > 0, !hasBreakBeyondDot(before: start), isInitial(start - 1) { start -= 1 }
+        if words[start] == "m", start > 0, gaps[start] == .dot, words[start - 1].first?.isASCIIDigit == true,
+           ["a", "p"].contains(words[start - 1].drop(while: \.isASCIIDigit)) { start -= 1 }
+        return (start == index ? words[index] : Substring(words[start...index].joined()), start)
     }
 
     func contains(_ wanted: [Substring]) -> Bool {

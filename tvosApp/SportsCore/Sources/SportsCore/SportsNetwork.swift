@@ -47,7 +47,12 @@ struct SportsNetwork {
     }
 
     func matches(_ channelName: SportsTitle) -> Bool {
-        patterns.contains { $0.matches(channelName) }
+        matchLength(in: channelName) != nil
+    }
+
+    /// How many words of a channel's name the longest pattern in it covers; nil when none is there.
+    func matchLength(in channelName: SportsTitle) -> Int? {
+        patterns.filter { $0.matches(channelName) }.map(\.words.count).max()
     }
 
     /// Whether the network is the local station of each city, where different cities see different games.
@@ -61,8 +66,8 @@ struct SportsNetwork {
     }
 
     /// Whether this is a streaming service with many games at the same time: its name does not tell which one is meant.
-    static func showsManyGames(_ name: String) -> Bool {
-        manyGames.contains(name.sportsNormalized)
+    var showsManyGames: Bool {
+        Self.manyGames.contains(normalizedName)
     }
 
     /// Not Prime Video or Netflix, which show one game at a time.
@@ -92,7 +97,7 @@ struct SportsNetwork {
         typealias Pattern = SportsNetworkPattern
         var table: [String: [Pattern]] = [
             "espn": [Pattern("espn", notFollowedBy: [
-                "2", "u", "news", "deportes", "plus", "classic", "8", "bet", "xtra", "extra", "unltd", "unlmtd", "unlimited",
+                "2", "u", "news", "deportes", "plus", "classic", "8", "bet", "xtra", "extra", "unltd", "unlmtd", "unlimited", "app",
             ])],
             "espn2": [Pattern("espn2"), Pattern("espn 2")],
             "espnu": [Pattern("espnu"), Pattern("espn u")],
@@ -138,8 +143,11 @@ struct SportsNetwork {
         add(["tele", "telemundo"], [Pattern("telemundo")])
         add(["apple tv", "apple tv plus", "mls season pass"], [Pattern("apple tv"), Pattern("apple"), Pattern("mls season pass")])
         add(["btn", "big ten network"], [Pattern("big ten network"), Pattern("btn")])
-        add(["sec network", "secn"], [Pattern("sec network"), Pattern("secn")])
-        add(["acc network", "accn"], [Pattern("acc network"), Pattern("accn")])
+        // Not followed by the name of their stream.
+        let stream: Set<Substring> = ["plus", "extra", "app"]
+        add(["sec network", "secn"], [Pattern("sec network", notFollowedBy: stream), Pattern("secn", notFollowedBy: stream)])
+        add(["sec network plus", "secn plus"], [Pattern("sec network plus"), Pattern("secn plus")])
+        add(["acc network", "accn"], [Pattern("acc network", notFollowedBy: stream), Pattern("accn", notFollowedBy: stream)])
         add(["bein sports", "bein"], [Pattern("bein sports"), Pattern("bein")])
         add(["marquee", "marquee sports network"], [Pattern("marquee")])
         return table

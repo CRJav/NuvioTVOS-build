@@ -288,6 +288,8 @@ private enum LiveTVGlassProbeAttempt {
     private var engine: AetherEngine?
     private var gate: LiveTVGlassProbeGate?
     private var generation: UInt64 = 0
+    /// Whether the engine has opened a stream that was not refused and is not stopped yet.
+    private var holdsStream = false
 
     init(profileID: String) {
         self.profileID = profileID
@@ -370,8 +372,10 @@ private enum LiveTVGlassProbeAttempt {
             guard generation == gen else { return }
             let (outcome, sample) = await probeOne(channels[index], engine: engine, model: model)
             guard generation == gen else { return }
+            if outcome == .refused { holdsStream = false }
             // Stopped after each channel, before the next load.
             engine.stop(resetDisplayCriteria: false)
+            noteStreamStop()
             if let sample { pending[index] = sample }
             for committed in machine.record(index: index, outcome: outcome) {
                 if let sample = pending[committed] {
@@ -408,6 +412,7 @@ private enum LiveTVGlassProbeAttempt {
         let failed = LiveTVGlassStreamQuality(width: nil, height: nil, frameRate: nil, result: .failed, source: .probe)
         // 2.3 T9: an open the viewer did not ask for: its own sid, no X-NH-Replaces (Android backgroundOpenHeaders).
         let headers = LiveTVGlassOpenSids.merged(resolved.headers, with: LiveTVGlassOpenSids.shared.backgroundOpenHeaders())
+        holdsStream = true
         switch await attempt(engine: engine, url: resolved.url, headers: headers) {
         case .picture(let width, let height, let frameRate):
             let sample = LiveTVGlassStreamQuality(
@@ -530,10 +535,16 @@ private enum LiveTVGlassProbeAttempt {
         task = nil
         gate = nil
         engine?.stop(resetDisplayCriteria: false)
-        if engine != nil { SportsStreamStops.shared.note() } // 2.6 T9
+        noteStreamStop()
         engine = nil
         running = false
         endMessage = message
+    }
+
+    /// Notes the end of a stream for an open from Sports (2.6 T9); a refused open held none (2.6 T25).
+    private func noteStreamStop() {
+        if holdsStream { SportsStreamStops.shared.note() }
+        holdsStream = false
     }
 
     private func record(_ incoming: LiveTVGlassStreamQuality, key: String) {

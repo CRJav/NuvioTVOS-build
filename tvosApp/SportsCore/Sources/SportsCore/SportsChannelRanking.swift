@@ -90,7 +90,7 @@ private struct SportsChannelRanking {
         }
 
         // "UK: ..." is the feed of another country.
-        let network = name.words.first == "uk" ? nil : networks.first { $0.matches(name) }
+        let network = name.words.first == "uk" ? nil : network(of: name)
         let isNetworkChannel = network != nil || (finder.isRace && SportsRaceSession.isFormula1Channel(name))
         guard !reasons.isEmpty || isNetworkChannel else { return nil }
         let isEventListing = name.isEventListing
@@ -110,9 +110,22 @@ private struct SportsChannelRanking {
         guard !reasons.isEmpty else { return nil }
         let match = SportsChannelMatch(
             key: candidate.key, providerID: candidate.providerID, channelName: candidate.channelName, reasons: reasons,
-            score: score, network: network?.name, namesOnlyPlaces: max(guideStrength, nameStrength) == .places
+            score: score, network: network?.name, namesOnlyPlaces: max(guideStrength, nameStrength) == .places,
+            isOneOfManyGames: !finder.competition.isCollege && network?.showsManyGames == true
         )
         return Entry(match: match, name: name, isEventListing: isEventListing, place: place, guessedNetwork: guessedNetwork)
+    }
+
+    /// The network of the game that a channel's name fits best, by the longest pattern: "SEC Network+ 12" is SECN+ and not
+    /// SECN, whatever ESPN's order. Of equal ones a service with many games comes first, as it makes less sure.
+    private func network(of name: SportsTitle) -> SportsNetwork? {
+        var best: (network: SportsNetwork, length: Int)?
+        for network in networks {
+            guard let length = network.matchLength(in: name) else { continue }
+            if let best, (length, network.showsManyGames ? 1 : 0) <= (best.length, best.network.showsManyGames ? 1 : 0) { continue }
+            best = (network, length)
+        }
+        return best?.network
     }
 }
 
@@ -207,7 +220,7 @@ extension SportsChannelMatch {
     fileprivate func adding(_ reason: SportsMatchReason) -> SportsChannelMatch {
         SportsChannelMatch(
             key: key, providerID: providerID, channelName: channelName, reasons: reasons.union([reason]), score: score,
-            network: network, namesOnlyPlaces: namesOnlyPlaces
+            network: network, namesOnlyPlaces: namesOnlyPlaces, isOneOfManyGames: isOneOfManyGames
         )
     }
 }
