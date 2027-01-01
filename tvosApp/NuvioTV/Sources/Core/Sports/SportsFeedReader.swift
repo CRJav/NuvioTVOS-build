@@ -158,9 +158,10 @@ extension SportsFeedReader {
         return SportsLoad(value: base.merged(with: fresh).inWindow(window), marks: marks)
     }
 
-    /// What a poster of the start page shows next. `starredSoccer` leagues come before the others.
+    /// What a poster of the start page shows next. `starredSoccer` leagues come before the others. `lastGames` are those of the
+    /// poster's last answer: the day of a soccer game that was still on is read too, as after midnight it is no longer today's.
     nonisolated func posterNext(
-        _ poster: SportsPoster, starredSoccer: Set<String>, zone: TimeZone, force: Bool = false
+        _ poster: SportsPoster, starredSoccer: Set<String>, lastGames: [SportsGame] = [], zone: TimeZone, force: Bool = false
     ) async -> SportsPosterNext {
         switch poster.page {
         case .teamLeague:
@@ -170,7 +171,9 @@ extension SportsFeedReader {
             let load = await gameDays(poster.leagueKeys.prefix(1).compactMap { Self.currentDay(leagueKey: $0) }, force: force)
             return SportsPosterNext(next: load.value.nextGame.map { .game($0) }, games: load.value, marks: load.marks)
         case .soccer:
-            let load = await soccerDays(SportsFixtureFilter.today.feedDays(now: now(), zone: zone), force: force)
+            let today = SportsFixtureFilter.today.feedDays(now: now(), zone: zone)
+            let liveDays = Set(lastGames.filter { $0.state == .live }.map(\.feedDay)).subtracting(today)
+            let load = await soccerDays(liveDays.sorted() + today, force: force)
             let leagues = load.value.groupedBySoccerLeague(starred: starredSoccer)
             let next = leagues.lazy.compactMap(\.games.nextGame).first
             return SportsPosterNext(next: next.map { .game($0) }, games: load.value, marks: load.marks)

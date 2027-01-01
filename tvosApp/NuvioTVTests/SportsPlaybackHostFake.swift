@@ -9,14 +9,26 @@ import SportsCore
     enum Answer { case stream, empty, failure }
 
     var mayOpen = true
-    /// `end a`, `resolve a`, `pip a`, `wait`, `open a`: channels by their name.
+    /// `end a`, `resolve a`, `pip a`, `wait`, `open a`: channels by their name. For a finished game `end all`, `film`, `wait`,
+    /// `open film`.
     private(set) var calls: [String] = []
     /// By channel name; a stream for any other.
     var answers: [String: Answer] = [:]
-    /// `resolve` or `wait`.
+    /// `resolve`, `wait`, `film`, or one of `questions`.
     var held: Set<String> = []
     private(set) var game: (any SportsPlayerQuestion)?
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [(name: String, call: CheckedContinuation<Void, Never>)] = []
+
+    /// What the window of a finished game asked: `providers`, `recordings`, `number a`, `replay`.
+    private(set) var questions: [String] = []
+    var recordableProviderIDs: Set<String> = []
+    var recordings: [SportsRecording] = []
+    /// The recording server's numbers by channel name.
+    var numbers: [String: Int64] = [:]
+    var replay: SportsReplay?
+    var places: SportsReplayPlaces?
+    var filmAnswer = Answer.stream
+    private(set) var film: SportsFilm?
 
     var opened: [String] { calls.filter { $0.hasPrefix("open ") } }
     var isHolding: Bool { !waiting.isEmpty }
@@ -25,8 +37,18 @@ import SportsCore
         held = []
         let waiting = waiting
         self.waiting = []
-        for call in waiting { call.resume() }
+        for call in waiting { call.call.resume() }
     }
+
+    /// Lets only `name` go on.
+    func release(_ name: String) {
+        held.remove(name)
+        let released = waiting.filter { $0.name == name }
+        waiting.removeAll { $0.name == name }
+        for call in released { call.call.resume() }
+    }
+
+    func isHolding(_ name: String) -> Bool { waiting.contains { $0.name == name } }
 
     func endOtherStreams(for option: SportsChannelOption) { calls.append("end \(option.channel.name)") }
 
@@ -58,8 +80,59 @@ import SportsCore
         self.game = game
     }
 
+    // MARK: A finished game
+
+    var endedSources: SportsEndedSources {
+        SportsEndedSources(
+            recordableProviderIDs: {
+                await self.ask("providers")
+                return self.recordableProviderIDs
+            },
+            recordings: {
+                await self.ask("recordings")
+                return self.recordings
+            },
+            recordingChannelID: { channel in
+                await self.ask("number \(channel.name)")
+                return self.numbers[channel.name]
+            },
+            replay: { _ in
+                await self.ask("replay")
+                return self.replay
+            }
+        )
+    }
+
+    func endOtherStreams() { calls.append("end all") }
+
+    func film(for choice: SportsEndedChoice, title: String) async throws -> SportsFilm? {
+        calls.append("film")
+        await hold("film")
+        switch filmAnswer {
+        case .empty: return nil
+        case .failure: throw NoStream()
+        case .stream: break
+        }
+        let url = URL(string: "http://192.0.2.1/film")!
+        switch choice {
+        case .recording(let recording): return .recording(recording, title: title, url: url, headers: ["A": "b"])
+        case .replay(let replay): return .replay(replay, title: title, url: url, headers: [:], places: places)
+        case .playFromStart(let found): return .playFromStart(found, title: title, url: url, headers: [:])
+        }
+    }
+
+    func open(_ film: SportsFilm) {
+        calls.append("open film")
+        self.film = film
+    }
+
+    private func ask(_ question: String) async {
+        questions.append(question)
+        await hold(question)
+    }
+
     private func hold(_ name: String) async {
         guard held.contains(name) else { return }
-        await withCheckedContinuation { waiting.append($0) }
+        await withCheckedContinuation { waiting.append((name, $0)) }
     }
 }

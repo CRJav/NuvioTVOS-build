@@ -10,9 +10,24 @@ struct SportsSettings: Hashable, Sendable {
     var starredSoccerLeagues: Set<String> = []
     var showsScoreSpoilers = false
     var choosesChannelOnClick = false
-    /// Source ids as last ordered; `SportsSettingsStore.providerOrder(for:)` fits them to the providers there are.
+    /// Source ids as last ordered; `providerOrder(for:)` fits them to the providers there are.
     var providerOrder: [String] = []
     var homeCity = ""
+
+    /// The providers in the viewer's order, then those added since in the order given (that of the provider list).
+    /// A removed provider is left out.
+    func providerOrder(for sourceIDs: [String]) -> [String] {
+        let stored = providerOrder.filter(sourceIDs.contains)
+        return stored + sourceIDs.filter { !stored.contains($0) }
+    }
+
+    /// The order with `id` one place up (-1) or down (1); nil at that end, or when there is no such provider.
+    func providerOrder(for sourceIDs: [String], moving id: String, by step: Int) -> [String]? {
+        var order = providerOrder(for: sourceIDs)
+        guard let from = order.firstIndex(of: id), order.indices.contains(from + step) else { return nil }
+        order.swapAt(from, from + step)
+        return order
+    }
 }
 
 /// The Sports settings in the profile's suite, under the keys of `LiveTVGlassStores` (which forgets them with the profile).
@@ -59,11 +74,9 @@ struct SportsSettingsStore {
 
     var homeCity: String { defaults.string(forKey: LiveTVGlassStores.sportsHomeCityKey) ?? "" }
 
-    /// The providers in the viewer's order, then those added since in the order given (that of the provider list).
-    /// A removed provider is left out, but stays stored.
+    /// `SportsSettings.providerOrder(for:)` of what is stored now.
     func providerOrder(for sourceIDs: [String]) -> [String] {
-        let stored = storedProviderOrder.filter(sourceIDs.contains)
-        return stored + sourceIDs.filter { !stored.contains($0) }
+        SportsSettings(providerOrder: storedProviderOrder).providerOrder(for: sourceIDs)
     }
 
     func setFollowedTeams(_ teams: [FollowedSportsTeam]) {

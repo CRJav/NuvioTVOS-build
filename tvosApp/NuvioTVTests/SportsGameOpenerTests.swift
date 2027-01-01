@@ -23,7 +23,7 @@ final class SportsGameOpenerTests: XCTestCase {
                 channels: SportsChannels(
                     profileID: profileID, now: { feed.now }, sleep: { try await feed.sleep($0) }, makeLineup: { lineup }
                 ),
-                memory: memory, now: { feed.now }
+                recorder: SportsRecorderFake(), memory: memory, now: { feed.now }
             )
             model.opener.host = host
         }
@@ -179,9 +179,8 @@ final class SportsGameOpenerTests: XCTestCase {
             if isHeld { stage.model.opener.hold(game(), key: card) } else { stage.model.opener.press(game(), key: card) }
             await finished(stage)
             guard case .ended(let ended, let openerKey) = stage.model.window else { return XCTFail("no window") }
-            XCTAssertEqual(ended.state, .finished)
+            XCTAssertEqual(ended.game.state, .finished)
             XCTAssertEqual(openerKey, card)
-            XCTAssertEqual(stage.model.channels.searchCount, 0)
             XCTAssertEqual(stage.host.calls, [])
             await waitUntil("the page again") { stage.feed.asked.count > 1 && !stage.model.data.isLoading }
             stage.model.setShown(false)
@@ -194,7 +193,7 @@ final class SportsGameOpenerTests: XCTestCase {
         await press(game("1", .finished), stage)
         guard case .ended = stage.model.window else { return XCTFail("no window") }
         XCTAssertEqual(stage.feed.asked, [])
-        XCTAssertEqual(stage.model.channels.searchCount, 0)
+        XCTAssertEqual(stage.host.calls, [])
         stage.model.setShown(false)
     }
 

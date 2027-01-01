@@ -206,11 +206,14 @@ private struct NoTMDB: CalendarHTTPClient {
 }
 
 private final class LookupRepository: CatalogRepository, @unchecked Sendable {
-    private(set) var asked: [String] = []
+    /// Lookups of one batch run at the same time; without the lock one of two entries can be lost.
+    private let lock = NSLock()
+    private var stored: [String] = []
+    var asked: [String] { lock.withLock { stored } }
 
     func getHomeCatalogs() async throws -> [NuvioCatalog] { [] }
     func getMetadata(id: String, type: String) async throws -> NuvioMeta {
-        asked.append(id)
+        lock.withLock { stored.append(id) }
         return NuvioMeta(id: id, name: id, type: type)
     }
 

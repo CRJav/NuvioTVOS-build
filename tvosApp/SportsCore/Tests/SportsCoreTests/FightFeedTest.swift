@@ -359,4 +359,20 @@ final class FightFeedTest: XCTestCase {
     func testThePerCategoryCutKeepsTheFirstNamesRowsFirst() {
         XCTAssertEqual(titles(twoAccounts, limit: 2), ["UFC Fight Night 293: C vs. D (2026)", "UFC 327: A vs. B (2026)"])
     }
+
+    // MARK: - Several categories
+
+    func testSeveralCategoriesAreSortedAgainBySourceThenNewest() {
+        let pfl = "Replays · PFL/Bellator · Alpha TV"
+        let replays = [
+            replay("UFC 300", added: 100), replay("UFC 301", added: 300), replay("UFC 302", added: 900, in: beta),
+            replay("PFL 5", added: 200, in: pfl), replay("PFL 6", added: 400, in: pfl),
+        ]
+        let listed = FightReplay.list(replays, categories: [.ufc, .pflBellator])
+        XCTAssertEqual(listed.map(\.title), ["UFC 301", "UFC 300", "UFC 302", "PFL 6", "PFL 5"])
+        let all = FightReplay.newestFirst(listed)
+        XCTAssertEqual(all.map(\.title), ["PFL 6", "UFC 301", "PFL 5", "UFC 300", "UFC 302"])
+        // The page sorts once and filters after that.
+        XCTAssertEqual(all.filter { $0.category == .ufc }, FightReplay.newestFirst(listed.filter { $0.category == .ufc }))
+    }
 }

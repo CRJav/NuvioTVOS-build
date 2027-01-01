@@ -1477,10 +1477,17 @@ class PlayerViewModel: ObservableObject {
         )
     }
 
+    /// 2.6 T13: a film opened from Sports. Its title stays the game's: no service is asked by name, and the file's own
+    /// names stay off the screen.
+    private var isGameFilm: Bool {
+        guard let url = activeStreamURL else { return false }
+        return IPTVFilmStart.shared.kind(of: url) == .game
+    }
+
     /// Reads the engine's error while it is still there. A later path of the same failure may find none: the first stays.
     private func noteProviderFilmFailure() {
         guard let url = activeStreamURL, let copy = activeProviderFilmCopy,
-              IPTVFilmStart.shared.kind(of: url) != .library else { return }
+              ![.library, .game].contains(IPTVFilmStart.shared.kind(of: url)) else { return }
         let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
         let sentence = IPTVFilmErrorWords.message(info: info, providerName: copy.providerName)
         guard sentence != nil || providerFilmFailure?.url != url else { return }
@@ -1845,6 +1852,7 @@ class PlayerViewModel: ObservableObject {
             }
             if activeSourceID == nil { activeSourceID = pipManager.activeContext?.sourceID }
             self.sessionCoordinator = activeCoord
+            pipManager.onSessionEnd = nil // 2.6 T13: this view model notes a replay's place again
             bindSessionCoordinatorCallbacks()
             self.activeEngineKind = activeCoord.activeBackend
             self.hasLoaded = true
@@ -2565,7 +2573,7 @@ class PlayerViewModel: ObservableObject {
         meta: NuvioMeta,
         isStandalonePlaybackSession: Bool
     ) {
-        guard !isStandalonePlaybackSession, !isLiveStream else { return }
+        guard !isStandalonePlaybackSession, !isLiveStream, !isGameFilm else { return }
         let needsPoster = meta.posterUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         let needsExternalIdentity = (meta.imdbId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             && SubtitleLookupResolver.isSyntheticPlaybackID(meta.id)
@@ -5786,8 +5794,9 @@ class PlayerViewModel: ObservableObject {
     func syncTracks() {
         let c = engine
 
+        let isGameFilm = self.isGameFilm
         let latestAudioTracks = c.audioTracks.map {
-            AudioTrack(id: "\($0.id)", name: $0.title,
+            AudioTrack(id: "\($0.id)", name: isGameFilm ? Self.trackNameWithoutFileTitle($0) : $0.title,
                        language: $0.lang, isSelected: $0.selected,
                        languageName: $0.languageName, detail: $0.detail)
         }
@@ -5806,7 +5815,7 @@ class PlayerViewModel: ObservableObject {
             externalAudioTracks = []
         }
 
-        let latestChapters = c.chapters
+        let latestChapters = isGameFilm ? PlaybackChapters.withoutNames(c.chapters) : c.chapters
         // The next episode can have the very same chapters.
         if !PlaybackChapters.isSameList(chapters, latestChapters) || (needsChapterSkipIntervals && !c.isPlayerLoading) {
             needsChapterSkipIntervals = false
@@ -5823,7 +5832,7 @@ class PlayerViewModel: ObservableObject {
             let title = externalLabel.flatMap { $0.isEmpty ? nil : $0 } ?? track.title
             return SubtitleTrack(
                 id: "\(track.id)",
-                name: title,
+                name: isGameFilm ? Self.trackNameWithoutFileTitle(track) : title,
                 language: track.lang,
                 isSelected: !isPrimaryGeneratedSubtitleSelected && track.selected,
                 isSecondarySelected: !isSecondaryGeneratedSubtitleSelected && track.secondarySelected,
@@ -5873,6 +5882,12 @@ class PlayerViewModel: ObservableObject {
         guard c === engine else { return }
         applyAudioPreferenceIfNeeded()
         applySubtitlePreferenceIfNeeded()
+    }
+
+    /// A track's label can be any text from the file: the language instead, else the number.
+    private static func trackNameWithoutFileTitle(_ track: PlaybackTrackInfo) -> String {
+        let language = SubtitleLanguagePreferences.humanLanguageName(from: track.lang)
+        return language.isEmpty ? L10n.format("player_track_format", fallback: "Track %d", track.index + 1) : language
     }
 
     // MARK: - Transport
@@ -6437,6 +6452,34 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// 2.6 T13: nobody calls `saveProgress` while Picture in Picture plays, so a replay from Sports leaves its place now
+    /// and again when that session ends. Does nothing for every other film.
+    func parkReplayPlaceForPictureInPicture() {
+        let manager = PictureInPictureManager.shared
+        guard let key = SportsFilm.placeKey(ofMetaID: activeMeta?.id), isUntrackedPlaybackSession, !isLiveStream,
+              manager.activeCoordinator === sessionCoordinator else { return }
+        noteReplayPlace()
+        let parked = replayPlaceTime
+        let isReplacement = didDetectReplacementStream || loadedStreamLooksLikeReplacement()
+        let isResumeDone = isReplayResumeDone
+        manager.onSessionEnd = { [weak coordinator = sessionCoordinator] in
+            guard let sessionCoordinator = coordinator else { return }
+            let engine = sessionCoordinator.activeEngine
+            var latest: PlayerTime?
+            if engine.hasCoherentTimeSample, !engine.isPlayerLoading, engine.durationMs > 0 {
+                let duration = Double(engine.durationMs) / 1000
+                let isAtEnd = engine.isPlayerEnded || engine.isAtEndOfFile
+                latest = PlayerTime(current: isAtEnd ? duration : Double(engine.positionMs) / 1000, duration: duration)
+            }
+            guard let time = PlayerReplayPlace.time(
+                seekCheckpoint: nil, lastStable: latest ?? parked,
+                isSaveSuspended: sessionCoordinator.isProgressSaveSuspended,
+                isReplacementStream: isReplacement, isResumeDone: isResumeDone
+            ) else { return }
+            PlayerReplayPlace.note(key, at: time, profileID: sessionCoordinator.playbackCompletionTracker?.profileID)
+        }
+    }
+
     private func shutdown(preservingPictureInPicture: Bool) {
         guard !didShutdown else { return }
         if preservingPictureInPicture && PictureInPictureManager.shared.isPictureInPictureActive {
@@ -6447,6 +6490,7 @@ class PlayerViewModel: ObservableObject {
             controlsHideTimer = nil
             cancelPauseOverlaySchedule()
             parkRecordingAuthRenewalForPictureInPicture() // 2.4 T20 (R3-1); the PlayerView's onDisappear parks first
+            parkReplayPlaceForPictureInPicture() // 2.6 T13
             return
         }
         trackingAddonReporter.stop(timingFor: trackingAddonItem, currentTime: time.current, duration: time.duration)
@@ -8686,8 +8730,8 @@ class PlayerViewModel: ObservableObject {
         resetAudioSync()
         resetGeneratedSubtitles()
         SeekPreviewDiagnostics.shared.updateSync("")
-        // 2.5 T9: nor for a provider's film copy: its reader would be a second connection.
-        guard !isTrailerPlaybackSession, activeProviderFilmCopy == nil else {
+        // 2.5 T9: nor for a provider's film copy: its reader would be a second connection. 2.6 T13: nor for one from Sports.
+        guard !isTrailerPlaybackSession, activeProviderFilmCopy == nil, !isGameFilm else {
             subtitleAutoSyncPlayback = nil
             return
         }
@@ -13335,7 +13379,8 @@ class PlayerViewModel: ObservableObject {
             ?? (targetMeta?.id.hasPrefix("tt") == true ? targetMeta?.id : nil)
             ?? (targetEpisode?.id.hasPrefix("tt") == true ? targetEpisode?.id : nil)
         let resolvedImdb = contentImdbId?.split(separator: ":").first.map(String.init)
-        let resolvedTitle = targetMeta?.name ?? title
+        // 2.6 T13: InSight searches TMDB by this title when there is no id; an empty one ends that search.
+        let resolvedTitle = isGameFilm ? "" : targetMeta?.name ?? title
 
         let isAnime = (targetMeta?.isAnime == true)
             || (targetMeta?.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "anime")
@@ -13843,6 +13888,27 @@ class PlayerViewModel: ObservableObject {
         saveProgress(force: false, isPeriodicHeartbeat: true)
     }
 
+    private var isReplayResumeDone: Bool { didApplyResume || (pendingResumeSeconds ?? 0) <= 5 }
+
+    /// The same time as `saveProgress` takes, but never the unconfirmed `time`: a replay has no second guard after it.
+    private var replayPlaceTime: PlayerTime? {
+        let checkpoint = explicitSeekProgressCheckpoint.flatMap {
+            Date().timeIntervalSince($0.createdAt) < Self.explicitSeekSettleWindow ? $0.time : nil
+        }
+        return PlayerReplayPlace.time(
+            seekCheckpoint: checkpoint, lastStable: lastStablePlaybackTime,
+            isSaveSuspended: sessionCoordinator.isProgressSaveSuspended,
+            isReplacementStream: didDetectReplacementStream || loadedStreamLooksLikeReplacement(),
+            isResumeDone: isReplayResumeDone
+        )
+    }
+
+    private func noteReplayPlace() {
+        guard let key = SportsFilm.placeKey(ofMetaID: activeMeta?.id), isUntrackedPlaybackSession,
+              let time = replayPlaceTime else { return }
+        PlayerReplayPlace.note(key, at: time, profileID: sessionCoordinator.playbackCompletionTracker?.profileID)
+    }
+
     func markWatchPartySharedSource() { usesWatchPartySharedSource = true }
 
     func saveProgress(
@@ -13859,6 +13925,7 @@ class PlayerViewModel: ObservableObject {
             print("[ContinueWatching][Player] saveProgress skipped: isLiveStream=true")
             return
         }
+        noteReplayPlace() // 2.6 T13: no-op but for a replay from Sports
         guard isTrackablePlayback else { return }
         // Never persist progress during an Aether→MPV handoff.
         if sessionCoordinator.isProgressSaveSuspended {

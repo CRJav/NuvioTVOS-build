@@ -120,9 +120,25 @@ final class IPTVXtreamLoadDiagnostic: @unchecked Sendable {
     }
 }
 
+struct IPTVXtreamFolder: Hashable, Sendable {
+    let id: String
+    let name: String
+}
+
+struct IPTVXtreamFolderFilm: Hashable, Sendable {
+    let streamID: String
+    let name: String
+    let containerExtension: String?
+    /// Nil when the server sends none, 0 or something unreadable.
+    let added: Date?
+}
+
 struct IPTVXtreamClient {
     private let session: URLSession
     private static let maxBytes = 64 * 1024 * 1024
+    /// For one film folder, which is read while the viewer waits. The largest replay folder measured had 1,101,176 bytes
+    /// (2026-12-31, docs/reviews/phase2.6-replay-folders.md).
+    static let maxFolderBytes = 8 * 1024 * 1024
 
     init(session: URLSession = IPTVAuthenticatedSession.shared) { self.session = session }
 
@@ -203,7 +219,7 @@ struct IPTVXtreamClient {
         }
     }
 
-    private func request(credentials: IPTVXtreamCredentials, action: String?, extra: [URLQueryItem] = [], step: String = "Xtream request", diagnostic: IPTVXtreamLoadDiagnostic? = nil) async throws -> Data {
+    private func request(credentials: IPTVXtreamCredentials, action: String?, extra: [URLQueryItem] = [], step: String = "Xtream request", diagnostic: IPTVXtreamLoadDiagnostic? = nil, maximumBytes: Int = Self.maxBytes) async throws -> Data {
         guard let url = Self.apiURL(credentials: credentials, action: action, extra: extra) else {
             diagnostic?.record(step: step, result: "invalid configuration")
             throw IPTVXtreamError.invalidConfiguration
@@ -232,7 +248,7 @@ struct IPTVXtreamClient {
             let result = try await IPTVBoundedDataDownloader.download(
                 request,
                 in: session,
-                maximumBytes: Self.maxBytes,
+                maximumBytes: maximumBytes,
                 redirectObserver: redirectObserver
             )
             diagnostic?.record(step: step, result: "HTTP \(result.httpResponse.statusCode)")
@@ -318,6 +334,35 @@ struct IPTVXtreamClient {
             return "mp4"
         }
         return cleaned
+    }
+
+    /// The film folders, named and ordered as sent.
+    func loadVODFolders(credentials: IPTVXtreamCredentials) async throws -> [IPTVXtreamFolder] {
+        let data = try await request(credentials: credentials, action: "get_vod_categories")
+        return try JSONDecoder().decode(BoundedArray<Lossy<Category>>.self, from: data).values.compactMap { row in
+            guard let id = row.value?.id.value, !id.isEmpty, let name = row.value?.name else { return nil }
+            return IPTVXtreamFolder(id: id, name: name)
+        }
+    }
+
+    /// The films of one folder, named as sent. Throws `.tooLarge` over `maxFolderBytes`.
+    func loadVODFolderFilms(credentials: IPTVXtreamCredentials, folderID: String) async throws -> [IPTVXtreamFolderFilm] {
+        let data = try await request(
+            credentials: credentials, action: "get_vod_streams",
+            extra: [URLQueryItem(name: "category_id", value: folderID)], maximumBytes: Self.maxFolderBytes
+        )
+        return try JSONDecoder().decode(BoundedArray<Lossy<FolderFilm>>.self, from: data).values.compactMap { row in
+            guard let film = row.value, let id = film.streamID.value, !id.isEmpty, let name = film.name else { return nil }
+            return IPTVXtreamFolderFilm(
+                streamID: id, name: name, containerExtension: film.containerExtension, added: Self.date(epoch: film.added?.value)
+            )
+        }
+    }
+
+    private static func date(epoch raw: String?) -> Date? {
+        guard let raw, let seconds = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              seconds.isFinite, seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     func loadVODMovies(
@@ -657,6 +702,16 @@ struct IPTVXtreamClient {
             case tmdb
             case tmdbID = "tmdb_id"
             case year
+        }
+    }
+
+    private struct FolderFilm: Decodable {
+        let streamID: FlexibleValue
+        let name: String?
+        let containerExtension: String?
+        let added: FlexibleValue?
+        enum CodingKeys: String, CodingKey {
+            case streamID = "stream_id", name, containerExtension = "container_extension", added
         }
     }
 

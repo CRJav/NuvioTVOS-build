@@ -40,10 +40,11 @@ enum SportsStatusLine: Equatable, Sendable {
         }
     }
 
+    /// Of a team its own name; a league followed as a whole is a team too, with the league's name.
     private static func name(of source: SportsReadSource) -> String? {
         switch source {
         case .league(let key): return leagueName(key)
-        case .team(let team): return leagueName(team.leagueKey)
+        case .team(let team): return team.name
         case .soccer: return SportsPoster.poster(forKey: "futbol")?.title
         case .poster(let key): return SportsPoster.poster(forKey: key)?.title
         }

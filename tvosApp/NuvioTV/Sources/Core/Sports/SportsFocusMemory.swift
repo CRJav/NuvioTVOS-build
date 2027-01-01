@@ -31,6 +31,9 @@ struct SportsFocusMemory {
         key = focus
     }
 
+    /// Whether the highlight is on `key`, or will be given back to it once the page is reachable again.
+    func holds(_ key: SportsFocusKey) -> Bool { self.key == key }
+
     /// The key to claim when the page is reachable again, if the highlight was in the page when it was covered; else nil.
     mutating func noteReachable(_ isReachable: Bool) -> SportsFocusKey? {
         let isBack = isReachable && !self.isReachable

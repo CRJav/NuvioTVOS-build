@@ -154,6 +154,8 @@ final class PlaybackSessionCoordinator: ObservableObject {
             && !PlaybackBackendPolicy.isDiscImage(request.videoURL.absoluteString, filename: request.filename)
             // 2.5 T9: the cache opens connections of its own; a Live TV provider's film has one.
             && IPTVFilmPlayedCopy.of(request.videoURL.absoluteString) == nil
+            // 2.6 T13: a film from Sports too, whose provider the line above knows only with "Use VOD" on.
+            && IPTVFilmStart.shared.kind(of: request.videoURL.absoluteString) != .game
     }
 
     func beginNewPlaybackCompletionSession(
@@ -877,8 +879,11 @@ final class PlaybackSessionCoordinator: ObservableObject {
             return
         }
         // 2.5 T9: the provider refused its film or didn't answer: MPV would only ask it again, and Android's words be lost.
-        if let url = lastRequest?.videoURL.absoluteString, let copy = IPTVFilmPlayedCopy.of(url),
-           IPTVFilmErrorWords.message(info: aetherController?.engine.errorInfo, providerName: copy.providerName) != nil {
+        // 2.6 T13: the same for a film from Sports; its name is not needed, only whether there are words.
+        if let url = lastRequest?.videoURL.absoluteString,
+           let providerName = IPTVFilmPlayedCopy.of(url)?.providerName
+               ?? (IPTVFilmStart.shared.kind(of: url) == .game ? "" : nil),
+           IPTVFilmErrorWords.message(info: aetherController?.engine.errorInfo, providerName: providerName) != nil {
             print("[PlaybackCoordinator] terminal Aether error from a film's provider; no MPV fallback")
             lastLoadError = message
             return

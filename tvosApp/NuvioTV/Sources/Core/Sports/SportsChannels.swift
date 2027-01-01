@@ -200,6 +200,44 @@ extension SportsChannels {
 // MARK: - The lookup
 
 extension SportsChannels {
+    /// Some provider's channels are being loaded for the first time, so a game's channel may still come.
+    var isFirstLoadRunning: Bool { lineup?.isFirstLoadRunning ?? false }
+
+    /// The channels that show `game` as the lineup is now: unlike `lookup` it waits for no load and starts none.
+    /// Nil when nothing may be read, or the caller is cancelled.
+    func options(for game: SportsGame) async -> [SportsChannelOption]? {
+        checkPermission()
+        guard isReading, let lineup else { return nil }
+        return await search(game, lineup, visit)
+    }
+
+    /// The providers that are turned on. None while closed or switched off.
+    var enabledProviderIDs: Set<UUID> { Set((lineup?.sportsPicture.access.sources ?? []).map(\.id)) }
+
+    /// The channels of `providerIDs` that may record `game`, as the lineup is now: like `options(for:)` it waits for no load and
+    /// starts none, and nothing is kept. Nil when nothing may be read, or the caller is cancelled.
+    func recordingOptions(for game: SportsGame, providerIDs: Set<UUID>) async -> [SportsChannelOption]? {
+        checkPermission()
+        guard isReading, let lineup else { return nil }
+        let visit = visit
+        while isCurrent(visit) {
+            let picture = lineup.sportsPicture
+            let terms = terms(for: picture)
+            let now = now()
+            let search = Task.detached(priority: .userInitiated) {
+                picture.recordingOptions(
+                    for: game, providerIDs: providerIDs, providerOrder: terms.providerOrder, homeCity: terms.homeCity, now: now
+                )
+            }
+            let options = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+            guard isCurrent(visit) else { return nil }
+            // As in `search`, and a folder locked meanwhile.
+            let latest = lineup.sportsPicture
+            if let options, latest.lockedFolders == picture.lockedFolders, self.terms(for: latest) == terms { return options }
+        }
+        return nil
+    }
+
     /// The channels that show `game`. Without a sure one it waits for a first load, and for a game that may play now it loads the
     /// names again, `SportsReloadPauses.maxWait` at most in all; that load goes on by itself.
     func lookup(_ game: SportsGame) async -> SportsChannelAnswer {

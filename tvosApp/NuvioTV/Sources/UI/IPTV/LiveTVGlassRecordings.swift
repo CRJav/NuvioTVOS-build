@@ -41,6 +41,20 @@ struct LiveTVGlassRecordingsGate: View {
 struct LiveTVGlassRecordingPlayback: Sendable {
     let url: URL
     let authorization: String
+
+    /// For the Recordings page and Sports. Reads the recording's id, status and file path only, never its titles.
+    @MainActor
+    static func of(
+        _ recording: LiveTVGlassDvrRecording, profileID: String
+    ) async -> Result<LiveTVGlassRecordingPlayback, LiveTVGlassDvrError> {
+        await LiveTVGlassDvrLoginCenter.shared.withClient(profileID: profileID) {
+            client -> Result<LiveTVGlassRecordingPlayback, LiveTVGlassDvrError> in
+            // 2.4 T14 (R1-11): the final URL must pass the saved login's recording rule before the header exists.
+            guard let url = client.playbackURL(for: recording),
+                  LiveTVGlassDvrClient.isRecordingURL(url, serverUrl: client.serverBaseUrl) else { return .failure(.invalidServerUrl) }
+            return await client.authorizationValue().map { LiveTVGlassRecordingPlayback(url: url, authorization: $0) }
+        }
+    }
 }
 
 /// Android `LiveTvRecordingsViewModel` (`:91-214`) minus the copy parts.
@@ -181,14 +195,7 @@ final class LiveTVGlassRecordingsModel: ObservableObject {
     ) {
         let profileID = profileID
         Task { @MainActor in
-            let result = await LiveTVGlassDvrLoginCenter.shared.withClient(profileID: profileID) {
-                client -> Result<LiveTVGlassRecordingPlayback, LiveTVGlassDvrError> in
-                // 2.4 T14 (R1-11): the final URL must pass the saved login's recording rule before the header exists.
-                guard let url = client.playbackURL(for: recording),
-                      LiveTVGlassDvrClient.isRecordingURL(url, serverUrl: client.serverBaseUrl) else { return .failure(.invalidServerUrl) }
-                return await client.authorizationValue().map { LiveTVGlassRecordingPlayback(url: url, authorization: $0) }
-            }
-            switch result {
+            switch await LiveTVGlassRecordingPlayback.of(recording, profileID: profileID) {
             case .failure(let error):
                 self.actionError = error
             case .success(let playback):

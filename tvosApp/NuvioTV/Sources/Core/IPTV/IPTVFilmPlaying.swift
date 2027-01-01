@@ -49,6 +49,8 @@ final class IPTVFilmStart {
         case picked
         /// Started from the provider's own film list in the Library.
         case library
+        /// A recording, a replay or a play from start that Sports opened: the player shows and asks for no other name.
+        case game
     }
 
     static let shared = IPTVFilmStart()
@@ -71,7 +73,7 @@ final class IPTVFilmStart {
         switch kind {
         case .automatic: return false
         case .picked: return isProviderCopy
-        case .library: return true
+        case .library, .game: return true
         }
     }
 

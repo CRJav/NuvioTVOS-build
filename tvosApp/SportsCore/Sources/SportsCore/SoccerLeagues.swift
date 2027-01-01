@@ -55,6 +55,44 @@ extension Array where Element == SportsGame {
     }
 }
 
+/// A cell of the soccer fixtures, which stand in two columns with a league in each.
+public struct SoccerFixtureCell: Identifiable, Hashable, Sendable {
+    public enum Content: Hashable, Sendable {
+        case heading(SportsLeague, isStarred: Bool)
+        case game(SportsGame)
+        /// Keeps the place of a game or league that is not there.
+        case blank
+    }
+
+    /// Of a game the game's own id, so that it stays the same cell when it moves.
+    public let id: String
+    public let content: Content
+}
+
+extension Array where Element == SoccerLeagueGroup {
+    /// The leagues in pairs, side by side, as cells for two columns in reading order: the two headings, then the games row by
+    /// row. Every pair fills whole rows.
+    public func sideBySide() -> [SoccerFixtureCell] {
+        stride(from: 0, to: count, by: 2).flatMap { first in
+            let pair = [self[first], first + 1 < count ? self[first + 1] : nil]
+            let rows = pair.map { $0?.games.count ?? 0 }.max() ?? 0
+            return (-1..<rows).flatMap { row in
+                pair.enumerated().map { column, group in
+                    if let group, row < 0 {
+                        return SoccerFixtureCell(
+                            id: "heading_\(group.league.key)", content: .heading(group.league, isStarred: group.isStarred)
+                        )
+                    }
+                    if let group, row < group.games.count {
+                        return SoccerFixtureCell(id: group.games[row].id, content: .game(group.games[row]))
+                    }
+                    return SoccerFixtureCell(id: "blank_\(self[first].league.key)_\(row)_\(column)", content: .blank)
+                }
+            }
+        }
+    }
+}
+
 /// The row of league pills on the Fútbol page.
 public enum SoccerLeagueRow {
     /// The key of the "All leagues" pill.

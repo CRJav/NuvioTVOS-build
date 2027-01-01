@@ -283,6 +283,23 @@ final class SportsDataTests: XCTestCase {
         XCTAssertEqual(feed.count(soccerPath), 2)
     }
 
+    func testTheOwnerHearsOfTheStartPageOnly() async throws {
+        let data = makeData()
+        var calls: [Int] = []
+        data.startPageChanged = { calls.append(data.posters.count) }
+        await open(nflPage, data)
+        try settings().setShowsScoreSpoilers(true)
+        XCTAssertEqual(calls, [])
+        XCTAssertFalse(data.isStartPageRead)
+        await open(.start, data)
+        XCTAssertTrue(data.isStartPageRead)
+        XCTAssertEqual(calls, Array(1...10) + [10], "each poster and the end")
+        try settings().setShowsScoreSpoilers(false)
+        XCTAssertEqual(calls.count, 12)
+        data.setPlayerUp(true)
+        XCTAssertFalse(data.isStartPageRead)
+    }
+
     // MARK: Settings
 
     func testMyTeamsWithoutTeamsAsksNothingAndFollowsTheSettings() async throws {

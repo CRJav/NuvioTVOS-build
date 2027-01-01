@@ -5,8 +5,8 @@ import SwiftUI
 /// username), status line, the last Reload's result, the on/off dot at the top right, then the pills in a wrapping
 /// row. The page owns every action and the focus; the card only draws and reports which pill was pressed.
 /// "Refresh from provider" and its result line (2.4 T7) only on cards whose server is the saved Dispatcharr login's.
-/// The VOD line and the second pill row, "Use VOD" and "Movie list address" (2.5 T7), only on Xtream cards.
-/// Not here yet: "Replays" (2.6).
+/// The VOD line and the second pill row, "Use VOD", "Replays" (2.6 T13) and "Movie list address" (2.5 T7), only on
+/// Xtream cards.
 struct LiveTVGlassProviderCard: View {
     enum Action: Hashable {
         case toggle
@@ -17,6 +17,7 @@ struct LiveTVGlassProviderCard: View {
         case moveUp
         case moveDown
         case useVod
+        case replays
         case filmAddress
     }
 
@@ -37,6 +38,8 @@ struct LiveTVGlassProviderCard: View {
         /// Nil before the first try.
         let remembered: IPTVFilmRemembered?
         let usesVod: Bool
+        /// "Replays" (2.6 T13), independent of "Use VOD".
+        let usesReplays: Bool
         /// Whether an address of a film list is saved for its server; the address itself is never shown.
         let hasAddress: Bool
     }
@@ -150,7 +153,7 @@ struct LiveTVGlassProviderCard: View {
                     pill(.moveDown, icon: "arrow.down", text: L10n.string("livetv_cards_move_down", fallback: "Move Down"))
                 }
             }
-            // Android's second pill row; its "Replays" comes with 2.6.
+            // Android's second pill row.
             if let films {
                 LiveTVGlassPillFlow(spacing: 8) {
                     pill(
@@ -159,6 +162,13 @@ struct LiveTVGlassProviderCard: View {
                         text: films.usesVod
                             ? L10n.string("livetv_cards_use_vod_on", fallback: "Use VOD: On")
                             : L10n.string("livetv_cards_use_vod_off", fallback: "Use VOD: Off")
+                    )
+                    pill(
+                        .replays,
+                        icon: "sportscourt",
+                        text: films.usesReplays
+                            ? L10n.string("livetv_cards_sports_replays_on", fallback: "Replays: On")
+                            : L10n.string("livetv_cards_sports_replays_off", fallback: "Replays: Off")
                     )
                     pill(
                         .filmAddress,

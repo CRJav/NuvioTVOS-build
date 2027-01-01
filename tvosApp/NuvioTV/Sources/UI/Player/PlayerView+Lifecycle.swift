@@ -223,6 +223,7 @@ extension PlayerView {
                 } else {
                     // 2.4 T22 (R4-1): a recording's header renewal outlives this view through PiP (no-op otherwise).
                     viewModel.parkRecordingAuthRenewalForPictureInPicture()
+                    viewModel.parkReplayPlaceForPictureInPicture() // 2.6 T13 (no-op but for a replay from Sports)
                 }
             }
     }

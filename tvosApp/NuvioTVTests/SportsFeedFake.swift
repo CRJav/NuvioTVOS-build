@@ -124,6 +124,52 @@ final class SportsFeedFake: @unchecked Sendable {
     }
 }
 
+/// 2.6 T14: stands in for the search for fight replays. It answers with `found`, notes every search and can hold them open.
+final class SportsFightReplaysFake: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _found: [SportsFightReplay] = []
+    private var _asked: [[FightCategory]] = []
+    private var _isHeld = false
+    private var _cancelled = 0
+
+    var found: [SportsFightReplay] {
+        get { lock.withLock { _found } }
+        set { lock.withLock { _found = newValue } }
+    }
+    var isHeld: Bool {
+        get { lock.withLock { _isHeld } }
+        set { lock.withLock { _isHeld = newValue } }
+    }
+    var asked: [[FightCategory]] { lock.withLock { _asked } }
+    /// Searches that were cancelled while they were held.
+    var cancelled: Int { lock.withLock { _cancelled } }
+
+    func search(_ categories: [FightCategory]) async -> [SportsFightReplay] {
+        lock.withLock { _asked.append(categories) }
+        while isHeld {
+            do { try await Task.sleep(nanoseconds: 1_000_000) } catch {
+                lock.withLock { _cancelled += 1 }
+                return []
+            }
+        }
+        return found
+    }
+
+    /// Of Alpha, the first provider, or of Beta. `added`: seconds of 2001.
+    static func replay(_ title: String, in folder: String = "UFC", added: TimeInterval = 0, isBeta: Bool = false) -> SportsFightReplay {
+        let provider = isBeta ? "Beta" : "Alpha"
+        let replay = SportsReplay(
+            sourceID: UUID(uuidString: "00000000-0000-0000-0000-00000000000\(isBeta ? 2 : 1)")!, streamID: title,
+            containerExtension: "mkv"
+        )
+        return FightReplay(
+            id: SportsFightFilm(replay: replay, sourceLabel: provider), title: title,
+            added: Date(timeIntervalSinceReferenceDate: added), folderName: "\(folder) Replays", providerName: provider,
+            order: SportsReplayOrder(providerNames: ["Alpha", "Beta"])
+        )!
+    }
+}
+
 /// Small invented answers in ESPN's shape. All teams are made up.
 enum SportsFeedText {
     enum State: String {

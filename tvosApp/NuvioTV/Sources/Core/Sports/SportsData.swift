@@ -30,6 +30,7 @@ final class SportsData {
     /// `games` of the soccer page by league, starred leagues first.
     private(set) var soccerGroups: [SoccerLeagueGroup] = []
     private(set) var teams: [SportsTeam] = []
+    /// The cards arrive before the replays. While it is read again, the replays and the cards without one stay as they were.
     private(set) var fights = SportsFightPage()
     private(set) var status = SportsReadStatus()
     private(set) var isLoading = false
@@ -37,7 +38,11 @@ final class SportsData {
     private(set) var settings = SportsSettings()
     private(set) var visibility = SportsScoreVisibility(showsAllScores: false)
 
+    /// Called while the start page is open: after each poster, after the whole load and after a change of the settings.
+    @ObservationIgnored var startPageChanged: @MainActor () -> Void = {}
+
     @ObservationIgnored private let reader: SportsFeedReader
+    @ObservationIgnored private let fightReplays: FightReplaySource
     @ObservationIgnored private let memory: SportsSessionMemory
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let sleep: SportsFeedReader.Sleep
@@ -52,14 +57,21 @@ final class SportsData {
     /// Goes up with every load and every stop, so that a late result is known as one.
     @ObservationIgnored private var loadNumber = 0
     @ObservationIgnored private var loadBegan: Date?
+    /// The posters that landed since the last load began, with or without an answer.
+    @ObservationIgnored private var landedPosters: Set<String> = []
     /// Set while the open page needs a load that has not finished yet: whether that one is forced.
     @ObservationIgnored private var unfinishedForce: Bool?
     @ObservationIgnored private nonisolated(unsafe) var observer: (any NSObjectProtocol)?
 
-    /// `sleep` waits between two steps of an open page; tests pass their own.
+    /// Looks for the replays of these categories; what can't be read counts as empty.
+    typealias FightReplaySource = @Sendable (_ categories: [FightCategory]) async -> [SportsFightReplay]
+
+    /// `fightReplays` is the app's, which reads the providers. `sleep` waits between two steps of an open page; tests pass their
+    /// own.
     init(
         profileID: String,
         reader: SportsFeedReader = .shared,
+        fightReplays: @escaping FightReplaySource = { _ in [] },
         memory: SportsSessionMemory = .shared,
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping SportsFeedReader.Sleep = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
@@ -68,6 +80,7 @@ final class SportsData {
     ) {
         self.profileID = profileID
         self.reader = reader
+        self.fightReplays = fightReplays
         self.memory = memory
         self.now = now
         self.sleep = sleep
@@ -108,6 +121,7 @@ extension SportsData {
         self.page = page
         status = page == .start ? postersStatus : SportsReadStatus()
         loadBegan = nil
+        landedPosters = []
         unfinishedForce = false
         checkPermission()
     }
@@ -145,6 +159,14 @@ extension SportsData {
     /// The Refresh button: everything is asked again, whatever its age.
     func refresh() {
         needLoad(force: true)
+    }
+
+    /// The start page is open and may be read.
+    var isStartPageRead: Bool { page == .start && mayRead }
+
+    /// Every poster that can have games has landed in the current load of the start page, a failed read included.
+    var hasLandedAllGames: Bool {
+        SportsPoster.all.allSatisfy { $0.page == .fight || landedPosters.contains($0.key) }
     }
 
     private var mayRead: Bool {
@@ -222,13 +244,15 @@ extension SportsData {
         let number = loadNumber
         unfinishedForce = force
         loadBegan = now()
+        landedPosters = []
         isLoading = true
-        load = Task { [weak self, reader, settings, now, zone = zone()] in
+        load = Task { [weak self, reader, fightReplays, settings, posters, now, zone = zone()] in
             let content = await Self.content(
-                of: page, settings: settings, reader: reader, now: now, zone: zone, force: force
-            ) { key, next in
-                self?.land(next, posterKey: key, load: number)
-            }
+                of: page, settings: settings, last: posters, reader: reader, fightReplays: fightReplays, now: now, zone: zone,
+                force: force,
+                onPoster: { key, next in self?.land(next, posterKey: key, load: number) },
+                onCards: { self?.land(cards: $0, load: number) }
+            )
             self?.land(content, load: number)
         }
     }
@@ -245,10 +269,12 @@ extension SportsData {
         var marks: [SportsReadMark]? = []
     }
 
-    /// Reads a page, off the main actor: sorting a week of soccer by days takes a while.
+    /// Reads a page, off the main actor: sorting a week of soccer by days takes a while. `last`: the posters as they are.
     private nonisolated static func content(
-        of page: SportsDataPage, settings: SportsSettings, reader: SportsFeedReader, now: @Sendable () -> Date,
-        zone: TimeZone, force: Bool, onPoster: @escaping @MainActor @Sendable (String, SportsPosterNext) -> Void
+        of page: SportsDataPage, settings: SportsSettings, last: [String: SportsPosterNext], reader: SportsFeedReader,
+        fightReplays: @escaping FightReplaySource, now: @Sendable () -> Date, zone: TimeZone, force: Bool,
+        onPoster: @escaping @MainActor @Sendable (String, SportsPosterNext) -> Void,
+        onCards: @escaping @MainActor @Sendable (SportsFightPage) -> Void
     ) async -> Content {
         switch page {
         case .start:
@@ -256,7 +282,8 @@ extension SportsData {
                 for poster in SportsPoster.all {
                     group.addTask {
                         let next = await reader.posterNext(
-                            poster, starredSoccer: settings.starredSoccerLeagues, zone: zone, force: force
+                            poster, starredSoccer: settings.starredSoccerLeagues, lastGames: last[poster.key]?.games ?? [],
+                            zone: zone, force: force
                         )
                         await onPoster(poster.key, next)
                     }
@@ -282,14 +309,28 @@ extension SportsData {
             return Content(teams: read.value ?? [], marks: [mark])
         case .fight(let posterKey):
             guard let poster = SportsPoster.poster(forKey: posterKey) else { return Content() }
+            // Side by side: the folders of a slow provider must not hold up the cards.
+            async let replays = fightReplays(FightCategory.categories(forPosterKey: posterKey))
             let load = await reader.fightPage(poster, force: force)
-            return Content(fights: load.value, marks: load.marks)
+            await onCards(load.value)
+            return Content(fights: load.value.adding(replays: await replays), marks: load.marks)
         }
     }
 
     private func land(_ next: SportsPosterNext, posterKey: String, load number: Int) {
         guard number == loadNumber, mayRead else { return }
         posters[posterKey] = next
+        landedPosters.insert(posterKey)
+        startPageChanged()
+    }
+
+    /// A Refresh must not blank the list of replays, so that one stays until the whole load lands.
+    private func land(cards: SportsFightPage, load number: Int) {
+        guard number == loadNumber, mayRead else { return }
+        var page = cards
+        page.replays = fights.replays
+        page.withoutReplay = fights.withoutReplay
+        fights = page
     }
 
     private func land(_ content: Content, load number: Int) {
@@ -303,6 +344,7 @@ extension SportsData {
         fights = content.fights
         status = content.marks.map { SportsReadStatus(marks: $0) } ?? postersStatus
         groupSoccer()
+        if page == .start { startPageChanged() }
     }
 
     private func groupSoccer() {
@@ -347,6 +389,33 @@ extension SportsData {
 // MARK: - Settings
 
 extension SportsData {
+    /// Stars a sport, or takes its star away.
+    func toggleStar(posterKey: String) {
+        guard let store = SportsSettingsStore(profileID: profileID) else { return }
+        store.setStarredSports(store.starredSports.symmetricDifference([posterKey]))
+    }
+
+    /// Stars a soccer league, or takes its star away.
+    func toggleSoccerStar(leagueKey: String) {
+        guard let store = SportsSettingsStore(profileID: profileID) else { return }
+        store.setStarredSoccerLeagues(store.starredSoccerLeagues.symmetricDifference([leagueKey]))
+    }
+
+    /// Adds a team to My Teams, or removes it.
+    func toggleFollow(_ team: SportsTeam) {
+        guard let store = SportsSettingsStore(profileID: profileID) else { return }
+        store.setFollowedTeams(store.followedTeams.toggling(Self.followed(team)))
+    }
+
+    func isFollowing(_ team: SportsTeam) -> Bool {
+        let team = Self.followed(team)
+        return settings.followedTeams.contains { $0.isSameTeam(as: team) }
+    }
+
+    private static func followed(_ team: SportsTeam) -> FollowedSportsTeam {
+        FollowedSportsTeam(leagueKey: team.leagueKey, teamID: team.id, name: team.name, logoURL: team.logoURL)
+    }
+
     private func settingsChanged() {
         let old = settings
         readSettings()
@@ -359,6 +428,7 @@ extension SportsData {
         default:
             break
         }
+        if page == .start { startPageChanged() }
     }
 
     private func readSettings() {

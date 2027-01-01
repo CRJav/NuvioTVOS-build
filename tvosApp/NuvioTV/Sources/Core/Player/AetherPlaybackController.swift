@@ -6367,6 +6367,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(request.httpHeaderSourceURL),
             streamKey: streamKey,
             isProviderFilmCopy: IPTVFilmPlayedCopy.of(request.videoURL.absoluteString) != nil
+                || IPTVFilmStart.shared.kind(of: request.videoURL.absoluteString) == .game // 2.6 T13
         )
         resetHybridThumbnailState(generation: generation, streamKey: streamKey)
         resetSoftwareFrameExtractor()

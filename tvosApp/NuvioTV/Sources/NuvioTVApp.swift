@@ -5068,6 +5068,25 @@ struct ContentView: View {
                     isUntrackedPlayback: true
                 )
             },
+            // 2.6 T13: a recording, a replay or a play from start of a finished game, from the Sports tab.
+            onPlaySportsFilm: { film in
+                guard LiveTVGlassSwitch.isOn(profileID: profileViewModel.activeProfile?.id) else { return }
+                let meta = NuvioMeta(id: film.metaID, name: film.title, type: "movie")
+                playbackEpisodes = []
+                playbackCurrentEpisode = nil
+                IPTVFilmStart.shared.note(film.url.absoluteString, as: .game)
+                presentPlayback(
+                    url: film.url,
+                    meta: meta,
+                    subtitle: "",
+                    externalSubtitles: [],
+                    resumeFrom: film.resumeFrom,
+                    httpHeaders: film.headers,
+                    origin: .main,
+                    filename: meta.name,
+                    isUntrackedPlayback: true
+                )
+            },
             // 2.5 T10: a film of a Live TV provider, from its rows in the Library.
             onPlayFilm: { request in
                 guard LiveTVGlassSwitch.isOn(profileID: profileViewModel.activeProfile?.id) else { return }
@@ -7588,6 +7607,8 @@ private struct TVMainTabView: View {
     var onOpenCalendarEntry: ((CalendarEntry) -> Void)? = nil
     /// 2.4 T10: plays a Dispatcharr recording from Library > Recordings (URL, meta, its Authorization header).
     var onPlayRecording: ((URL, NuvioMeta, [String: String]) -> Void)? = nil
+    /// 2.6 T13: plays what Sports found of a finished game.
+    let onPlaySportsFilm: (SportsFilm) -> Void
     /// 2.5 T10: plays a film of a Live TV provider from the Library.
     var onPlayFilm: ((LiveTVGlassFilmPlayRequest) -> Void)? = nil
     @State private var observedTabSettings: TVMainTabSettings?
@@ -8004,6 +8025,7 @@ private struct TVMainTabView: View {
             sidebarShell: !useTopNavigation && !useNuvioRail,
             isStillSelected: { selectedTab == .sports },
             onPlayLiveChannel: onPlayLiveChannel,
+            onPlaySportsFilm: onPlaySportsFilm,
             onOpenLiveTV: { selectedTab = .liveTV }
         )
             .id(activeProfile?.id ?? "none")

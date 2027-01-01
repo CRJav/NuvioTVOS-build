@@ -44,6 +44,8 @@ enum LiveTVGlassStores {
     static let filmsKey = "nuvio.tv.livetv.glass.films.v1"
     /// 2.5 T7: the providers with "Use VOD" off (`LiveTVGlassUseVodStore`).
     static let useVodOffKey = "nuvio.tv.livetv.glass.useVodOff.v1"
+    /// 2.6 T13: the providers with "Replays" off (`LiveTVGlassReplaysStore`).
+    static let replaysOffKey = "nuvio.tv.livetv.glass.replaysOff.v1"
     /// 2.5 T9: what was seen while film copies played (`IPTVFilmQualityStore`).
     static let filmQualityKey = "nuvio.tv.livetv.glass.filmQuality.v1"
     /// 2.6 T6: the Sports tab (`SportsSettingsStore`).
@@ -54,6 +56,8 @@ enum LiveTVGlassStores {
     static let sportsChooseChannelOnClickKey = "nuvio.tv.livetv.glass.sportsChooseChannelOnClick.v1"
     static let sportsProviderOrderKey = "nuvio.tv.livetv.glass.sportsProviderOrder.v1"
     static let sportsHomeCityKey = "nuvio.tv.livetv.glass.sportsHomeCity.v1"
+    /// 2.6 T13: where replays were left (`SportsReplayPlaces`).
+    static let sportsReplayPlacesKey = "nuvio.tv.livetv.glass.sportsReplayPlaces.v1"
 
     private static let allKeys = [
         groupsKey, lockedFoldersKey, pinHashKey, pinSaltKey, remindersKey,
@@ -64,7 +68,8 @@ enum LiveTVGlassStores {
         backupEnabledKey, backupAfterKey, rejoinAfterColdStartKey, catchUpAfterTuneInKey,
         filmsKey, useVodOffKey, filmQualityKey, // 2.5 T6, T7, T9
         sportsFollowedTeamsKey, sportsStarredSportsKey, sportsStarredSoccerLeaguesKey, sportsShowScoreSpoilersKey,
-        sportsChooseChannelOnClickKey, sportsProviderOrderKey, sportsHomeCityKey // 2.6 T6
+        sportsChooseChannelOnClickKey, sportsProviderOrderKey, sportsHomeCityKey, // 2.6 T6
+        replaysOffKey, sportsReplayPlacesKey // 2.6 T13
     ]
 
     /// Posted by `LiveTVGlassProviders` after it writes favourites or a removed provider's data;
@@ -500,6 +505,31 @@ struct LiveTVGlassUseVodStore {
 
     private var off: Set<String> {
         Set(LiveTVGlassStores.loadJSON([String].self, key: LiveTVGlassStores.useVodOffKey, defaults: defaults) ?? [])
+    }
+}
+
+/// A provider's "Replays" (2.6 T13, default on), stored like "Use VOD" and independent of it. Off: Sports asks it for no
+/// replays and leaves out the folders that carry its name on another provider.
+struct LiveTVGlassReplaysStore {
+    let defaults: UserDefaults
+
+    init?(profileID: String) {
+        guard let defaults = LiveTVGlassStores.defaults(profileID: profileID) else { return nil }
+        self.defaults = defaults
+    }
+
+    func isOn(sourceID: UUID) -> Bool { !off.contains(sourceID.uuidString) }
+
+    func set(_ on: Bool, sourceID: UUID) {
+        var ids = off
+        if on { ids.remove(sourceID.uuidString) } else { ids.insert(sourceID.uuidString) }
+        LiveTVGlassStores.saveJSON(
+            ids.sorted(), isEmpty: ids.isEmpty, key: LiveTVGlassStores.replaysOffKey, defaults: defaults
+        )
+    }
+
+    private var off: Set<String> {
+        Set(LiveTVGlassStores.loadJSON([String].self, key: LiveTVGlassStores.replaysOffKey, defaults: defaults) ?? [])
     }
 }
 

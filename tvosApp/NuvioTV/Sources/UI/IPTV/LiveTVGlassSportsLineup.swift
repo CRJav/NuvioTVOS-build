@@ -12,7 +12,8 @@ extension LiveTVGlassModel: SportsLineup {
             ),
             lineup: preparedLineup,
             guideByChannel: guideByChannel,
-            guideOverrides: guideOverrides
+            guideOverrides: guideOverrides,
+            lockedFolders: hiddenLockedFolders
         )
     }
 }

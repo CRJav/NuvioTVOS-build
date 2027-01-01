@@ -33,6 +33,9 @@ struct SportsLineupPicture: Sendable {
     var guideByChannel: [String: [IPTVProgramme]] = [:]
     /// Favourite key to guide id.
     var guideOverrides: [String: String] = [:]
+    /// Empty while locked ones are shown. They count only for recording, so they are no part of `Access`, which a lookup for
+    /// playing depends on.
+    var lockedFolders: Set<LiveTVGlassLockedFolder> = []
 }
 
 // MARK: - One channel
@@ -96,6 +99,17 @@ extension SportsLineupPicture {
         !access.lockedGroupKeys.isEmpty
             && access.lockedGroupKeys.contains(IPTVFavoritesStore.key(sourceID: copy.sourceID, channelID: copy.rawChannelID))
     }
+
+    /// The copy's own folder is locked, or the row it sits in by the rule of `LiveTVGlassModel.isChannelLockedOut`.
+    private func isInLockedFolder(_ copy: Copy) -> Bool {
+        guard !lockedFolders.isEmpty else { return false }
+        func isLocked(_ folder: String, of sourceID: UUID) -> Bool {
+            lockedFolders.contains(LiveTVGlassLockedFolder(sourceID: sourceID.uuidString, folderID: folder))
+        }
+        let row = copy.row
+        return isLocked(copy.group, of: copy.sourceID) || isLocked(row.group, of: row.sourceID)
+            || row.memberSourceIDs.contains { isLocked(row.group, of: $0) }
+    }
 }
 
 // MARK: - The search
@@ -110,6 +124,7 @@ extension SportsLineupPicture {
         var sourceID: UUID { backup?.sourceID ?? row.sourceID }
         var rawChannelID: String { backup?.rawChannelID ?? row.rawChannelID }
         var name: String { backup?.name ?? row.name }
+        var group: String { backup?.group ?? row.group }
         var guideID: String? { backup == nil ? row.guideID : backup?.guideID }
     }
 
@@ -117,10 +132,32 @@ extension SportsLineupPicture {
     /// and its own guide. A channel in a locked folder is offered (as on Android), a hidden one is not, nor a row with a
     /// channel of a locked group. Nil when the task was cancelled. Takes a while: not for the main actor.
     func options(for game: SportsGame, providerOrder: [String], homeCity: String, now: Date) -> [SportsChannelOption]? {
+        search(
+            for: game, in: access.loadedSourceIDs, providerOrder: providerOrder, homeCity: homeCity, now: now,
+            leavesOut: { _ in false }, offers: { $0.offeredMatches() }
+        )
+    }
+
+    /// The channels of `providerIDs` that "Record this game" may record, the best first: those that name the game and have a
+    /// programme to record. Stricter than `options(for:)`, as on Android: nothing out of a locked folder.
+    func recordingOptions(
+        for game: SportsGame, providerIDs: Set<UUID>, providerOrder: [String], homeCity: String, now: Date
+    ) -> [SportsChannelOption]? {
+        search(
+            for: game, in: access.loadedSourceIDs.intersection(providerIDs), providerOrder: providerOrder, homeCity: homeCity,
+            now: now, leavesOut: isInLockedFolder, offers: { $0.filter(\.isNamed) }
+        )?.filter { $0.programme != nil }
+    }
+
+    /// `leavesOut` is asked only for a copy that may show the game; `offers` picks from the ranked ones.
+    private func search(
+        for game: SportsGame, in sourceIDs: Set<UUID>, providerOrder: [String], homeCity: String, now: Date,
+        leavesOut: (Copy) -> Bool, offers: ([SportsChannelMatch<String>]) -> [SportsChannelMatch<String>]
+    ) -> [SportsChannelOption]? {
         let terms = SportsSearchTerms(game: game, homeCity: homeCity)
         let moment = game.guideMoment(now: now)
         let guidePrefixes = Dictionary(
-            uniqueKeysWithValues: access.loadedSourceIDs.map { ($0, IPTVPreparedLineup.guidePrefix(for: $0)) }
+            uniqueKeysWithValues: sourceIDs.map { ($0, IPTVPreparedLineup.guidePrefix(for: $0)) }
         )
         var candidates: [SportsChannelCandidate<String>] = []
         var found: [String: (copy: Copy, programme: IPTVProgramme?)] = [:]
@@ -132,7 +169,7 @@ extension SportsLineupPicture {
                     || terms.findsProgramme(title: programme?.title, subtitle: programme?.subtitle) else { return }
             // A digest, so only for the few that get here.
             let key = IPTVFavoritesStore.key(sourceID: copy.sourceID, channelID: copy.rawChannelID)
-            guard !access.lockedGroupKeys.contains(key), found[key] == nil else { return }
+            guard !access.lockedGroupKeys.contains(key), found[key] == nil, !leavesOut(copy) else { return }
             found[key] = (copy, programme)
             candidates.append(SportsChannelCandidate(
                 key: key, providerID: copy.sourceID.uuidString, channelName: copy.name,
@@ -149,7 +186,7 @@ extension SportsLineupPicture {
         }
         if Task.isCancelled { return nil }
         let ranked = game.rankedChannels(among: candidates, providerOrder: providerOrder, homeCity: homeCity)
-        return ranked.offeredMatches().compactMap { match in
+        return offers(ranked).compactMap { match in
             guard let (copy, programme) = found[match.key], let guidePrefix = guidePrefixes[copy.sourceID] else { return nil }
             let channel = copy.channel(guidePrefix: guidePrefix)
             return SportsChannelOption(match: match, providerName: channel.sourceName, programme: programme, channel: channel)
@@ -201,7 +238,7 @@ fileprivate extension SportsLineupPicture.Copy {
             rawChannelID: rawChannelID,
             name: name,
             logoURL: backup?.logoURL ?? row.logoURL,
-            group: backup?.group ?? row.group,
+            group: group,
             category: backup?.group ?? row.category,
             guideID: ownGuideID(guidePrefix: guidePrefix),
             brandColorIndex: backup.map { IPTVBaseChannel.colorIndex(for: $0.name) } ?? row.brandColorIndex,

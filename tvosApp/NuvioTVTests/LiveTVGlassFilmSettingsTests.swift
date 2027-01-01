@@ -105,6 +105,22 @@ import XCTest
         XCTAssertNil(ProfileSettings.store(for: profile.id).object(forKey: LiveTVGlassStores.useVodOffKey))
     }
 
+    /// 2.6 T13.
+    func testReplaysAreIndependentOfUseVodAndForgottenWithTheProvider() async throws {
+        prepare()
+        let one = FilmTestProfile.xtream(), two = FilmTestProfile.xtream("Two")
+        try profile.save([one, two])
+        let replays = try XCTUnwrap(LiveTVGlassReplaysStore(profileID: profile.id))
+        replays.set(false, sourceID: one.id)
+        replays.set(false, sourceID: two.id)
+        XCTAssertTrue(try useVod().isOn(sourceID: one.id))
+        var providers = try XCTUnwrap(LiveTVGlassProviders(profileID: profile.id))
+        providers.films = refresher()
+        XCTAssertEqual(providers.remove(id: one.id), .saved(one.id))
+        XCTAssertTrue(replays.isOn(sourceID: one.id))
+        XCTAssertFalse(replays.isOn(sourceID: two.id))
+    }
+
     // MARK: - The movie list address
 
     func testSavingAnAddressLoadsEveryProviderOnThatServerAgain() async throws {

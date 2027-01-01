@@ -127,6 +127,8 @@ final class IPTVFilmPlayingTests: XCTestCase {
         XCTAssertFalse(IPTVFilmStart.stopsAtFailure(kind: .automatic, isProviderCopy: false))
         XCTAssertTrue(IPTVFilmStart.stopsAtFailure(kind: .library, isProviderCopy: true))
         XCTAssertTrue(IPTVFilmStart.stopsAtFailure(kind: .library, isProviderCopy: false))
+        XCTAssertTrue(IPTVFilmStart.stopsAtFailure(kind: .game, isProviderCopy: true))
+        XCTAssertTrue(IPTVFilmStart.stopsAtFailure(kind: .game, isProviderCopy: false))
     }
 
     // MARK: - One connection

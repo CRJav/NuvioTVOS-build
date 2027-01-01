@@ -87,4 +87,18 @@ struct SportsFightPage: Hashable, Sendable {
     var recent: [FightCard] = []
     /// Boxing and WWE, which have no cards.
     var events: [TheSportsDBFeed.Event] = []
+    /// Of all categories of the page, in the order of `FightReplay.newestFirst`, which also holds for those of one category.
+    var replays: [SportsFightReplay] = []
+    /// The cards of `recent` that none of `replays` is of, newest first. Empty until the replays were looked up.
+    var withoutReplay: [FightCard] = []
+
+    /// This page with the replays found for it.
+    func adding(replays: [SportsFightReplay]) -> SportsFightPage {
+        var page = self
+        page.replays = FightReplay.newestFirst(replays)
+        page.withoutReplay = recent.reversed().filter { card in
+            !replays.contains { card.matches(replayTitle: $0.title, added: $0.added) }
+        }
+        return page
+    }
 }

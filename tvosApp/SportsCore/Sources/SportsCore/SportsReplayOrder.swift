@@ -53,6 +53,11 @@ public struct SportsReplayRank: Hashable, Comparable, Sendable {
     let provider: Int
     let isArchive: Bool
 
+    /// Whether both come from the same account or provider, so that their folders are looked through together.
+    public func hasSameSource(as other: SportsReplayRank) -> Bool {
+        source == other.source
+    }
+
     public static func < (lhs: SportsReplayRank, rhs: SportsReplayRank) -> Bool {
         (lhs.source, lhs.provider, lhs.isArchive ? 1 : 0) < (rhs.source, rhs.provider, rhs.isArchive ? 1 : 0)
     }

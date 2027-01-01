@@ -391,12 +391,14 @@ struct LiveTVGlassSettingsPage: View {
     private func reloadFilms() {
         let remembered = LiveTVGlassFilmStateStore(profileID: profileID)?.load() ?? [:]
         let useVod = LiveTVGlassUseVodStore(profileID: profileID)
+        let replays = LiveTVGlassReplaysStore(profileID: profileID)
         let servers = IPTVFilmServerStore()
         var read: [UUID: Card.Films] = [:]
         for source in cards where source.kind == .xtream {
             read[source.id] = Card.Films(
                 remembered: remembered[source.id.uuidString],
                 usesVod: useVod?.isOn(sourceID: source.id) != false,
+                usesReplays: replays?.isOn(sourceID: source.id) != false,
                 hasAddress: servers.address(forServer: source.playlistURL) != nil
             )
         }
@@ -462,6 +464,10 @@ struct LiveTVGlassSettingsPage: View {
         case .useVod:
             guard let films = films[source.id] else { return }
             LiveTVGlassFilmRefresher.shared.setUseVod(!films.usesVod, profileID: profileID, sourceID: source.id)
+        case .replays:
+            guard let films = films[source.id], LiveTVGlassSwitch.isOn(profileID: profileID) else { return }
+            LiveTVGlassReplaysStore(profileID: profileID)?.set(!films.usesReplays, sourceID: source.id)
+            reloadFilms()
         case .filmAddress:
             dialog = .filmAddress(source.id)
         case .remove:

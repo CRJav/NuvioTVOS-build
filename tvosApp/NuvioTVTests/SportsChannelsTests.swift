@@ -408,6 +408,35 @@ final class SportsChannelsTests: XCTestCase {
         XCTAssertEqual(channels.searchCount, 1)
     }
 
+    func testTheChannelsAsTheyAreNowWaitForNothingAndLoadNothing() async {
+        lineup.set([(alpha, [.init("ESPN")])])
+        lineup.isFirstLoadRunning = true
+        shortWaits.pass = false
+        let channels = makeChannels()
+        XCTAssertFalse(channels.isFirstLoadRunning)
+        let closed = await channels.options(for: game())
+        XCTAssertNil(closed)
+        channels.open()
+        await waitUntil("old names") { self.lineup.asked == [1800] }
+        XCTAssertTrue(channels.isFirstLoadRunning)
+        for _ in 0..<2 {
+            let options = await channels.options(for: game())
+            XCTAssertEqual(options?.map(\.match.isSure), [false])
+        }
+        XCTAssertEqual(channels.searchCount, 1, "the second is a kept one")
+        lineup.isFirstLoadRunning = false
+        clock.now += 3600
+        _ = await channels.options(for: game())
+        XCTAssertEqual(lineup.asked, [1800], "no names are loaded")
+        channels.setInFront(false)
+        let behind = await channels.options(for: game())
+        XCTAssertNil(behind)
+        channels.setInFront(true)
+        _ = await channels.lookup(game())
+        XCTAssertTrue(lineup.asked.contains(120), "a press still loads them: the pause did not begin")
+        channels.close()
+    }
+
     // MARK: Changes during a lookup
 
     func testAChannelLockedOrAProviderChangedDuringTheSearchIsNotOffered() async {
@@ -700,6 +729,7 @@ final class SportsChannelsTests: XCTestCase {
     var countsRevisions = true
     var access = SportsLineupPicture.Access() { didSet { rise() } }
     var guideOverrides: [String: String] = [:] { didSet { rise() } }
+    var lockedFolders: Set<LiveTVGlassLockedFolder> = [] { didSet { rise() } }
     private var lineup = IPTVPreparedLineup.empty
     private var guide: [String: [IPTVProgramme]] = [:]
     /// How often it was read.
@@ -756,7 +786,9 @@ final class SportsChannelsTests: XCTestCase {
 
     var sportsPicture: SportsLineupPicture {
         pictures += 1
-        return SportsLineupPicture(access: access, lineup: lineup, guideByChannel: guide, guideOverrides: guideOverrides)
+        return SportsLineupPicture(
+            access: access, lineup: lineup, guideByChannel: guide, guideOverrides: guideOverrides, lockedFolders: lockedFolders
+        )
     }
 
     func beginSportsReading() { isRead = true }

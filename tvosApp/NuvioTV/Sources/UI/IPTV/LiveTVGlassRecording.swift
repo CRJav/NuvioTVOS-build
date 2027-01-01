@@ -464,8 +464,8 @@ final class LiveTVGlassRecordingCenter: ObservableObject {
     }
 
     /// Android `resolveChannelId` (`:436-450`): Xtream = the stream id in the URL (no network); M3U = the uuid in the
-    /// stream URL, asked of the login's Dispatcharr; anything else is refused.
-    private func resolveChannelId(
+    /// stream URL, asked of the login's Dispatcharr; anything else is refused. Sports asks it too.
+    func resolveChannelId(
         _ channel: IPTVBaseChannel,
         kind: IPTVSource.Kind,
         profileID: String
@@ -484,6 +484,53 @@ final class LiveTVGlassRecordingCenter: ObservableObject {
         case .stalker, .addon:
             return .failure(.rejected(reason: Self.noChannelNumberReason))
         }
+    }
+}
+
+// MARK: - For a caller with its own state (Sports' "Record this game", 2.6 T23)
+
+/// These leave `recordMenu` and `programme` alone: `LiveTVGlassRecordingHost` would draw the caller's question in Live TV.
+extension LiveTVGlassRecordingCenter {
+    enum ScheduleAnswer: Equatable, Sendable {
+        case done(Message)
+        case duplicate(DuplicatePrompt)
+    }
+
+    /// "This program + 1 h" on a programme to come, with the gate `open` reads.
+    func scheduleWithExtraHour(
+        _ programme: IPTVProgramme, on channel: IPTVBaseChannel, profileID: String
+    ) async -> ScheduleAnswer {
+        guard LiveTVGlassSwitch.isOn(profileID: profileID) else { return .done(.failed(.switchOff)) }
+        let login = LiveTVGlassDvrLoginCenter.shared.login
+        let sourceID = channel.sourceID
+        let gate = await Task.detached(priority: .userInitiated) {
+            Self.readGate(profileID: profileID, sourceID: sourceID, login: login)
+        }.value
+        guard LiveTVGlassSwitch.isOn(profileID: profileID) else { return .done(.failed(.switchOff)) }
+        guard gate.recordable, let kind = gate.kind else {
+            return .done(.failed(.rejected(reason: Self.noChannelNumberReason)))
+        }
+        let state = ProgrammeState(channel: channel, programme: programme, profileID: profileID, canRecord: true, sourceKind: kind)
+        let now = Self.nowEpochMs()
+        switch await prepareProgrammeRecord(state, nowEpochMs: now, extraEndMs: LiveTVGlassDvr.programmeExtraMs) {
+        case .failure(let error): return .done(.failed(error))
+        case .success(let request):
+            switch await scheduleUnlessDuplicate(request, nowEpochMs: now, profileID: profileID) {
+            case .done(let message): return .done(message)
+            case .duplicate(let prompt): return .duplicate(prompt)
+            }
+        }
+    }
+
+    /// "Record anyway": the held request unchanged, with no second check.
+    func scheduleAnyway(_ prompt: DuplicatePrompt, profileID: String) async -> Message {
+        await schedule(prompt.request, profileID: profileID)
+    }
+
+    /// "Add 1 hour to that recording".
+    func addExtraHour(to existing: LiveTVGlassDvrRecording, profileID: String) async -> Message {
+        guard canAddExtraHour(existing) else { return .failed(.rejected(reason: Self.extraHourTakenReason)) }
+        return Self.extendMessage(await extendRecording(existing.id, profileID: profileID))
     }
 }
 

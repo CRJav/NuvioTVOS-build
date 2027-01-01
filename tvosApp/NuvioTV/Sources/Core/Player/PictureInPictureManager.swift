@@ -113,6 +113,10 @@ final class PictureInPictureManager: NSObject, ObservableObject {
     /// Invoked when the user clicks the expand / restore button on the system PiP window.
     var onRestoreUI: ((ActivePlaybackContext, @escaping (Bool) -> Void) -> Void)?
 
+    /// 2.6 T13: a replay from Sports notes its place when its Picture in Picture ends; its view model is gone by then.
+    /// Nil for every other session.
+    var onSessionEnd: (() -> Void)?
+
     override private init() {
         super.init()
     }
@@ -127,6 +131,7 @@ final class PictureInPictureManager: NSObject, ObservableObject {
         let mark = UUID()
         sessionGeneration = mark
         if let previous = activeCoordinator, previous !== coordinator {
+            runSessionEnd()
             clearController()
             guard sessionGeneration == mark else { return }
             previous.stopAll()
@@ -390,8 +395,16 @@ final class PictureInPictureManager: NSObject, ObservableObject {
         }
     }
 
+    /// Once, and while the engine still knows its time.
+    private func runSessionEnd() {
+        let end = onSessionEnd
+        onSessionEnd = nil
+        end?()
+    }
+
     /// Stops playback and clears the active session state.
     func invalidateSession() {
+        runSessionEnd()
         sessionGeneration = UUID()
         let retainedCoordinator = activeCoordinator
         activeCoordinator = nil

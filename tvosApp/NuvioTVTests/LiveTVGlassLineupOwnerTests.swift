@@ -591,6 +591,7 @@ final class LiveTVGlassLineupOwnerTests: XCTestCase {
         XCTAssertTrue(sports.listableChannels().isEmpty)
         var ids = await offered()
         XCTAssertEqual(ids, copies, "a locked folder leaves nothing out")
+        XCTAssertEqual(Set(sports.sportsPicture.lockedFolders.map(\.sourceID)), [a.id.uuidString, b.id.uuidString])
 
         let group = try XCTUnwrap(sports.createGroup(name: "Mine"))
         sports.toggleGroupMembership(groupID: group, channelID: main.id)
@@ -601,6 +602,7 @@ final class LiveTVGlassLineupOwnerTests: XCTestCase {
         sports.showLocked()
         ids = await offered()
         XCTAssertEqual(ids, copies)
+        XCTAssertEqual(sports.sportsPicture.lockedFolders, [], "shown")
         sports.hideLocked()
         ids = await offered()
         XCTAssertEqual(ids, [])

@@ -57,6 +57,11 @@ enum PlaybackChapters {
         return name
     }
 
+    /// For a film whose file must not add a title of its own: `displayName` then gives the numbers.
+    static func withoutNames(_ chapters: [PlaybackChapter]) -> [PlaybackChapter] {
+        chapters.map { PlaybackChapter(id: $0.id, name: "", startSeconds: $0.startSeconds, endSeconds: $0.endSeconds) }
+    }
+
     private static func isGeneric(_ name: String) -> Bool {
         name.range(of: #"^(chapter|kapitola|chapitre|kapitel|cap[ií]tulo|capitolo)\s*\d+$"#,
                    options: [.regularExpression, .caseInsensitive]) != nil

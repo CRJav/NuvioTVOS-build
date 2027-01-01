@@ -180,6 +180,7 @@ import Foundation
         // 2.5 T6: films, what is known about them, and a running or waiting refresh.
         films.forget(profileID: profileID, sourceID: id)
         LiveTVGlassUseVodStore(profileID: profileID)?.set(true, sourceID: id) // 2.5 T7: on is stored as nothing
+        LiveTVGlassReplaysStore(profileID: profileID)?.set(true, sourceID: id) // 2.6 T13: the same
         IPTVFilmQualityStore(profileID: profileID)?.remove(sourceID: id) // 2.5 T9
         postSettingsDataChange()
         return .saved(id)

@@ -14,17 +14,8 @@ extension EnvironmentValues {
     }
 }
 
-extension SportsScreenModel {
-    convenience init(profileID: String, loadedCache: IPTVLiveView.LoadedCache) {
-        self.init(
-            data: SportsData(profileID: profileID),
-            channels: SportsChannels(profileID: profileID, loadedCache: loadedCache)
-        )
-    }
-}
-
-/// The Sports tab: the header, the status line under it and the open page. What is open and read is up to `SportsScreenModel`;
-/// this screen draws it, moves the highlight and tells the model what happens around it.
+/// The Sports tab: the open page, on the start page and My Teams under a header and the status line. What is open and
+/// read is up to `SportsScreenModel`; this screen draws it, moves the highlight and tells the model what happens around it.
 struct SportsScreen: View {
     let profileID: String
     let model: SportsScreenModel
@@ -37,6 +28,8 @@ struct SportsScreen: View {
     let isStillSelected: () -> Bool
     /// Opens the player; for `SportsPlayerHost`.
     let onPlayLiveChannel: SportsPlayerHost.Play
+    /// The same for what was found of a finished game.
+    let onPlaySportsFilm: SportsPlayerHost.PlayFilm
     let onOpenLiveTV: () -> Void
 
     private typealias T = LiveTVGlassTokens
@@ -46,7 +39,8 @@ struct SportsScreen: View {
     /// Tells this screen from a rebuilt one that shares its model.
     @State private var screenID = UUID()
     @State private var now = Date()
-    @State private var hasLiveTV = false
+    /// Every provider of the profile, in the order of the provider list.
+    @State private var providers: [SportsSettingsProvider] = []
     @State private var memory = SportsFocusMemory()
     @State private var claimTask: Task<Void, Never>?
     /// Made with the first press. Kept here, as the opener holds it weakly.
@@ -54,7 +48,7 @@ struct SportsScreen: View {
     @State private var heldPress = SportsHeldPress()
     @FocusState private var focus: SportsFocusKey?
 
-    private static let postersPerRow = 5
+    private static let startPageBottom: CGFloat = 40
 
     private var isInFront: Bool { scenePhase == .active }
     private var isOnScreen: Bool { isSelected && !isCovered && isInFront }
@@ -68,7 +62,7 @@ struct SportsScreen: View {
             .environment(\.sportsNow, now)
             .background(heldSelect)
             .background(selectDown)
-            .onPlayPauseCommand(perform: heldAction(for: focus))
+            .onPlayPauseCommand(perform: playPauseAction(for: focus))
             // Nil on the start page: the press goes on to the tab bar or sidebar, as on every root tab.
             .onExitCommand(perform: model.canGoBack ? { _ = model.back() } : nil)
             .fullScreenCover(item: shownWindow) { shown in
@@ -78,6 +72,8 @@ struct SportsScreen: View {
             }
             .task(id: isOnScreen) { await runClock() }
             .onAppear {
+                // A new screen has no highlight yet, whatever the one before left in the model.
+                changeMemory { _ in }
                 model.screenAppeared(screenID)
                 model.setCovered(isCovered)
                 model.setInFront(isInFront)
@@ -93,15 +89,21 @@ struct SportsScreen: View {
                 if selected {
                     readProviders()
                 } else {
-                    memory.forget()
+                    changeMemory { $0.forget() }
                     model.closeWindow()
                 }
                 model.setShown(selected)
             }
             .onChange(of: isCovered) { _, covered in model.setCovered(covered) }
             .onChange(of: isInFront) { _, inFront in model.setInFront(inFront) }
-            .onReceive(NotificationCenter.default.publisher(for: .iptvSourcesDidChange)) { _ in readProviders() }
-            .onChange(of: focus) { _, key in memory.noteFocus(key, isReachable: isReachable) }
+            .onReceive(NotificationCenter.default.publisher(for: .iptvSourcesDidChange)) { _ in
+                readProviders()
+                model.providersChanged()
+            }
+            .onChange(of: focus) { _, key in
+                changeMemory { $0.noteFocus(key, isReachable: isReachable) }
+                if case .soccerLeague(let leagueKey) = key { model.noteHighlighted(soccerLeague: leagueKey) }
+            }
             .onChange(of: isReachable, initial: true) { _, reachable in reachabilityChanged(reachable) }
             .onChange(of: model.focusRequest) { _, _ in
                 // Not noted as reachable yet: a window closes in this update, and `reachabilityChanged` takes the request.
@@ -114,16 +116,42 @@ struct SportsScreen: View {
         ZStack {
             Color.black
                 .ignoresSafeArea()
+            page
+                .padding(.horizontal, T.screenInset)
+                .padding(.top, T.spacingXL + (sidebarShell ? T.screenSafeTop : 0))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .ignoresSafeArea(edges: sidebarShell ? .all : [.horizontal, .bottom])
+            if let notice = model.recordingNotice { noticeLine(notice) }
+        }
+    }
+
+    /// Only text over the page: nothing to highlight or press.
+    private func noticeLine(_ notice: SportsRecordingNotice) -> some View {
+        Text(SportsWords.text(for: notice, channelName: { model.channels.model?.displayName($0) ?? $0.name }, now: now))
+            .font(T.titleSmall)
+            .foregroundColor(T.content)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, T.spacingLG)
+            .padding(.vertical, T.spacingSM + T.spacingXXS)
+            .background(LiveTVGlassPanelFill(shape: Capsule()))
+            .padding(T.screenInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private var page: some View {
+        if case .sport(let posterKey) = model.page {
+            sportPage(posterKey)
+        } else {
             VStack(alignment: .leading, spacing: T.spacingMD) {
                 header
-                SportsStatusText(data: model.data, opener: model.opener)
+                SportsStatusText(model: model)
                 pageContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding(.horizontal, T.screenInset)
-            .padding(.top, T.spacingXL + (sidebarShell ? T.screenSafeTop : 0))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .ignoresSafeArea(edges: sidebarShell ? .all : [.horizontal, .bottom])
         }
     }
 
@@ -136,10 +164,18 @@ struct SportsScreen: View {
                 Text(SportsWords.sports)
                     .font(T.labelSmall)
                     .foregroundColor(T.mutedContent)
-                Text(title)
-                    .font(.system(size: 56, weight: .bold))
-                    .foregroundColor(T.content)
-                    .lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: T.spacingMD) {
+                    Text(model.page == .myTeams ? SportsWords.myTeams : SportsWords.onToday)
+                        .font(.system(size: 56, weight: .bold))
+                        .foregroundColor(T.content)
+                        .lineLimit(1)
+                    if model.page == .start {
+                        Text(SportsWords.starHint)
+                            .font(T.labelSmall)
+                            .foregroundColor(T.mutedContent)
+                            .lineLimit(1)
+                    }
+                }
             }
             Spacer(minLength: T.spacingLG)
             headerButton(.myTeams)
@@ -149,14 +185,6 @@ struct SportsScreen: View {
         }
         .frame(maxWidth: .infinity)
         .focusSection()
-    }
-
-    private var title: String {
-        switch model.page {
-        case .start: return SportsWords.onToday
-        case .myTeams: return SportsWords.myTeams
-        case .sport(let posterKey): return SportsPoster.poster(forKey: posterKey)?.title ?? SportsWords.sports
-        }
     }
 
     private func headerButton(_ button: SportsHeaderButton) -> some View {
@@ -196,7 +224,7 @@ struct SportsScreen: View {
 
     private func press(_ button: SportsHeaderButton) {
         switch button {
-        case .myTeams: model.open(.myTeams)
+        case .myTeams: model.pressMyTeams()
         case .liveTV: onOpenLiveTV()
         case .settings: model.show(.settings)
         case .refresh: model.data.refresh()
@@ -204,97 +232,107 @@ struct SportsScreen: View {
     }
 
     /// The Live TV button needs a provider that is on.
+    private var hasLiveTV: Bool { providers.contains(where: \.isOn) }
+
     private func readProviders() {
         let sources = (try? IPTVSourceStore().load(profileID: profileID)) ?? []
-        let hasOne = sources.contains { $0.isEnabled }
-        if hasLiveTV != hasOne { hasLiveTV = hasOne }
+        let read = sources.map { SportsSettingsProvider(id: $0.id.uuidString, name: $0.name, isOn: $0.isEnabled) }
+        if providers != read { providers = read }
     }
 
     // MARK: - Pages
 
     @ViewBuilder
     private var pageContent: some View {
-        switch model.page {
-        case .start: posterRows
-        case .myTeams, .sport:
-            if let games = model.gamesToday(now: now) {
-                gameList(games)
-            } else {
-                Color.clear
-            }
+        if model.page == .start {
+            startPage
+        } else {
+            SportsMyTeamsPage(model: model, focus: $focus, onPressGame: pressGame)
         }
     }
 
-    /// Not lazy: a poster must be there when the highlight is claimed for it.
-    private var posterRows: some View {
-        let posters = model.posters
-        return VStack(spacing: T.spacingMD) {
-            ForEach(Array(stride(from: 0, to: posters.count, by: Self.postersPerRow)), id: \.self) { start in
-                HStack(spacing: T.spacingMD) {
-                    ForEach(posters[start..<min(start + Self.postersPerRow, posters.count)], id: \.key) { poster in
-                        posterButton(poster)
-                    }
-                }
-            }
-        }
-        .focusSection()
+    private func sportPage(_ posterKey: String) -> some View {
+        // As it is now: the page must be drawn anew when it changes.
+        let memory = memory
+        return SportsSportPage(
+            model: model, posterKey: posterKey, focus: $focus, highlighted: focus, isHeld: { memory.holds($0) },
+            onPressGame: pressGame, onPressLeague: pressLeague, onPressFightCard: pressFightCard, onPressReplay: pressReplay
+        )
     }
 
-    private func posterButton(_ poster: SportsPoster) -> some View {
-        Button { model.open(.sport(posterKey: poster.key)) } label: {
-            Text(poster.title)
-                .font(T.titleSmall)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
+    /// The live card's place and the posters share the height down to `startPageBottom`; nothing here scrolls.
+    private var startPage: some View {
+        VStack(spacing: T.spacingMD) {
+            SportsLiveCardSlot(model: model, focus: $focus, onPress: pressLiveCard)
+            SportsPosterGrid(model: model, focus: $focus, onOpen: openPage(of:))
         }
-        .buttonStyle(LiveTVGlassPillButtonStyle(selected: false, standalone: true))
-        .focused($focus, equals: .poster(poster.key))
+        .padding(.bottom, Self.startPageBottom)
+        .onChange(of: model.channels.isFirstLoadRunning) { _, isRunning in
+            if !isRunning { model.liveCard.update() }
+        }
+        .onChange(of: model.opener.hasPlaybackError) { _, hasError in
+            if hasError { model.liveCard.update() }
+        }
+    }
+
+    private func openPage(of poster: SportsPoster) {
+        guard heldPress.allowsAction() else { return }
+        model.open(.sport(posterKey: poster.key))
+    }
+
+    private func pressLiveCard() {
+        guard heldPress.allowsAction(), let game = model.liveCard.game else { return }
+        prepareHost()
+        model.opener.press(game, key: .liveCard)
+    }
+
+    /// The poster may move to another place; the highlight goes with it.
+    private func toggleStar(posterKey: String) {
+        model.data.toggleStar(posterKey: posterKey)
+        claim(.poster(posterKey))
+    }
+
+    /// The same for the pill of a soccer league.
+    private func toggleSoccerStar(leagueKey: String) {
+        model.data.toggleSoccerStar(leagueKey: leagueKey)
+        claim(.soccerLeague(leagueKey))
     }
 
     // MARK: - Games
 
-    @ViewBuilder
-    private func gameList(_ games: [SportsGame]) -> some View {
-        if !games.isEmpty {
-            ScrollView {
-                LazyVStack(spacing: T.spacingSM) {
-                    ForEach(games, id: \.id) { gameButton($0) }
-                }
-                // Room for the highlighted card, which is larger.
-                .padding(.horizontal, T.spacingLG)
-                .padding(.top, T.spacingXS)
-                .padding(.bottom, T.spacingXL)
-            }
-            .padding(.horizontal, -T.spacingLG)
-            .focusSection()
-        } else if model.data.status.isComplete {
-            Text(SportsWords.noGamesToday)
-                .font(T.bodyMedium)
-                .foregroundColor(T.mutedContent)
-        } else {
-            Color.clear
-        }
+    private func pressGame(_ game: SportsGame) {
+        guard heldPress.allowsAction() else { return }
+        prepareHost()
+        model.opener.press(game, key: .item(game.id))
     }
 
-    /// Never disabled, also while its channel is looked for: that would take the highlight away.
-    private func gameButton(_ game: SportsGame) -> some View {
-        Button {
-            guard heldPress.allowsAction() else { return }
-            prepareHost()
-            model.opener.press(game, key: .item(game.id))
-        } label: {
-            SportsGameCard(
-                game: game, visibility: model.data.visibility, isFinding: model.opener.findingGameID == game.id
-            )
-        }
-        .buttonStyle(SportsGameCardStyle())
-        .focused($focus, equals: .item(game.id))
+    /// Not by the release of the held OK that starred it.
+    private func pressLeague(_ key: String) {
+        guard heldPress.allowsAction() else { return }
+        model.choose(soccerLeague: key == SoccerLeagueRow.allLeaguesKey ? nil : key)
     }
 
-    /// Before everything that may open a channel. The app's closure is that of this moment.
+    private func pressFightCard(_ card: FightCard) {
+        guard heldPress.allowsAction() else { return }
+        model.openFightCard(card)
+    }
+
+    private func pressReplay(_ replay: SportsFightReplay) {
+        guard heldPress.allowsAction() else { return }
+        prepareHost()
+        let title = SportsWords.title(
+            of: replay, showsAllScores: model.data.visibility.showsAllScores, cards: model.data.fights.allCards
+        )
+        model.opener.play(replay.id.replay, title: title)
+    }
+
+    /// Before everything that may open a channel or a window of a game. The app's closures are those of this moment.
     private func prepareHost() {
-        let host = playerHost ?? SportsPlayerHost(profileID: profileID, screenModel: model, onPlay: onPlayLiveChannel)
+        let host = playerHost ?? SportsPlayerHost(
+            profileID: profileID, screenModel: model, onPlay: onPlayLiveChannel, onPlayFilm: onPlaySportsFilm
+        )
         host.onPlay = onPlayLiveChannel
+        host.onPlayFilm = onPlaySportsFilm
         if playerHost == nil { playerHost = host }
         model.opener.host = host
     }
@@ -317,19 +355,29 @@ struct SportsScreen: View {
     private func content(of window: SportsWindow) -> some View {
         switch window {
         case .settings:
-            SportsSettingsWindow { model.closeWindow() }
+            SportsSettingsWindow(data: model.data, providers: providers) { model.closeWindow() }
+        case .teamPicker(let picker):
+            SportsTeamPickerWindow(picker: picker) { model.closeWindow() }
         case .channels(let chooser):
             SportsChannelChooser(
                 chooser: chooser, hasLiveTV: hasLiveTV,
                 name: { model.channels.model?.displayName($0) ?? $0.name },
+                allowsPress: { heldPress.allowsAction() && model.window == window },
                 onChoose: { choose($0, in: chooser) },
                 onDone: pressDone,
                 onClose: { model.closeWindow() }
             )
-        case .ended(let game, _):
+        case .ended(let ended, _):
             SportsEndedWindow(
-                game: game, visibility: model.data.visibility, onDone: pressDone, onClose: { model.closeWindow() }
+                ended: ended, data: model.data,
+                name: { model.channels.model?.displayName($0) ?? $0.name },
+                onShowFinalScore: { showFinalScore(of: ended, in: window) },
+                onChoose: { play($0, of: ended, in: window) },
+                onDone: pressDone,
+                onClose: { model.closeWindow() }
             )
+        case .fightCard(let card, _):
+            SportsFightCardWindow(card: card, onDone: pressDone, onClose: { model.closeWindow() })
         }
     }
 
@@ -342,6 +390,19 @@ struct SportsScreen: View {
         guard heldPress.allowsAction(), model.window == .channels(chooser) else { return }
         prepareHost()
         model.opener.choose(option, in: chooser)
+    }
+
+    private func play(_ choice: SportsEndedChoice, of ended: SportsEndedGame, in window: SportsWindow) {
+        guard heldPress.allowsAction(), model.window == window else { return }
+        prepareHost()
+        model.opener.play(choice, of: ended, title: SportsWords.filmTitle(of: ended.game))
+    }
+
+    /// False when the press did not count.
+    private func showFinalScore(of ended: SportsEndedGame, in window: SportsWindow) -> Bool {
+        guard heldPress.allowsAction(), model.window == window else { return false }
+        model.opener.showFinalScore(of: ended)
+        return true
     }
 
     // MARK: - Held OK and Play/Pause
@@ -367,7 +428,16 @@ struct SportsScreen: View {
             .allowsHitTesting(false)
     }
 
-    /// What a held OK, or Play/Pause, does on `key`; nil leaves the press alone.
+    /// Play/Pause lists the channels of a game, as a held OK does. It does not star a poster or a league: only a held OK does,
+    /// as on Android.
+    private func playPauseAction(for key: SportsFocusKey?) -> (() -> Void)? {
+        switch key {
+        case .poster, .soccerLeague: return nil
+        default: return heldAction(for: key)
+        }
+    }
+
+    /// What a held OK does on `key`; nil leaves the press alone.
     private func heldAction(for key: SportsFocusKey?) -> (() -> Void)? {
         switch key {
         case .item(let id):
@@ -376,7 +446,16 @@ struct SportsScreen: View {
                 prepareHost()
                 model.opener.hold(game, key: .item(id))
             }
-        case .header, .poster, nil: return nil
+        case .liveCard:
+            guard let game = model.liveCard.game else { return nil }
+            return {
+                prepareHost()
+                model.opener.hold(game, key: .liveCard)
+            }
+        case .poster(let posterKey): return { toggleStar(posterKey: posterKey) }
+        case .soccerLeague(let leagueKey) where leagueKey != SoccerLeagueRow.allLeaguesKey:
+            return { toggleSoccerStar(leagueKey: leagueKey) }
+        case .header, .allSports, .sport, .tab, .filter, .soccerLeague, .team, .fightCategory, nil: return nil
         }
     }
 
@@ -398,9 +477,19 @@ struct SportsScreen: View {
 
     // MARK: - Highlight
 
+    /// The only way to change `memory`: the live card keeps its game while the highlight is on it or comes back to it.
+    @discardableResult
+    private func changeMemory<Value>(_ change: (inout SportsFocusMemory) -> Value) -> Value {
+        var changed = memory
+        let result = change(&changed)
+        memory = changed
+        model.liveCard.isHeld = changed.holds(.liveCard)
+        return result
+    }
+
     private func reachabilityChanged(_ reachable: Bool) {
         claimTask?.cancel()
-        let remembered = memory.noteReachable(reachable)
+        let remembered = changeMemory { $0.noteReachable(reachable) }
         if reachable { heldPress.ended() }
         if reachable { claim(model.takeFocusRequest() ?? remembered) }
     }
@@ -410,7 +499,7 @@ struct SportsScreen: View {
     /// The task sees the values of this moment, so `reachabilityChanged` cancels it when the page is covered or left.
     private func claim(_ key: SportsFocusKey?) {
         claimTask?.cancel()
-        if let key { memory.beginClaim(key) }
+        if let key { changeMemory { $0.beginClaim(key) } }
         LiveTVGlassEntryKeys.install(on: Self.keyWindow())
         let keysPressed = LiveTVGlassEntryKeys.count
         claimTask = Task { @MainActor in
@@ -432,7 +521,7 @@ struct SportsScreen: View {
                     focus = key
                 }
                 guard await Self.pause(0.75) else { return }
-                memory.endClaim(focus: focus)
+                changeMemory { $0.endClaim(focus: focus) }
             } else {
                 guard await Self.pause(1) else { return }
             }
@@ -463,10 +552,9 @@ struct SportsScreen: View {
     }
 }
 
-/// The line under the header. It keeps its height when empty, so that the page does not jump.
-private struct SportsStatusText: View {
-    let data: SportsData
-    let opener: SportsGameOpener
+/// The line under the header or title. It keeps its height when empty, so that the page does not jump.
+struct SportsStatusText: View {
+    let model: SportsScreenModel
     @Environment(\.sportsNow) private var now
 
     var body: some View {
@@ -478,10 +566,11 @@ private struct SportsStatusText: View {
 
     /// The pressed game comes before the state of the schedule.
     private var text: String? {
-        if opener.isRunning { return SportsWords.findingChannel }
-        if opener.hasPlaybackError { return SportsWords.playbackError }
-        // No page here is a team list: those are read for the picker of My Teams.
-        let line = SportsStatusLine(status: data.status, isLoading: data.isLoading, isTeamList: false)
+        if model.opener.isRunning { return SportsWords.findingChannel }
+        if model.opener.hasPlaybackError { return SportsWords.playbackError }
+        if model.needsLeagueForTeams { return nil }
+        let data = model.data
+        let line = SportsStatusLine(status: data.status, isLoading: data.isLoading, isTeamList: model.choice.tab == .teams)
         return SportsWords.text(for: line, now: now)
     }
 }
@@ -493,8 +582,7 @@ private struct SportsShownWindow: Identifiable {
     var id: SportsFocusKey { window.openerKey }
 }
 
-/// The dimmed page, and on it the panel of a window. A cover and no panel in the page: nothing beside it can take the
-/// highlight, and Back cannot reach the tab under it.
+/// The dimmed page, and on it the panel of a window.
 struct SportsWindowFrame<Content: View>: View {
     let width: CGFloat
     let height: CGFloat
@@ -502,39 +590,24 @@ struct SportsWindowFrame<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.6)
-                .ignoresSafeArea()
+        SportsWindowBackdrop(onBack: onClose) {
             LiveTVGlassPanelShell(width: width, height: height, content: content)
         }
-        .onExitCommand(perform: onClose)
     }
 }
 
-/// The window of the Sports settings.
-private struct SportsSettingsWindow: View {
-    let onClose: () -> Void
-
-    private typealias T = LiveTVGlassTokens
-
-    @FocusState private var isDoneFocused: Bool
+/// The dimmed page under a window, for content with a panel of its own. A cover and no panel in the page: nothing beside it can
+/// take the highlight, and Back cannot reach the tab under it.
+struct SportsWindowBackdrop<Content: View>: View {
+    let onBack: () -> Void
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        SportsWindowFrame(width: 900, height: 320, onClose: onClose) {
-            VStack(alignment: .leading, spacing: T.spacingLG) {
-                Text(SportsWords.settings)
-                    .font(.system(size: 40, weight: .bold))
-                    .foregroundColor(T.content)
-                Spacer(minLength: 0)
-                Button(action: onClose) {
-                    Text(SportsWords.done)
-                        .font(T.titleSmall)
-                }
-                .buttonStyle(LiveTVGlassPillButtonStyle(selected: false, standalone: true))
-                .focused($isDoneFocused)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        ZStack {
+            Color.black.opacity(0.6)
+                .ignoresSafeArea()
+            content()
         }
-        .onAppear { DispatchQueue.main.async { isDoneFocused = true } }
+        .onExitCommand(perform: onBack)
     }
 }

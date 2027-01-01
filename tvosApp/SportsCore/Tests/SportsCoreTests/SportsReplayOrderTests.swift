@@ -180,4 +180,11 @@ final class SportsReplayOrderTests: XCTestCase {
             "https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard"
         )
     }
+
+    func testFoldersOfOneAccountOrProviderAreOneSource() {
+        let order = SportsReplayOrder(providerNames: ["Alpha TV", "Box One"])
+        let alpha = order.rank(ofFolder: "Replays · NFL · Alpha TV", provider: "Box One")
+        XCTAssertTrue(alpha.hasSameSource(as: order.rank(ofFolder: "NFL Game Replays - Monthly", provider: "Alpha TV")))
+        XCTAssertFalse(alpha.hasSameSource(as: order.rank(ofFolder: "NFL Game Replays", provider: "Box One")))
+    }
 }

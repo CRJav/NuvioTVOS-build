@@ -218,6 +218,84 @@ final class IPTVXtreamClientTests: XCTestCase {
         }
     }
 
+    /// 2.6 T13: the film folders, one folder with its own limit, and the calls from before next to them.
+    func testFilmFoldersAndTheFilmsOfOne() async throws {
+        final class FolderStubProtocol: URLProtocol, @unchecked Sendable {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var bodies: [String: Data] = [:]
+            nonisolated(unsafe) static var queries: [String] = []
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                // Without the login, which is the same in all.
+                let query = (request.url?.query ?? "").split(separator: "&").dropFirst(2).joined(separator: "&")
+                let body = Self.lock.withLock {
+                    Self.queries.append(query)
+                    return Self.bodies[query]
+                }
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil, headerFields: nil
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body ?? Data())
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FolderStubProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = IPTVXtreamClient(session: session)
+        let credentials = IPTVXtreamCredentials(
+            server: try XCTUnwrap(URL(string: "http://192.0.2.1:8080")), username: "user", password: "pass"
+        )
+        // Spaces are allowed in JSON, so this is a valid answer just over the limit.
+        let large = Data("[".utf8) + Data(repeating: 0x20, count: IPTVXtreamClient.maxFolderBytes - 1) + Data("]".utf8)
+        FolderStubProtocol.lock.withLock {
+            FolderStubProtocol.bodies = [
+                "action=get_vod_categories": Data(#"""
+                [{"category_id":"7","category_name":" NHL Game Replays "},{"category_id":3,"category_name":"Films"},
+                 {"category_id":"8","category_name":null},{"category_name":"No id"}]
+                """#.utf8),
+                "action=get_vod_streams&category_id=7": Data(#"""
+                [{"stream_id":1,"name":" A vs B ","container_extension":"mkv","added":"1800000000","stream_icon":false},
+                 {"stream_id":"2","name":"C","added":1800000001},{"stream_id":3,"name":"D","added":"0"},
+                 {"stream_id":4,"name":"E","added":"soon"},{"stream_id":5,"name":"F","added":null},{"name":"No id"}]
+                """#.utf8),
+                "action=get_vod_streams&category_id=8": large,
+                "action=get_vod_streams&category_id=9": Data("[]".utf8),
+                "action=get_vod_streams": large,
+            ]
+        }
+
+        let folders = try await client.loadVODFolders(credentials: credentials)
+        XCTAssertEqual(folders, [IPTVXtreamFolder(id: "7", name: " NHL Game Replays "), IPTVXtreamFolder(id: "3", name: "Films")])
+        let films = try await client.loadVODFolderFilms(credentials: credentials, folderID: "7")
+        XCTAssertEqual(films.map(\.streamID), ["1", "2", "3", "4", "5"])
+        XCTAssertEqual(films.map(\.name), [" A vs B ", "C", "D", "E", "F"])
+        XCTAssertEqual(films.map(\.containerExtension), ["mkv", nil, nil, nil, nil])
+        XCTAssertEqual(films.map { $0.added?.timeIntervalSince1970 }, [1_800_000_000, 1_800_000_001, nil, nil, nil])
+        let empty = try await client.loadVODFolderFilms(credentials: credentials, folderID: "9")
+        XCTAssertEqual(empty, [])
+        do {
+            _ = try await client.loadVODFolderFilms(credentials: credentials, folderID: "8")
+            XCTFail("over the limit")
+        } catch let error as IPTVXtreamError {
+            XCTAssertEqual(error, .tooLarge)
+        }
+
+        // The list of all films keeps its request and its larger limit.
+        FolderStubProtocol.lock.withLock { FolderStubProtocol.queries = [] }
+        let all = try await client.loadVODMovies(credentials: credentials, sourceID: UUID(), sourceName: "One")
+        XCTAssertEqual(all, [])
+        XCTAssertEqual(FolderStubProtocol.lock.withLock { FolderStubProtocol.queries }, ["action=get_vod_categories", "action=get_vod_streams"])
+    }
+
     func testTransportPreferenceRewritesCompatibleURLsAndPreservesCredentials() throws {
         let tsURL = try XCTUnwrap(URL(string: "https://example.test/base/live/user%2Fname/p%3Fword/42.ts"))
         let hlsURL = try XCTUnwrap(URL(string: "https://example.test/base/live/user%2Fname/p%3Fword/42.m3u8"))

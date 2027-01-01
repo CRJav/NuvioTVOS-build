@@ -418,6 +418,9 @@ import Combine
     /// Members of locked groups; none while locked ones are shown.
     var hiddenLockedGroupKeys: Set<String> { showingLocked ? [] : lockedGroupKeys }
 
+    /// Locked folders; none while locked ones are shown.
+    var hiddenLockedFolders: Set<LiveTVGlassLockedFolder> { showingLocked ? [] : lockedFolders }
+
     /// Enabled providers whose channels in the lineup belong to the provider as it is saved now.
     var loadedSourceIDs: Set<UUID> {
         Set(enabledSources.filter(lineupSources.contains).map(\.id))

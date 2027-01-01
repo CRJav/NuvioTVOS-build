@@ -37,7 +37,8 @@ final class SportsScreenModelTests: XCTestCase {
             ),
             channels: SportsChannels(
                 profileID: profile.id, now: { feed.now }, sleep: { try await feed.sleep($0) }, makeLineup: { lineup }
-            )
+            ),
+            recorder: SportsRecorderFake()
         )
     }
 
@@ -52,16 +53,6 @@ final class SportsScreenModelTests: XCTestCase {
 
     // MARK: Pages
 
-    func testWhatEachPageReads() {
-        XCTAssertEqual(SportsPage.start.dataPage, .start)
-        XCTAssertEqual(SportsPage.myTeams.dataPage, .myTeams)
-        XCTAssertEqual(SportsPage.sport(posterKey: "nfl").dataPage, .league(posterKey: "nfl", filter: .all))
-        XCTAssertEqual(SportsPage.sport(posterKey: "f1").dataPage, .league(posterKey: "f1", filter: .all))
-        XCTAssertEqual(SportsPage.sport(posterKey: "futbol").dataPage, .soccer(filter: .all))
-        XCTAssertEqual(SportsPage.sport(posterKey: "mma").dataPage, .fight(posterKey: "mma"))
-        XCTAssertEqual(SportsPage.sport(posterKey: "wwe").dataPage, .fight(posterKey: "wwe"))
-    }
-
     func testBackGoesToTheStartPageAndThePosterShownLast() {
         let model = makeModel()
         XCTAssertFalse(model.canGoBack)
@@ -71,7 +62,7 @@ final class SportsScreenModelTests: XCTestCase {
         model.open(.sport(posterKey: "nba"))
         XCTAssertEqual(model.page, .sport(posterKey: "nba"))
         XCTAssertTrue(model.canGoBack)
-        XCTAssertEqual(model.takeFocusRequest(), .header(.myTeams))
+        XCTAssertEqual(model.takeFocusRequest(), .tab(.fixtures))
         XCTAssertNil(model.takeFocusRequest(), "once")
         XCTAssertTrue(model.back())
         XCTAssertEqual(model.page, .start)
@@ -94,7 +85,7 @@ final class SportsScreenModelTests: XCTestCase {
         XCTAssertNil(model.focusRequest)
     }
 
-    func testTheFirstPosterIsTheStartPagesDefault() throws {
+    func testWhereTheHighlightGoesOnEachPage() throws {
         let model = makeModel()
         XCTAssertEqual(model.defaultKey, .poster("futbol"))
         try XCTUnwrap(SportsSettingsStore(profileID: profile.id)).setStarredSports(["nhl"])
@@ -102,6 +93,12 @@ final class SportsScreenModelTests: XCTestCase {
         XCTAssertEqual(model.posters.count, SportsPoster.all.count)
         model.open(.myTeams)
         XCTAssertEqual(model.defaultKey, .header(.myTeams))
+        for sport in ["futbol", "nfl", "f1"] {
+            model.open(.sport(posterKey: sport))
+            XCTAssertEqual(model.defaultKey, .tab(.fixtures))
+        }
+        model.open(.sport(posterKey: "mma"))
+        XCTAssertEqual(model.defaultKey, .fightCategory(nil))
     }
 
     func testBackClosesTheWindowFirst() {
@@ -176,6 +173,44 @@ final class SportsScreenModelTests: XCTestCase {
         XCTAssertNil(memory.noteReachable(true), "the viewer left afterwards")
     }
 
+    func testWhatHoldsTheHighlight() {
+        var memory = SportsFocusMemory()
+        _ = memory.noteReachable(true)
+        XCTAssertFalse(memory.holds(.liveCard))
+        memory.noteFocus(.liveCard, isReachable: true)
+        XCTAssertTrue(memory.holds(.liveCard))
+        XCTAssertFalse(memory.holds(.poster("nfl")))
+        memory.noteFocus(nil, isReachable: false)
+        _ = memory.noteReachable(false)
+        XCTAssertTrue(memory.holds(.liveCard), "a player is over it")
+        XCTAssertEqual(memory.noteReachable(true), .liveCard)
+        memory.beginClaim(.liveCard)
+        memory.noteFocus(nil, isReachable: true)
+        XCTAssertTrue(memory.holds(.liveCard), "it is being given back")
+        memory.endClaim(focus: .liveCard)
+        memory.noteFocus(.poster("nfl"), isReachable: true)
+        XCTAssertFalse(memory.holds(.liveCard))
+        memory.noteFocus(.liveCard, isReachable: true)
+        memory.noteFocus(nil, isReachable: true)
+        XCTAssertFalse(memory.holds(.liveCard), "the viewer went to the bar")
+        memory.noteFocus(.liveCard, isReachable: true)
+        memory.forget()
+        XCTAssertFalse(memory.holds(.liveCard), "the tab was left")
+    }
+
+    func testAStarMovesAPosterToTheFrontAndBack() {
+        let model = makeModel()
+        let before = model.posters.map(\.key)
+        model.data.toggleStar(posterKey: "nhl")
+        model.data.toggleStar(posterKey: "wwe")
+        XCTAssertEqual(model.posters.map(\.key), ["nhl", "wwe"] + before.filter { $0 != "nhl" && $0 != "wwe" })
+        XCTAssertEqual(SportsSettingsStore(profileID: profile.id)?.starredSports, ["nhl", "wwe"])
+        model.data.toggleStar(posterKey: "nhl")
+        XCTAssertEqual(model.posters.first?.key, "wwe")
+        model.data.toggleStar(posterKey: "wwe")
+        XCTAssertEqual(model.posters.map(\.key), before)
+    }
+
     // MARK: The status line
 
     private func mark(_ source: SportsReadSource, failed: Bool = false, readAt: Date? = nil) -> SportsReadMark {
@@ -228,7 +263,7 @@ final class SportsScreenModelTests: XCTestCase {
             line(sources.map { mark($0, failed: true) } + [mark(.league("hockey/nhl"), readAt: now)])
         }
         XCTAssertEqual(names(.soccer, .poster("wwe")), .partial(names: ["Fútbol", "WWE"], more: 0, scoresAt: now))
-        XCTAssertEqual(names(.team(team), .team(other)), .partial(names: ["Premier League"], more: 0, scoresAt: now))
+        XCTAssertEqual(names(.team(team), .team(other)), .partial(names: ["Team", "Other"], more: 0, scoresAt: now))
         XCTAssertEqual(
             names(.league("mma/ufc"), .league("mma/pfl")), .partial(names: ["MMA / Muay Thai"], more: 0, scoresAt: now)
         )
@@ -373,28 +408,6 @@ final class SportsScreenModelTests: XCTestCase {
         press.began()
         press.ended()
         XCTAssertTrue(press.allowsAction())
-    }
-
-    func testTodaysGamesAreThoseOfThisDevicesDay() async throws {
-        let model = makeModel()
-        XCTAssertNil(model.gamesToday(now: feed.now), "the start page")
-        feed["football/nfl/scoreboard?dates=20261121"] = SportsFeedText.games(
-            SportsFeedText.game("late", .scheduled, "2026-11-22T04:30Z"), SportsFeedText.game("early", .scheduled, "2026-11-21T23:00Z"),
-            SportsFeedText.game("night", .scheduled, "2026-11-22T05:30Z")
-        )
-        model.open(.sport(posterKey: "nfl"))
-        model.setShown(true)
-        await waitUntil("the page") { !model.data.isLoading }
-        let eastern = try XCTUnwrap(TimeZone(identifier: "America/New_York")), utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
-        XCTAssertEqual(model.gamesToday(now: feed.now, zone: eastern)?.map(\.id), ["early", "late"])
-        XCTAssertEqual(model.gamesToday(now: feed.now, zone: utc)?.map(\.id), ["early"])
-        model.open(.sport(posterKey: "futbol"))
-        XCTAssertEqual(model.gamesToday(now: feed.now), [])
-        for page in [SportsPage.myTeams, .sport(posterKey: "mma"), .start] {
-            model.open(page)
-            XCTAssertNil(model.gamesToday(now: feed.now))
-        }
-        model.setShown(false)
     }
 
     func testAnotherProfileEndsTheModelOfTheOneBefore() {

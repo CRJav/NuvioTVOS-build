@@ -572,7 +572,7 @@ struct PlaybackThumbnailSourceContext: Sendable, Equatable {
     let isLive: Bool
     let isKnownHLS: Bool
     let streamKey: String
-    /// 2.5 T9: a Live TV provider's film: nothing may open its address beside the player.
+    /// 2.5 T9: a Live TV provider's film, or one from Sports (2.6 T13): nothing may open its address beside the player.
     var isProviderFilmCopy = false
 }
 
@@ -1164,7 +1164,10 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(playbackURL)
                 || PlaybackThumbnailSourceFallback.isKnownHLSURL(headerSourceURL),
             streamKey: streamKey,
-            isProviderFilmCopy: playbackURL.map { IPTVFilmPlayedCopy.of($0.absoluteString) != nil } ?? false
+            isProviderFilmCopy: playbackURL.map {
+                IPTVFilmPlayedCopy.of($0.absoluteString) != nil
+                    || IPTVFilmStart.shared.kind(of: $0.absoluteString) == .game // 2.6 T13
+            } ?? false
         )
         let index = hybridThumbnailIndex
         let resetTask = Task { await index.reset(generation: generation, streamKey: streamKey) }

@@ -10,6 +10,7 @@ final class SportsStoresTests: XCTestCase {
         LiveTVGlassStores.sportsChooseChannelOnClickKey, LiveTVGlassStores.sportsProviderOrderKey,
         LiveTVGlassStores.sportsHomeCityKey,
     ]
+    private let replayKeys = [LiveTVGlassStores.replaysOffKey, LiveTVGlassStores.sportsReplayPlacesKey]
     private final class Counter: @unchecked Sendable { var posts = 0 }
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private var profile: FilmTestProfile!
@@ -105,6 +106,19 @@ final class SportsStoresTests: XCTestCase {
         XCTAssertEqual(store.providerOrder(for: []), [])
     }
 
+    func testAProviderMovesOnePlaceAndStopsAtTheEnds() throws {
+        let store = try store(profile)
+        let list = ["a", "b", "c"]
+        store.setProviderOrder(try XCTUnwrap(store.load().providerOrder(for: list, moving: "c", by: -1)))
+        XCTAssertEqual(store.providerOrder(for: list), ["a", "c", "b"])
+        XCTAssertNil(store.load().providerOrder(for: list, moving: "a", by: -1))
+        XCTAssertNil(store.load().providerOrder(for: list, moving: "b", by: 1))
+        XCTAssertNil(store.load().providerOrder(for: list, moving: "gone", by: 1))
+        // "a" was removed and "new" was added: the next move stores only those there are, the new one last.
+        store.setProviderOrder(try XCTUnwrap(store.load().providerOrder(for: ["new", "b", "c"], moving: "b", by: -1)))
+        XCTAssertEqual(store.load().providerOrder, ["b", "c", "new"])
+    }
+
     func testAChosenChannelAndAFailedOne() {
         let memory = SportsSessionMemory()
         memory.chooseChannel("a", gameID: "1", profileID: "p")
@@ -141,5 +155,68 @@ final class SportsStoresTests: XCTestCase {
         XCTAssertEqual(memory.chosenChannel(gameID: "1", profileID: other.id), "a")
         XCTAssertEqual(memory.failedChannels(gameID: "1", profileID: other.id, now: now), ["b"])
         XCTAssertEqual(memory.shownGameIDs(profileID: other.id), ["1"])
+    }
+
+    // MARK: - Replays (2.6 T13)
+
+    private func places(_ profile: FilmTestProfile) throws -> SportsReplayPlaces {
+        try XCTUnwrap(SportsReplayPlaces(profileID: profile.id))
+    }
+
+    func testReplaysAreOnUntilTurnedOffForThatProfile() throws {
+        let one = UUID(), two = UUID()
+        let mine = try XCTUnwrap(LiveTVGlassReplaysStore(profileID: profile.id))
+        let theirs = try XCTUnwrap(LiveTVGlassReplaysStore(profileID: other.id))
+        mine.set(false, sourceID: one)
+        XCTAssertEqual([mine.isOn(sourceID: one), mine.isOn(sourceID: two), theirs.isOn(sourceID: one)], [false, true, true])
+        mine.set(true, sourceID: one)
+        XCTAssertTrue(mine.isOn(sourceID: one))
+        XCTAssertNil(mine.defaults.object(forKey: LiveTVGlassStores.replaysOffKey), "on is stored as nothing")
+    }
+
+    func testAPlaceIsKeptPerProfileAndGoesWithIt() throws {
+        for profile in [profile!, other!] {
+            try XCTUnwrap(LiveTVGlassReplaysStore(profileID: profile.id)).set(false, sourceID: UUID())
+        }
+        try places(profile).note("a", position: 100, duration: 1000, now: now)
+        XCTAssertNil(try places(other).place(for: "a"))
+        try places(other).note("a", position: 200, duration: 1000, now: now)
+        XCTAssertEqual(try places(profile).place(for: "a"), SportsReplayPlace(position: 100, duration: 1000, date: now))
+        IPTVSourceStore.removeProfile(profile.id)
+        for key in replayKeys {
+            XCTAssertNil(ProfileSettings.store(for: profile.id).object(forKey: key))
+            XCTAssertNotNil(ProfileSettings.store(for: other.id).object(forKey: key))
+        }
+        XCTAssertNil(SportsReplayPlaces(profileID: ""))
+    }
+
+    func testAFinishedReplayLosesItsPlaceAndItsStartAndOddValuesChangeNothing() throws {
+        let places = try places(profile)
+        places.note("a", position: 9.9, duration: 1000, now: now)
+        XCTAssertNil(places.place(for: "a"))
+        places.note("a", position: 10, duration: 1000, now: now)
+        XCTAssertEqual(places.place(for: "a")?.position, 10)
+        for (position, duration) in [
+            (5.0, 1000.0), (.nan, 1000), (.infinity, 1000), (0, 1000), (-1, 1000), (500, 0), (500, .infinity), (500, .nan), (500, -1),
+        ] {
+            places.note("a", position: position, duration: duration, now: now + 1)
+            XCTAssertEqual(places.place(for: "a"), SportsReplayPlace(position: 10, duration: 1000, date: now))
+        }
+        places.note("a", position: 899, duration: 1000, now: now)
+        XCTAssertEqual(places.place(for: "a")?.position, 899)
+        places.note("a", position: 900, duration: 1000, now: now)
+        XCTAssertNil(places.place(for: "a"))
+        XCTAssertNil(places.defaults.object(forKey: LiveTVGlassStores.sportsReplayPlacesKey))
+    }
+
+    func testTheNewestFiftyPlacesAreKept() throws {
+        let places = try places(profile)
+        for index in 0..<50 { places.note("\(index)", position: 100, duration: 1000, now: now + Double(index)) }
+        places.note("0", position: 200, duration: 1000, now: now + 50)
+        places.note("new", position: 100, duration: 1000, now: now + 51)
+        XCTAssertNil(places.place(for: "1"))
+        XCTAssertEqual(places.place(for: "0")?.position, 200)
+        XCTAssertEqual((2..<50).filter { places.place(for: "\($0)") != nil }.count, 48)
+        XCTAssertNotNil(places.place(for: "new"))
     }
 }

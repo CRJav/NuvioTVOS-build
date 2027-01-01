@@ -71,8 +71,16 @@ extension FightReplay {
             lhs.rank != rhs.rank ? lhs.rank < rhs.rank : isNewer(lhs.added, rhs.added)
         }
         var events = Set<String>()
-        let sorted = best.filter { events.insert(SportsReplayYear.eventKey(of: $0.title)).inserted }
-            .map { (replay: $0, title: FightReplayTitle($0.title)) }
+        let sorted = newestFirst(best.filter { events.insert(SportsReplayYear.eventKey(of: $0.title)).inserted })
+        var asked = Set<FightCategory>()
+        return categories.filter { asked.insert($0).inserted }.flatMap { category in
+            sorted.filter { $0.category == category }.prefix(max(0, limit))
+        }
+    }
+
+    /// The order of `list` within a category, for replays of several: the viewer's first source first, in each the newest on top.
+    public static func newestFirst(_ replays: [FightReplay]) -> [FightReplay] {
+        replays.map { (replay: $0, title: FightReplayTitle($0.title)) }
             .stablySorted { lhs, rhs in
                 // Not the whole rank: an archive folder would push its newer fights down.
                 if lhs.replay.rank.source != rhs.replay.rank.source { return lhs.replay.rank.source < rhs.replay.rank.source }
@@ -80,10 +88,6 @@ extension FightReplay {
                 return lhs.title.isListed(before: rhs.title)
             }
             .map(\.replay)
-        var asked = Set<FightCategory>()
-        return categories.filter { asked.insert($0).inserted }.flatMap { category in
-            sorted.filter { $0.category == category }.prefix(max(0, limit))
-        }
     }
 
     /// A missing time is the oldest.
