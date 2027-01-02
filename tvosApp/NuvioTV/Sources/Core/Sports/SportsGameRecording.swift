@@ -20,6 +20,8 @@ import SportsCore
 
 /// A recording was scheduled. It has the channel and not its name, which the screen shows as the list does.
 struct SportsRecordingNotice: Equatable, Sendable {
+    /// Its team words tell a score in the channel's name.
+    let game: SportsGame
     let channel: IPTVBaseChannel
     let startEpochMs: Int64
     let endEpochMs: Int64
@@ -174,7 +176,7 @@ extension SportsGameRecording {
             switch answer {
             case .duplicate(let prompt): step = .asking(prompt, channel: channel)
             case .done(.scheduled(let start, let end)):
-                scheduled(SportsRecordingNotice(channel: channel, startEpochMs: start, endEpochMs: end))
+                scheduled(SportsRecordingNotice(game: game, channel: channel, startEpochMs: start, endEpochMs: end))
             case .done(let message): step = .message(message)
             }
         }

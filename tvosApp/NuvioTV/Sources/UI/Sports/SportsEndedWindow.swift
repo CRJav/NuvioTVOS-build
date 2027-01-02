@@ -7,7 +7,7 @@ struct SportsEndedWindow: View {
     /// Read here, so that the window changes with the score.
     let data: SportsData
     /// The channel's name as the player shows it.
-    let name: (IPTVBaseChannel) -> String
+    let displayedName: (IPTVBaseChannel) -> String
     /// False when the press did not count.
     let onShowFinalScore: () -> Bool
     let onChoose: (SportsEndedChoice) -> Void
@@ -73,7 +73,8 @@ struct SportsEndedWindow: View {
     }
 
     private var rows: some View {
-        VStack(spacing: T.spacingXS) {
+        let names = SportsChannelNames(game: ended.game, visibility: data.visibility, displayed: displayedName)
+        return VStack(spacing: T.spacingXS) {
             if ended.offersFinalScore(data.visibility) {
                 row(SportsWords.showFinalScore, .finalScore) {
                     guard onShowFinalScore() else { return }
@@ -83,7 +84,7 @@ struct SportsEndedWindow: View {
                 .disabled(!hasLanded)
             }
             ForEach(ended.choices, id: \.row) { choice in
-                row(SportsWords.text(for: choice, channelName: name), choice.row) { onChoose(choice) }
+                row(SportsWords.text(for: choice, channelName: names.name), choice.row) { onChoose(choice) }
             }
         }
     }

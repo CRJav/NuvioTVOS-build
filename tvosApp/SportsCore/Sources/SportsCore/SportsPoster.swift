@@ -53,6 +53,11 @@ extension SportsPoster {
         all.first { $0.key == key }
     }
 
+    /// The poster a league belongs to.
+    public static func poster(forLeagueKey key: String) -> SportsPoster? {
+        all.first { $0.leagueKeys.contains(key) }
+    }
+
     /// Every poster, starred ones first, otherwise in the order of `all`.
     public static func ordered(starred: Set<String>) -> [SportsPoster] {
         all.filter { starred.contains($0.key) } + all.filter { !starred.contains($0.key) }

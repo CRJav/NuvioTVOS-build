@@ -2,7 +2,7 @@ import Foundation
 
 /// The marks between two words of a text, as they are: what they mean depends on the words beside them.
 struct SportsWordGap: OptionSet {
-    let rawValue: UInt8
+    let rawValue: UInt16
 
     static let space = SportsWordGap(rawValue: 1)
     static let hyphen = SportsWordGap(rawValue: 2)
@@ -18,6 +18,32 @@ struct SportsWordGap: OptionSet {
     static let numberSign = SportsWordGap(rawValue: 64)
     /// A sign or a hyphen outside the brackets: that of "(FL) | Eagles", not that of "(LIVE!) Eagles".
     static let parting = SportsWordGap(rawValue: 128)
+
+    // Which sign it was, beside `.sign` or `.hyphen`: some part the games of a listing.
+    /// `|`, `;`, `•` and what looks like them.
+    static let listSign = SportsWordGap(rawValue: 256)
+    static let comma = SportsWordGap(rawValue: 512)
+    static let colon = SportsWordGap(rawValue: 1024)
+    static let slash = SportsWordGap(rawValue: 2048)
+    /// A hyphen or a longer dash.
+    static let dash = SportsWordGap(rawValue: 4096)
+    /// "@".
+    static let at = SportsWordGap(rawValue: 8192)
+    /// A letter that is none of a-z, which counts as a sign: the small raised ones of "USA ᴴᴰ".
+    static let otherLetter = SportsWordGap(rawValue: 16384)
+
+    /// The flag of a sign that has one of its own.
+    fileprivate static func flag(of sign: Unicode.Scalar) -> SportsWordGap {
+        switch sign {
+        case "|", ";", "•", "·", "●", "▪", "◦", "‣", "¦", "‖": .listSign
+        case ",": .comma
+        case ":": .colon
+        case "/": .slash
+        case "–", "—", "−": .dash
+        case "@": .at
+        default: []
+        }
+    }
 }
 
 extension String {
@@ -66,7 +92,7 @@ extension String {
                 gap.insert(.space)
             case "-":
                 startsWord = true
-                addMark(.hyphen)
+                addMark([.hyphen, .dash])
             case "(", "[":
                 startsWord = true
                 gap.insert(.opening)
@@ -91,7 +117,8 @@ extension String {
                 if category == .spaceSeparator {
                     gap.insert(.space)
                 } else if category != .format {
-                    addMark(.sign)
+                    addMark(SportsWordGap.flag(of: scalar).union(.sign))
+                    if scalar.properties.isAlphabetic { gap.insert(.otherLetter) }
                 }
             }
         }

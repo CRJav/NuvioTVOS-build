@@ -26,10 +26,25 @@ struct SportsNetworkPattern: Hashable {
     private func stands(in title: SportsTitle, at index: Int) -> Bool {
         guard hasWords(in: title, at: index) else { return false }
         let end = index + words.count
-        // "ESPN App 3" is the stream, "ESPN: App State at Marshall" is ESPN.
-        if words.last == "app", title.gap(before: end - 1).contains(.sign) { return false }
+        if words == ["usa"], Self.isCountryMark(in: title, at: index) { return false }
+        if words.last == "app", Self.isTeam(in: title, app: end - 1) { return false }
         guard let next = title.word(at: end), notFollowedBy.contains(next) else { return true }
-        return next == "app" && title.gap(before: end).contains(.sign)
+        return next == "app" && Self.isTeam(in: title, app: end)
+    }
+
+    /// "ESPN App 3" and "ESPN | App 3" are the stream, "ESPN: App State at Marshall" is ESPN.
+    private static func isTeam(in title: SportsTitle, app index: Int) -> Bool {
+        title.gap(before: index).contains(.sign) && index + 1 < title.words.count && !title.isNumber(at: index + 1)
+    }
+
+    /// Whether "USA" stands for the country: "[USA] Peacock 03", "USA | Peacock 03". Not so in "US: USA", "USA ᴴᴰ" and
+    /// "USA-Network".
+    private static func isCountryMark(in title: SportsTitle, at index: Int) -> Bool {
+        if let next = title.word(at: index + 1), ["network", "net"].contains(next) { return false }
+        let after = title.gap(before: index + 1)
+        if title.gap(before: index).contains(.opening), after.contains(.closing) { return true }
+        // A sign at the end has nothing behind it that could be that country's: "US: USA ◉".
+        return index + 1 < title.words.count && !after.isDisjoint(with: [.sign, .hyphen]) && !after.contains(.otherLetter)
     }
 
     private func hasWords(in title: SportsTitle, at index: Int) -> Bool {
@@ -83,11 +98,18 @@ struct SportsNetwork {
         Self.manyGames.contains(normalizedName)
     }
 
+    /// Where a channel's name holds any service with many games, also one that does not show the game.
+    static func servicePlaces(in channelName: SportsTitle) -> [Range<Int>] {
+        servicePatterns.flatMap { $0.places(in: channelName) }
+    }
+
     /// Not Prime Video or Netflix, which show one game at a time.
     private static let manyGames: Set<String> = [
         "espn plus", "espn3", "espn app", "espn unltd", "espn unlmtd", "espn unlimited", "secn plus", "sec network plus", "accnx",
         "peacock", "paramount plus", "disney plus", "apple tv", "apple tv plus", "mls season pass", "nba league pass", "mlb tv", "nhl tv",
     ]
+
+    private static let servicePatterns = manyGames.flatMap { SportsNetwork($0).patterns }
 
     private static let singleFeed: Set<String> = [
         "espn", "espn2", "espnu", "espnews", "fs1", "fs2", "sec network", "secn", "acc network", "accn", "big ten network",
@@ -104,6 +126,11 @@ struct SportsNetwork {
     static let firstWords: Set<Substring> = Set(
         (patterns.values.joined() + regionalPatterns).filter { !$0.isFirstWordOpen }.compactMap(\.words.first)
     ).subtracting(["red"])
+
+    /// Every word of all patterns that is no number: a number behind one is the channel's.
+    static let patternWords: Set<Substring> = Set(
+        (patterns.values.joined() + regionalPatterns).flatMap(\.words).filter { $0.first?.isASCIIDigit == false }
+    )
 
     /// By ESPN's normalized name.
     private static let patterns: [String: [SportsNetworkPattern]] = {

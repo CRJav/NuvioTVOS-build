@@ -94,6 +94,42 @@ struct Issue693TransientRefusalTests {
         #expect(!requests.contains { $0.range == "bytes=0-1" })
     }
 
+    // MARK: - 2.6.1 T4.1: a host for which a 404 is final
+
+    /// Every request of one open at an origin that answers all of them with `status`, and what the open threw.
+    private static func refusedOpen(status: Int, policy: SourceOpenPolicy) throws
+        -> (requests: [ScriptedOriginServer.Recorded], error: Error?) {
+        let server = try #require(ScriptedOriginServer { _ in .init(status: status, declaredLength: 0) })
+        defer { server.stop() }
+        let url = URL(string: "http://127.0.0.1:\(server.port)/timeshift/programme.ts")!
+        // As the app's load: one request at a time, so no speculative tail request.
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        let reader = AVIOReader(url: url, sourceOpenPolicy: policy)
+        defer { reader.markClosed(); reader.close() }
+        var thrown: Error?
+        do { try reader.open() } catch { thrown = error }
+        return (server.requests, thrown)
+    }
+
+    @Test("with notFoundIsFinal a 404 open is one request and fails typed")
+    func finalNotFoundAsksOnce() throws {
+        let (requests, error) = try Self.refusedOpen(status: 404, policy: .init(notFoundIsFinal: true))
+        #expect(requests.count == 1, "\(requests)")
+        guard case .httpStatus(404)? = error as? AVIOReaderError else {
+            Issue.record("expected httpStatus(404), got \(String(describing: error))")
+            return
+        }
+    }
+
+    @Test("a 403 under that policy and a 404 under the default one keep their three requests")
+    func otherRefusalsKeepTheirRequests() throws {
+        for (status, policy) in [(403, SourceOpenPolicy(notFoundIsFinal: true)), (404, SourceOpenPolicy())] {
+            let (requests, _) = try Self.refusedOpen(status: status, policy: policy)
+            #expect(requests.filter { $0.range?.hasPrefix("bytes=0-") == true }.count == 2, "\(status): \(requests)")
+            #expect(requests.filter { $0.method == "GET" && $0.range == nil }.count == 1, "\(status): \(requests)")
+        }
+    }
+
     // MARK: - What the host sees when the session does settle
 
     @MainActor

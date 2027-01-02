@@ -251,22 +251,30 @@ final class PictureInPictureTests: XCTestCase {
         XCTAssertEqual(reason(true, true, true, false), "already starting or active")
     }
 
-    /// 2.4 T83: words only for a glass recording refused by the software path; a refusal that may pass stays silent.
-    func testRecordingMessageOnlyForSoftwarePathRefusal() {
-        func shows(_ reason: String?, _ id: String?, _ on: Bool = true) -> Bool {
-            PlayerPiPStartRefusal.showsRecordingMessage(reason: reason, contentID: id, glassSwitchOn: on)
+    /// 2.4 T83, 2.6.1 T1: words only for a glass recording or a finished game of Sports refused by the software path; a
+    /// refusal that may pass stays silent.
+    func testMessageOnlyForSoftwarePathRefusal() {
+        func message(_ reason: String?, _ id: String?, _ on: Bool = true) -> PlayerPiPStartRefusal.Message? {
+            PlayerPiPStartRefusal.message(reason: reason, contentID: id, glassSwitchOn: on)
         }
         let software = PlayerPiPStartRefusal.reason(
             hasController: true, isPossible: false, isInProgress: false, onSoftwarePath: true
         )
-        XCTAssertTrue(shows(software, "dvr:recording:45"))
-        XCTAssertFalse(shows(software, "dvr:recording:45", false))
-        XCTAssertFalse(shows(software, "tt1111111"))
-        XCTAssertFalse(shows(software, nil))
-        XCTAssertFalse(shows("not possible", "dvr:recording:45"))
-        XCTAssertFalse(shows("no controller", "dvr:recording:45"))
-        XCTAssertFalse(shows("already starting or active", "dvr:recording:45"))
-        XCTAssertFalse(shows(nil, "dvr:recording:45"))
+        let spoken: [(id: String, message: PlayerPiPStartRefusal.Message)] = [
+            ("dvr:recording:45", .recording),
+            ("sports:replay:source/42", .replay),
+            ("catchup:sports:channel-1:1700000000", .replay),
+        ]
+        for (id, expected) in spoken {
+            XCTAssertEqual(message(software, id), expected, id)
+            XCTAssertNil(message(software, id, false), id)
+            for other in ["not possible", "no controller", "already starting or active", nil] {
+                XCTAssertNil(message(other, id), id)
+            }
+        }
+        for silent in ["tt1111111", "iptv:42", "catchup:channel-1:1700000000", nil] {
+            XCTAssertNil(message(software, silent), silent ?? "no id")
+        }
     }
 
     func testRestoreFullscreenFromAppDirectlyRestoresWhenNotInPiP() {

@@ -47,6 +47,7 @@ struct SportsScreen: View {
     /// Made with the first press. Kept here, as the opener holds it weakly.
     @State private var playerHost: SportsPlayerHost?
     @State private var heldPress = SportsHeldPress()
+    @State private var viewerMoves = SportsViewerMoves()
     @FocusState private var focus: SportsFocusKey?
 
     private static let startPageBottom: CGFloat = 40
@@ -105,6 +106,10 @@ struct SportsScreen: View {
                 changeMemory { $0.noteFocus(key, isReachable: isReachable) }
                 if case .soccerLeague(let leagueKey) = key { model.noteHighlighted(soccerLeague: leagueKey) }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+                let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
+                if let context, !context.focusHeading.isEmpty { viewerMoves.directions += 1 }
+            }
             .onChange(of: isReachable, initial: true) { _, reachable in reachabilityChanged(reachable) }
             .onChange(of: model.focusRequest) { _, _ in
                 // Not noted as reachable yet: a window closes in this update, and `reachabilityChanged` takes the request.
@@ -128,7 +133,8 @@ struct SportsScreen: View {
 
     /// Only text over the page: nothing to highlight or press.
     private func noticeLine(_ notice: SportsRecordingNotice) -> some View {
-        Text(SportsWords.text(for: notice, channelName: { model.channels.model?.displayName($0) ?? $0.name }, now: now))
+        let names = SportsChannelNames(game: notice.game, visibility: model.data.visibility, displayed: displayedName)
+        return Text(SportsWords.text(for: notice, channelName: names.name, now: now))
             .font(T.titleSmall)
             .foregroundColor(T.content)
             .lineLimit(2)
@@ -140,6 +146,11 @@ struct SportsScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .ignoresSafeArea()
             .allowsHitTesting(false)
+    }
+
+    /// The channel's name as the player shows it.
+    private func displayedName(of channel: IPTVBaseChannel) -> String {
+        model.channels.model?.displayName(channel) ?? channel.name
     }
 
     @ViewBuilder
@@ -265,6 +276,7 @@ struct SportsScreen: View {
         let memory = memory
         return SportsSportPage(
             model: model, posterKey: posterKey, focus: $focus, highlighted: focus, isHeld: { memory.holds($0) },
+            sidebarShell: sidebarShell, onClaim: { claim($0) },
             onPressGame: pressGame, onPressLeague: pressLeague, onPressFightCard: pressFightCard, onPressReplay: pressReplay
         )
     }
@@ -369,8 +381,8 @@ struct SportsScreen: View {
             SportsTeamPickerWindow(picker: picker) { model.closeWindow() }
         case .channels(let chooser):
             SportsChannelChooser(
-                chooser: chooser, hasLiveTV: hasLiveTV,
-                name: { model.channels.model?.displayName($0) ?? $0.name },
+                chooser: chooser, data: model.data, hasLiveTV: hasLiveTV,
+                displayedName: displayedName,
                 allowsPress: { heldPress.allowsAction() && model.window == window },
                 onChoose: { choose($0, in: chooser) },
                 onDone: pressDone,
@@ -379,7 +391,7 @@ struct SportsScreen: View {
         case .ended(let ended, _):
             SportsEndedWindow(
                 ended: ended, data: model.data,
-                name: { model.channels.model?.displayName($0) ?? $0.name },
+                displayedName: displayedName,
                 onShowFinalScore: { showFinalScore(of: ended, in: window) },
                 onChoose: { play($0, of: ended, in: window) },
                 onDone: pressDone,
@@ -432,7 +444,10 @@ struct SportsScreen: View {
     }
 
     private var selectDown: some View {
-        SportsSelectDownInstaller { heldPress.ended() }
+        SportsSelectDownInstaller {
+            heldPress.ended()
+            viewerMoves.oks += 1
+        }
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
     }
@@ -500,27 +515,41 @@ struct SportsScreen: View {
         claimTask?.cancel()
         let remembered = changeMemory { $0.noteReachable(reachable) }
         if reachable { heldPress.ended() }
-        if reachable { claim(model.takeFocusRequest() ?? remembered) }
+        if reachable { claim(model.takeFocusRequest() ?? remembered, isReturn: true) }
     }
 
-    /// Moves the highlight to `key`, and once more if tvOS dropped that, unless the viewer moved meanwhile. Nil: the
+    /// Moves the highlight to `key`, and again while tvOS drops that or takes it away (`SportsFocusReturn`). Nil: the
     /// highlight is the viewer's. In both cases it is given a place after a second if nothing at all has it then.
     /// The task sees the values of this moment, so `reachabilityChanged` cancels it when the page is covered or left.
-    private func claim(_ key: SportsFocusKey?) {
+    /// `isReturn`: the page was just uncovered, which leaves a line in Export Diagnostics.
+    private func claim(_ key: SportsFocusKey?, isReturn: Bool = false) {
         claimTask?.cancel()
         if let key { changeMemory { $0.beginClaim(key) } }
         LiveTVGlassEntryKeys.install(on: Self.keyWindow())
         let keysPressed = LiveTVGlassEntryKeys.count
+        let oks = viewerMoves.oks
+        let directions = viewerMoves.directions
         claimTask = Task { @MainActor in
-            if let key {
-                guard !Task.isCancelled else { return }
-                if !TVTopBarAlongBarHold.holdsBack("sportsClaim") { focus = key }
-                // Landed early and elsewhere later: the viewer swiped on, which is no key.
-                guard await Self.pause(0.1) else { return }
-                let landedEarly = hasLanded(on: key)
-                guard await Self.pause(0.15) else { return }
-                if !landedEarly, !hasLanded(on: key), LiveTVGlassEntryKeys.count == keysPressed,
-                   !TVTopBarAlongBarHold.holdsBack("sportsClaimAgain") {
+            var watch = SportsFocusReturn(wanted: key)
+            var isWatched = false
+            defer {
+                if isReturn {
+                    PlaybackDiagnosticLogStore.shared.append(source: "SportsFocus", message: watch.line(wasCut: !isWatched))
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let key, !TVTopBarAlongBarHold.holdsBack("sportsClaim") { focus = key }
+            var time: TimeInterval = 0
+            for next in SportsFocusReturn.lookTimes {
+                let isCut = !(await Self.pause(next - time))
+                time = next
+                let move: SportsFocusReturn.ViewerMove? = LiveTVGlassEntryKeys.count != keysPressed ? .key
+                    : viewerMoves.oks != oks ? .ok
+                    : viewerMoves.directions != directions ? .direction : nil
+                let step = watch.look(at: time, place: place(seenFrom: key), viewerMove: move, isReachable: memory.isReachable)
+                if isCut { return }
+                if step == .claimAgain, let key, !TVTopBarAlongBarHold.holdsBack("sportsClaimAgain") {
+                    changeMemory { $0.beginClaim(key) }
                     // Writing the value it has already does nothing.
                     if focus == key {
                         focus = nil
@@ -529,10 +558,12 @@ struct SportsScreen: View {
                     guard !Task.isCancelled else { return }
                     focus = key
                 }
-                guard await Self.pause(0.75) else { return }
-                changeMemory { $0.endClaim(focus: focus) }
-            } else {
-                guard await Self.pause(1) else { return }
+                if step == .stop || (step == .wait && time >= SportsFocusReturn.duration) { break }
+            }
+            isWatched = true
+            changeMemory { $0.endClaim(focus: focus) }
+            if time < SportsFocusReturn.duration {
+                guard await Self.pause(SportsFocusReturn.duration - time) else { return }
             }
             guard Self.focusedItem() == nil else { return }
             if TVTopBarAlongBarHold.holdsBack("sportsRescue") {
@@ -548,8 +579,11 @@ struct SportsScreen: View {
     }
 
     /// The field alone can name a key whose claim was dropped.
-    private func hasLanded(on key: SportsFocusKey) -> Bool {
-        focus == key && Self.focusedItem() != nil && !TVTopBarAlongBarHold.isFocusInBar
+    private func place(seenFrom key: SportsFocusKey?) -> SportsFocusReturn.Place {
+        guard Self.focusedItem() != nil else { return .nothing }
+        if TVTopBarAlongBarHold.isFocusInBar { return .bar }
+        guard let focus else { return .outside }
+        return focus == key ? .wanted : .page(focus)
     }
 
     private static func focusedItem() -> UIFocusItem? {
@@ -563,6 +597,13 @@ struct SportsScreen: View {
             .flatMap(\.windows)
             .first(where: \.isKeyWindow)
     }
+}
+
+/// What only the viewer does, counted beside the keys of `LiveTVGlassEntryKeys`. A class, so that counting draws nothing anew.
+private final class SportsViewerMoves {
+    var oks = 0
+    /// Moves of the highlight that had a direction.
+    var directions = 0
 }
 
 /// The line under the header or title. It keeps its height when empty, so that the page does not jump.

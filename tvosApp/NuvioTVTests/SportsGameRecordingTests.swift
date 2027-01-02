@@ -458,7 +458,9 @@ final class SportsGameRecordingTests: XCTestCase {
             await waitUntil("closed") { stage.model.window == nil }
             XCTAssertEqual(stage.recorder.prompts, [question], "once")
             XCTAssertEqual(
-                stage.model.recordingNotice, SportsRecordingNotice(channel: option.channel, startEpochMs: 1, endEpochMs: 2)
+                stage.model.recordingNotice, SportsRecordingNotice(
+                    game: recording.game, channel: option.channel, startEpochMs: 1, endEpochMs: 2
+                )
             )
             stage.model.setShown(false)
         }

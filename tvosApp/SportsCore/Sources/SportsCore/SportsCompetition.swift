@@ -22,9 +22,11 @@ struct SportsCompetition {
         isAmericanSoccer = isSoccer && slug.hasPrefix("usa.")
     }
 
-    /// Whether a text belongs to another competition: another sport, the other gender, or college against professional.
-    func isRuledOut(by title: SportsTitle) -> Bool {
-        isOtherLevel(title) || isOtherSport(title) || isOtherGender(title)
+    /// Whether texts belong to another competition: another sport, the other gender, or college against professional. Several
+    /// are the fields of one programme and count as one text.
+    /// - Parameter isChannelName: every sport is on "NBA TV" and "NHL Network", so their names are no tag.
+    func isRuledOut(by titles: [SportsTitle], isChannelName: Bool = false) -> Bool {
+        titles.contains(where: isOtherLevel) || isOtherSport(titles, isChannelName: isChannelName) || isOtherGender(titles)
     }
 
     /// Whether a text carries the tag of this league, where teams are called by their place alone. Elsewhere a tag
@@ -43,18 +45,27 @@ struct SportsCompetition {
         "softball": ["softball"], "lacrosse": ["lacrosse"], "tennis": ["tennis"], "wrestling": ["wrestling"],
     ]
 
-    /// Whether the text has sport words and none fits.
-    private func isOtherSport(_ title: SportsTitle) -> Bool {
-        let named = title.words.compactMap { Self.sportWords[$0] }
+    /// Whether the texts have sport words and none fits.
+    private func isOtherSport(_ titles: [SportsTitle], isChannelName: Bool) -> Bool {
+        let named = titles.flatMap { title in
+            title.words.indices.compactMap { index -> Set<String>? in
+                guard let sports = Self.sportWords[title.words[index]] else { return nil }
+                return isChannelName && Self.isLeagueNetwork(at: index, in: title) ? nil : sports
+            }
+        }
         return !named.isEmpty && !named.contains { $0.contains(sport) }
     }
 
-    /// Whether the text is marked for the other gender only: "(W)", "Women's", "WNBA", "(M)", "Men's".
-    private func isOtherGender(_ title: SportsTitle) -> Bool {
-        let hasBracket = title.text.contains("(")
-        let women = title.words.contains { ["women", "womens", "wnba", "nwsl"].contains($0) }
-            || (hasBracket && title.text.contains(Self.womensMark))
-        let men = title.words.contains { ["men", "mens"].contains($0) } || (hasBracket && title.text.contains(Self.mensMark))
+    /// Whether the texts are marked for the other gender only: "(W)", "Women's", "WNBA", "(M)", "Men's".
+    private func isOtherGender(_ titles: [SportsTitle]) -> Bool {
+        let women = titles.contains { title in
+            title.words.contains { ["women", "womens", "wnba", "nwsl"].contains($0) }
+                || (title.text.contains("(") && title.text.contains(Self.womensMark))
+        }
+        let men = titles.contains { title in
+            title.words.contains { ["men", "mens"].contains($0) }
+                || (title.text.contains("(") && title.text.contains(Self.mensMark))
+        }
         return women != men && women != isWomens
     }
 
@@ -72,8 +83,12 @@ struct SportsCompetition {
     /// College games run on "NFL Network" and "NBA TV" too, so a network's name is no tag.
     private static func hasProfessionalTag(_ title: SportsTitle) -> Bool {
         title.words.indices.contains { index in
-            professionalTags.contains(title.words[index]) && !leagueNetworks.contains { title.stands($0, at: index) }
+            professionalTags.contains(title.words[index]) && !isLeagueNetwork(at: index, in: title)
         }
+    }
+
+    private static func isLeagueNetwork(at index: Int, in title: SportsTitle) -> Bool {
+        leagueNetworks.contains { title.stands($0, at: index) }
     }
 
     private static let professionalTags: Set<Substring> = ["nfl", "nba", "wnba", "nhl", "mlb", "mls"]
@@ -81,6 +96,8 @@ struct SportsCompetition {
         "nfl network", "nfl net", "nfl redzone", "nfl red zone", "nba tv", "nhl network", "nhl net", "mlb network", "mlb net",
     ].map(\.sportsWords)
 
+    /// Behind a place, alone in brackets: "Houston (M)".
+    static let genderWords: Set<Substring> = ["m", "w", "men", "mens", "women", "womens"]
     private static let womensMark = #/\(\s*W\s*\)/#.ignoresCase()
     private static let mensMark = #/\(\s*M\s*\)/#.ignoresCase()
 }

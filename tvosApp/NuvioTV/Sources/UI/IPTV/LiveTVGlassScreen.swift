@@ -631,6 +631,7 @@ struct LiveTVGlassScreen: View {
     /// selects the channel's tile or adds one; otherwise the resolved stream is staged and Multiview opens with it.
     /// The guide preview stops before a tile opens (Android LiveTvChannelMenu.kt:88-90); the tile's own open waits
     /// the settle clock (the controller's scheduleOpen).
+    /// 2.6.1 T5: before anything stops, the provider is asked for a free connection, beside the address.
     /// `mayOpen`: a test link's last word before anything opens (2.4 T103); a viewer's own choice always may.
     private func addToMultiview(_ channel: IPTVBaseChannel, mayOpen: @escaping @MainActor () -> Bool = { true }) {
         if let session = LiveTVGlassMultiviewController.current, let tileID = session.existingTileID(for: channel) {
@@ -646,14 +647,36 @@ struct LiveTVGlassScreen: View {
         let name = model.displayName(channel)
         // The tiles and the picker resolve through the guide's model.
         configureLivePlaybackBridge(currentChannelID: channel.id)
+        let sourceID = channel.sourceID
+        let profileID = self.profileID
         playTask?.cancel()
         playTask = Task { @MainActor in
+            async let count = LiveTVGlassFreeConnection.count(sourceID: sourceID, profileID: profileID)
             let stream = await IPTVLivePlaybackBridge.shared.resolve(channel: channel, backupIndex: 0, addonAttempt: 0)
             guard !Task.isCancelled else { return }
             guard let stream else {
                 closeChannelMenu()
                 messageText = L10n.format("multiview_could_not_open", fallback: "Could not open %1$s", name)
                 return
+            }
+            // A full Multiview opens nothing, so it is not asked: it says so itself below.
+            let tileCount = LiveTVGlassMultiviewController.current?.state.tileIDs.count ?? 0
+            if tileCount < LiveTVGlassMultiviewLayout.maxTiles {
+                let first = await count
+                let hasFreeConnection = await LiveTVGlassFreeConnection.mayOpenOneMore(
+                    sourceID: sourceID, profileID: profileID, first: first,
+                    own: {
+                        var own = LiveTVGlassMultiviewController.current?.ownStreams(sourceID: sourceID) ?? .init()
+                        if preview.connectedSourceID == sourceID { own.ending += 1 }
+                        return own
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                guard hasFreeConnection else {
+                    closeChannelMenu()
+                    messageText = LiveTVGlassFreeConnection.refusal(providerName: channel.sourceName)
+                    return
+                }
             }
             guard mayOpen() else { return } // no await from here to the opening
             if let session = LiveTVGlassMultiviewController.current {

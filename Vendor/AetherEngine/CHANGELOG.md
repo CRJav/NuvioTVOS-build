@@ -23,6 +23,11 @@ the public-API contract.
 
 ### Nuvio Host Patches
 
+- **A host can take a 404 on open as final (Nuvio host patch).** An on-demand open asks up to three times: with a
+  range, the same again (AE#693), then without one (#378). With `SourceOpenPolicy.notFoundIsFinal` a 404 to the first
+  request fails the open with `AVIOReaderError.httpStatus(404)`. For an address that names one thing only, such as a
+  programme in a provider's archive. Default false, which leaves every open as before; other statuses and live opens
+  are not touched. `Issue693TransientRefusalTests`.
 - **A live session can step over a stretch its source lost (Nuvio host patch).** Seen in the field: a source
   skips 6 to 8 s of pictures and sound and goes on with the later timestamps. The pieces after it are there,
   and the picture stood for as long as the stretch would have lasted. With `skipsLiveSourceGaps` on (off by

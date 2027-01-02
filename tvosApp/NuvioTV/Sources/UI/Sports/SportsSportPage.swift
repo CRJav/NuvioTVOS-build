@@ -11,6 +11,10 @@ struct SportsSportPage: View {
     let highlighted: SportsFocusKey?
     /// Whether the highlight is claimed for a key, or given back to it.
     let isHeld: (SportsFocusKey) -> Bool
+    /// The sidebar shell, where Up needs `SportsRowEntrance`; the top bar shell finds the rows by itself.
+    let sidebarShell: Bool
+    /// Moves the highlight.
+    let onClaim: (SportsFocusKey) -> Void
     let onPressGame: (SportsGame) -> Void
     /// With the key of its pill.
     let onPressLeague: (String) -> Void
@@ -29,8 +33,14 @@ struct SportsSportPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: T.spacingSM) {
             sportsRow
-            titleLine
-            SportsStatusText(model: model)
+            VStack(alignment: .leading, spacing: T.spacingSM) {
+                titleLine
+                SportsStatusText(model: model)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                SportsRowEntrance(isOpen: isEntranceOpen(to: .sports)) { onClaim(.sport(posterKey)) }
+            }
             if isSoccer { leaguesRow }
             if !isFight { SportsTabsAndFilters(model: model, isSoccer: isSoccer, focus: focus) }
             content
@@ -39,6 +49,10 @@ struct SportsSportPage: View {
     }
 
     // MARK: - Rows of pills
+
+    private func isEntranceOpen(to row: SportsEntryRow) -> Bool {
+        sidebarShell && highlighted?.entryRowAbove(isSoccer: isSoccer) == row
+    }
 
     private var sportsRow: some View {
         SportsPillRow(
@@ -76,6 +90,8 @@ struct SportsSportPage: View {
                     lastFocused: choice.highlightedSoccerLeague, selected: choice.soccerLeague, visibleKeys: visible
                 )
             },
+            isEntranceOpen: isEntranceOpen(to: .leagues),
+            onEntrance: onClaim,
             onPress: { onPressLeague($0.id) }
         )
     }
@@ -180,7 +196,7 @@ struct SportsSportPage: View {
                 game: game, visibility: model.data.visibility, isFinding: model.opener.findingGameID == game.id, form: form
             )
         }
-        .buttonStyle(SportsGameCardStyle())
+        .buttonStyle(SportsGameCardStyle(edge: SportsCardLook.edge))
         .focused(focus, equals: .item(game.id))
     }
 

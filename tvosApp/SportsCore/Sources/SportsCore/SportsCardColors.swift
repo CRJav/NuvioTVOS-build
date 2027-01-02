@@ -28,8 +28,7 @@ public struct SportsColor: Hashable, Sendable {
 
     /// The brightness the eye sees, 0 (black) to 1 (white), as WCAG defines it.
     public var luminance: Double {
-        let linear = linear
-        return 0.2126 * linear.red + 0.7152 * linear.green + 0.0722 * linear.blue
+        0.2126 * Self.decoded(red) + 0.7152 * Self.decoded(green) + 0.0722 * Self.decoded(blue)
     }
 
     /// The contrast of white text on this colour, 1 to 21. WCAG asks for 4.5.
@@ -47,36 +46,67 @@ public struct SportsColor: Hashable, Sendable {
     }
 }
 
-/// The two colours of a game card. Each side's colour fades into `fadeEnd`, and white text is readable on all of it.
+/// The two colours of a game card. Each glows from its upper corner over the dark base, and white text is readable on all of it.
 public struct SportsCardColors: Hashable, Sendable {
-    /// The side named first (away), or the league's colour when the game has no sides.
+    /// The side named first (away), on the left.
     public let first: SportsColor
     public let second: SportsColor
 
-    /// The near-black both colours fade into.
+    /// The base under both colours, top to bottom.
+    public static let baseTop = SportsColor(value: 0x191A21)
+    public static let baseBottom = SportsColor(value: 0x0C0D12)
+
+    /// The near-black the colour of a fight card fades into.
     public static let fadeEnd = SportsColor(value: 0x0B0D12)
 
+    /// A game without two sides (a race) has the fixed colours of its poster.
     public init(game: SportsGame) {
         let sides = game.competitors
-        self.init(first: sides.first, second: sides.count > 1 ? sides[1] : nil, leagueKey: game.leagueKey)
+        if sides.count != 2, let poster = SportsPoster.poster(forLeagueKey: game.leagueKey),
+           let fixed = Self.fixed(posterKey: poster.key) {
+            self = fixed
+        } else {
+            self.init(first: sides.first, second: sides.count > 1 ? sides[1] : nil, leagueKey: game.leagueKey)
+        }
     }
 
     /// A side shows its main colour, else its second one, else the colour of its sport. When both sides look
     /// alike, the second side takes its other colour, unless that one looks like the first side too.
     public init(first: SportsCompetitor?, second: SportsCompetitor?, leagueKey: String) {
         let fallback = Self.fallback(leagueKey: leagueKey)
-        let firstColor = (Self.colors(of: first).first ?? fallback).tonedForCard
-        let options = Self.colors(of: second).map(\.tonedForCard)
-        let main = options.first ?? fallback.tonedForCard
+        let firstColor = (Self.colors(of: first).first ?? fallback).washed
+        let options = Self.colors(of: second).map(\.washed)
+        let main = options.first ?? fallback.washed
         self.first = firstColor
         self.second = ([main] + options.dropFirst()).first { !$0.looksLike(firstColor) } ?? main
     }
+
+    private init(fixed first: UInt32, _ second: UInt32) {
+        self.first = SportsColor(value: first).washed
+        self.second = SportsColor(value: second).washed
+    }
+
+    /// The colours of a poster that shows no two sides; nil for an unknown key.
+    public static func fixed(posterKey: String) -> SportsCardColors? { fixedByPosterKey[posterKey] }
+
+    private static let fixedByPosterKey: [String: SportsCardColors] = [
+        "futbol": SportsCardColors(fixed: 0x1F7A45, 0x0B5D8A),
+        "nfl": SportsCardColors(fixed: 0x1E4FA3, 0xB80F30),
+        "cfb": SportsCardColors(fixed: 0xB4531A, 0x2B5A9B),
+        "nba": SportsCardColors(fixed: 0x1D54B0, 0xC8102E),
+        "mlb": SportsCardColors(fixed: 0x0B3F8F, 0xB80F30),
+        "nhl": SportsCardColors(fixed: 0x0F766E, 0x52525B),
+        "f1": SportsCardColors(fixed: 0xC50D08, 0x4B4F57),
+        "boxing": SportsCardColors(fixed: 0xA3161C, 0x9A6A10),
+        "mma": SportsCardColors(fixed: 0x6D28B0, 0xB3131B),
+        "wwe": SportsCardColors(fixed: 0xB3131B, 0x52525B),
+    ]
 
     private static func colors(of side: SportsCompetitor?) -> [SportsColor] {
         [side?.color, side?.alternateColor].compactMap { SportsColor(hex: $0) }
     }
 
-    /// For a team without colours, and for races and fights.
+    /// For a team without colours.
     private static func fallback(leagueKey: String) -> SportsColor {
         switch leagueKey.prefix(while: { $0 != "/" }) {
         case "football": SportsColor(value: 0x3F6B3A)
@@ -92,53 +122,66 @@ public struct SportsCardColors: Hashable, Sendable {
 }
 
 extension SportsColor {
-    /// Darker than this can't be told from the near-black end of the card.
-    static let darkestOnCard = 0.045
     /// White text has a contrast of 4.56 on this. A mix of two colours is never brighter than the brighter
-    /// one, so the limit holds for the whole fade too.
+    /// one, so the limit holds everywhere on the card.
     static let brightestOnCard = 0.18
-    /// Oklab distance under which two colours look alike side by side.
-    static let alikeDistance = 0.09
+    /// Distance under which two colours look alike side by side.
+    static let alikeDistance = 0.4
+    /// What black becomes, and a white or light grey.
+    private static let black = SportsColor(value: 0x52525B)
+    private static let grey = SportsColor(value: 0x757B83)
 
-    /// Near-black lifted and light colours toned down, both keeping their hue.
-    var tonedForCard: SportsColor {
-        // Almost black has no hue worth keeping: lifted, a trace of red would turn into plain red.
-        let base = max(red, green, blue) < 0.1 ? SportsColor(value: 0x1C1D20) : self
-        let wanted = min(max(base.luminance, Self.darkestOnCard), Self.brightestOnCard)
-        return base.luminance == wanted ? base : base.scaled(by: wanted / base.luminance)
+    /// The colour as a card shows it: a dark one lifted, a glaring one calmed, a bright one darkened, all keeping their hue.
+    var washed: SportsColor {
+        var color = self
+        if luminance < 0.05 {
+            // Almost black has no hue worth keeping.
+            if highest < 0.12 || saturation < 0.25 { return Self.black.capped }
+            let factor = max(1, 0.62 / highest)
+            color = color.mapped { min(1, $0 * factor) }
+        }
+        color = color.calmed
+        return (color.luminance > Self.brightestOnCard && color.saturation < 0.25 ? Self.grey : color).capped
     }
 
     func looksLike(_ other: SportsColor) -> Bool {
-        let (a, b) = (oklab, other.oklab)
-        return ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)).squareRoot() < Self.alikeDistance
+        let (r, g, b) = (red - other.red, green - other.green, blue - other.blue)
+        let meanRed = (red + other.red) / 2
+        return ((2 + meanRed) * r * r + 4 * g * g + (3 - meanRed) * b * b).squareRoot() < Self.alikeDistance
     }
 
-    private func scaled(by factor: Double) -> SportsColor {
-        func encoded(_ part: Double) -> Double {
-            let part = min(part * factor, 1)
-            return part <= 0.0031308 ? part * 12.92 : 1.055 * pow(part, 1 / 2.4) - 0.055
-        }
-        let linear = linear
-        return SportsColor(red: encoded(linear.red), green: encoded(linear.green), blue: encoded(linear.blue))
+    private var highest: Double { max(red, green, blue) }
+
+    private var saturation: Double {
+        highest > 0 ? (highest - min(red, green, blue)) / highest : 0
     }
 
-    private var linear: (red: Double, green: Double, blue: Double) {
-        func decoded(_ part: Double) -> Double {
-            part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
-        }
-        return (decoded(red), decoded(green), decoded(blue))
+    /// Less bright and less saturated, a pure blue the most.
+    private var calmed: SportsColor {
+        let highest = highest, saturation = saturation
+        guard highest > 0 else { return self }
+        let blueness = min(1, max(0, ((blue - max(red, green)) / highest - 0.5) / 0.5))
+        let bright = min(highest, 0.86 - 0.2 * blueness)
+        let keep = saturation > 0 ? min(1, (0.95 - 0.15 * blueness) / saturation) : 1
+        return mapped { min(1, max(0, bright * (1 - (highest - $0) / highest * keep))) }
     }
 
-    /// Oklab, where equal distances look about equally different.
-    private var oklab: (Double, Double, Double) {
-        let (r, g, b) = linear
-        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-        return (
-            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
-        )
+    /// At most as bright as `brightestOnCard`.
+    private var capped: SportsColor {
+        let luminance = luminance
+        guard luminance > Self.brightestOnCard else { return self }
+        return mapped { Self.encoded(Self.decoded($0) * Self.brightestOnCard / luminance) }
+    }
+
+    private func mapped(_ change: (Double) -> Double) -> SportsColor {
+        SportsColor(red: change(red), green: change(green), blue: change(blue))
+    }
+
+    private static func encoded(_ part: Double) -> Double {
+        part <= 0.0031308 ? part * 12.92 : 1.055 * pow(part, 1 / 2.4) - 0.055
+    }
+
+    private static func decoded(_ part: Double) -> Double {
+        part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
     }
 }

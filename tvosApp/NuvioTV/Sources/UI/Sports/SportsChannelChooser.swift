@@ -4,10 +4,12 @@ import SwiftUI
 /// The window with the channels of a game: to play one, or to record the game.
 struct SportsChannelChooser: View {
     let chooser: SportsChooser
+    /// Read here, so that the names change with the setting of the scores.
+    let data: SportsData
     /// A Live TV provider is on.
     let hasLiveTV: Bool
     /// The channel's name as the player shows it.
-    let name: (IPTVBaseChannel) -> String
+    let displayedName: (IPTVBaseChannel) -> String
     /// Asked once by every press of "Record this game". False: it does not count.
     let allowsPress: () -> Bool
     let onChoose: (SportsChannelOption) -> Void
@@ -26,6 +28,11 @@ struct SportsChannelChooser: View {
 
     private var options: [SportsChannelOption] { chooser.options }
     private var recording: SportsGameRecording { chooser.recording }
+
+    /// Read before the rows are made, which a list does later.
+    private var names: SportsChannelNames {
+        SportsChannelNames(game: chooser.game, visibility: data.visibility, displayed: displayedName)
+    }
 
     /// A provider that goes away does not take what was begun with it.
     private var showsRecording: Bool { recording.step != .idle || recording.isOffered }
@@ -79,10 +86,11 @@ struct SportsChannelChooser: View {
     private func question(
         _ prompt: LiveTVGlassRecordingCenter.DuplicatePrompt, _ channel: IPTVBaseChannel
     ) -> some View {
-        SportsWindowBackdrop(onBack: { recording.cancelQuestion() }) {
+        let names = names
+        return SportsWindowBackdrop(onBack: { recording.cancelQuestion() }) {
             LiveTVGlassDuplicateRecordingDialog(
-                prompt: prompt,
-                channelName: name(channel),
+                prompt: names.question(prompt),
+                channelName: names.name(of: channel),
                 onRecordAnyway: { if allowsPress() { recording.recordAnyway() } },
                 onCancel: { if allowsPress() { recording.cancelQuestion() } },
                 onExtend: { if allowsPress() { recording.addHour() } }
@@ -157,11 +165,12 @@ struct SportsChannelChooser: View {
     }
 
     private var candidateRows: some View {
-        ScrollView {
+        let names = names
+        return ScrollView {
             LazyVStack(spacing: T.spacingXS) {
                 ForEach(candidates) { option in
                     Button { if allowsPress() { recording.choose(option) } } label: {
-                        label(of: option, detail: option.providerName)
+                        label(of: option, names: names, detail: option.providerName)
                     }
                     .buttonStyle(LiveTVGlassPickerRowStyle(selected: false))
                     .focused($focus, equals: .candidate(option.id))
@@ -190,12 +199,13 @@ struct SportsChannelChooser: View {
     }
 
     private var rows: some View {
-        ScrollView {
+        let names = names
+        return ScrollView {
             LazyVStack(spacing: T.spacingXS) {
                 ForEach(options) { option in
                     Button { onChoose(option) } label: {
                         label(
-                            of: option,
+                            of: option, names: names,
                             detail: SportsWords.text(for: SportsChannelReason(option.match), provider: option.providerName)
                         )
                     }
@@ -206,11 +216,11 @@ struct SportsChannelChooser: View {
         }
     }
 
-    private func label(of option: SportsChannelOption, detail: String) -> some View {
+    private func label(of option: SportsChannelOption, names: SportsChannelNames, detail: String) -> some View {
         HStack(spacing: T.spacingMD) {
-            logo(of: option.channel)
+            logo(of: option.channel, names: names)
             VStack(alignment: .leading, spacing: T.spacingXXS) {
-                Text(name(option.channel))
+                Text(names.name(of: option.channel))
                     .font(T.titleSmall)
                     .lineLimit(1)
                 Text(detail)
@@ -224,19 +234,19 @@ struct SportsChannelChooser: View {
         .padding(.vertical, T.spacingSM)
     }
 
-    private func logo(of channel: IPTVBaseChannel) -> some View {
+    private func logo(of channel: IPTVBaseChannel, names: SportsChannelNames) -> some View {
         Group {
             if let url = channel.logoURL {
-                IPTVChannelLogoImage(url: url, maxPixelSize: Self.logoSize * 2) { initials(of: channel) }
+                IPTVChannelLogoImage(url: url, maxPixelSize: Self.logoSize * 2) { initials(names.initials(of: channel)) }
             } else {
-                initials(of: channel)
+                initials(names.initials(of: channel))
             }
         }
         .frame(width: Self.logoSize, height: Self.logoSize)
     }
 
-    private func initials(of channel: IPTVBaseChannel) -> some View {
-        Text(channel.logoText)
+    private func initials(_ text: String) -> some View {
+        Text(text)
             .font(T.labelSmall)
             .foregroundColor(T.mutedContent)
             .lineLimit(1)

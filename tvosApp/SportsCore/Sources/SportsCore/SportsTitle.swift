@@ -5,6 +5,8 @@ struct SportsTitle {
     /// As many Unicode scalars of a text as are read. A listing of several games is longer than a subtitle, which has 200 at
     /// most; a broken guide can hold any length. Not counted in characters, as one of them can be endless.
     static let maxLength = 500
+    /// As many letters in a row are read as one word of initials; a broken title can hold hundreds.
+    static let maxInitials = 8
 
     /// The text, shortened to what is read.
     let text: String
@@ -44,14 +46,9 @@ struct SportsTitle {
     /// The word that ends at `index`, and where it begins. Initials are one word: "N.Y.", "N. Y.", "9:30P.M.". A time before
     /// them is none of them: "1 p.m. N.Y. Giants".
     func wholeWord(endingAt index: Int) -> (word: Substring, start: Int) {
-        // "Rangers v. N.Y. Giants": a letter between two teams is no initial.
-        func isInitial(_ index: Int) -> Bool {
-            words[index].count == 1 && !words[index].allSatisfy(\.isASCIIDigit)
-                && !(["v", "x"].contains(words[index]) && !gaps[index].contains(.dot))
-        }
         guard isInitial(index) else { return (words[index], index) }
         var start = index
-        while start > 0, !hasBreakBeyondDot(before: start), isInitial(start - 1), !endsTime(at: start - 1) { start -= 1 }
+        while index - start + 1 < Self.maxInitials, continuesInitials(at: start) { start -= 1 }
         if words[start] == "m", start > 0, gaps[start] == .dot, words[start - 1].first?.isASCIIDigit == true,
            ["a", "p"].contains(words[start - 1].drop(while: \.isASCIIDigit)) { start -= 1 }
         return (start == index ? words[index] : Substring(words[start...index].joined()), start)
@@ -61,12 +58,39 @@ struct SportsTitle {
     func wholeWord(startingAt index: Int) -> (word: Substring, end: Int) {
         var found = (word: words[index], end: index)
         var end = index + 1
-        while end < words.count, words[end].count == 1, !hasBreakBeyondDot(before: end) {
+        // One more than the initials, for the number of a time.
+        while end < words.count, end - index <= Self.maxInitials, words[end].count == 1, !hasBreakBeyondDot(before: end) {
             let whole = wholeWord(endingAt: end)
             if whole.start == index { found = (whole.word, end) }
             end += 1
         }
         return found
+    }
+
+    /// Whether the letter at `index` can be one of several initials. One between two teams is none: "Rangers v. N.Y. Giants".
+    private func isInitial(_ index: Int) -> Bool {
+        words[index].count == 1 && !words[index].allSatisfy(\.isASCIIDigit)
+            && !(["v", "x"].contains(words[index]) && !gaps[index].contains(.dot))
+    }
+
+    /// Whether the initial at `index` belongs to one before it.
+    private func continuesInitials(at index: Int) -> Bool {
+        index > 0 && !hasBreakBeyondDot(before: index) && isInitial(index - 1) && !endsTime(at: index - 1)
+    }
+
+    /// Whether more initials stand in a row than are read as one word. Such a text is broken and can't be sure of anything.
+    var hasLongInitials: Bool {
+        var length = 0
+        for index in words.indices {
+            length = !isInitial(index) ? 0 : continuesInitials(at: index) ? length + 1 : 1
+            if length > Self.maxInitials { return true }
+        }
+        return false
+    }
+
+    /// Whether the "No." of a number stands at `index`: "No. 23".
+    func isNumberMark(at index: Int) -> Bool {
+        words[index] == "no" && index + 1 < words.count && isNumber(at: index + 1) && !hasBreakBeyondDot(before: index + 1)
     }
 
     /// Whether the word at `index` is a number or begins with one: "7", "25th", "1PM", "1080i".
@@ -108,16 +132,29 @@ extension SportsTitle {
     /// Whether the text names one pairing: a league with a number ("NCAAB 016:"), or "@", "vs", "v", "at" as a word.
     /// "NHL Network" and "ESPN+" do not.
     var hasMatchupShape: Bool {
+        hasSeparatorWord || hasLeagueNumber
+    }
+
+    /// Whether "@", "vs", "v" or "at" stands in the text as a word.
+    var hasSeparatorWord: Bool {
         text.split(whereSeparator: \.isWhitespace).contains { Self.separators.contains($0.lowercased()) }
-            || (text.contains(":") && text.contains(Self.leagueNumber))
+    }
+
+    /// Whether the text begins with a league and a number: "NCAAB 016:".
+    var hasLeagueNumber: Bool {
+        text.contains(":") && text.contains(Self.leagueNumber)
+    }
+
+    /// Whether a date with a time stands in the text: "11.21 12:00PM".
+    var hasDateAndTime: Bool {
+        text.contains(":") && text.contains(".") && text.contains(Self.dateAndTime)
     }
 
     /// Whether a channel is a provider's listing for one event: a numbered name ("ESPN UNLTD 003: ..."), a date with a
     /// time ("11.21 12:00PM"), or a pairing. It names its own programme, so its network says nothing about a game.
     var isEventListing: Bool {
-        // The other two shapes hold a colon.
-        (text.contains(":") && (text.contains(Self.numberedName) || (text.contains(".") && text.contains(Self.dateAndTime))))
-            || hasMatchupShape
+        // All of these but a pairing hold a colon.
+        (text.contains(":") && text.contains(Self.numberedName)) || hasDateAndTime || hasMatchupShape
     }
 
     /// Whether this is one of the "ESPN UNLTD nnn:" channels.

@@ -3167,7 +3167,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
     private var isRemoteStream = false
     private var isLocalPlaybackCache = false
     private var activePlaybackRequest: PlaybackLoadRequest?
-    private var didRecoverWithSequentialOrigin = false
+    private(set) var didRecoverWithSequentialOrigin = false // 2.6.1 T4.1: read by a play from start's position line
     private var pictureAreaTask: Task<Void, Never>?
     private var pictureAreaExtractor: FrameExtractor?
     private var pictureAreaScanner: PictureAreaScanner?
@@ -5575,10 +5575,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
                let activeRequest = activePlaybackRequest {
                 didRecoverWithSequentialOrigin = true
                 screensaverDebugLog("[ScreensaverDebug][AetherController] Origin answers byte ranges with fabricated data; recovering with sequentialOrigin: true")
-                let resumePos = (lastKnownPositionMs > 0 ? Double(lastKnownPositionMs) / 1000.0 : nil) ?? activeRequest.resumePositionSeconds
-                var recoveryRequest = activeRequest
-                recoveryRequest.resumePositionSeconds = resumePos
-                recoveryRequest.forceSequentialOrigin = true
+                // 2.6.1 T18: the length goes along in the request; `load` zeroes the controller's own.
+                let recoveryRequest = activeRequest.reopenedFromByteZero(
+                    positionMs: lastKnownPositionMs,
+                    lengthMs: durationMs > 0 ? durationMs : lastKnownDurationMs
+                )
                 load(recoveryRequest, generation: loadGeneration, forceSequentialOrigin: true)
                 break
             }
@@ -6632,9 +6633,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
                 isUsenetStream: isUsenetStream,
                 isTorrentStream: isTorrentStream
             ),
-            declaredDurationSeconds: (forceSequentialOrigin || request.forceSequentialOrigin)
-                ? (durationMs > 0 ? Double(durationMs) / 1000.0 : (lastKnownDurationMs > 0 ? Double(lastKnownDurationMs) / 1000.0 : nil))
-                : nil,
+            declaredDurationSeconds: effectiveSequentialOrigin ? request.knownDurationSeconds : nil,
             probesize: probeBudgetBytes,
             maxAnalyzeDuration: maxAnalyzeDurationMicroseconds,
             skipsContainerAttachments: skipsContainerAttachments,
@@ -6696,6 +6695,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         // 2.4 T59: only a glass recording sets it; the engine is inert while it is false.
         builtOptions.openEndedDurationFollowsMedia = request.opensGrowingRecording
         builtOptions.rejoinsLiveEdgeAfterStall = false // 2.4.1 T3: the release's default is true; our own catch-up rules decide
+        // 2.6.1 T4.1: a play from start the provider does not have is asked for once per open.
+        if IPTVFilmStart.shared.kind(of: request.videoURL.absoluteString) == .game,
+           SportsPlayFromStartTrace.shared.isPlayFromStart(request.videoURL.absoluteString) {
+            builtOptions.sourceOpenPolicy = SourceOpenPolicy(notFoundIsFinal: true)
+        }
         let options = builtOptions
 
         let start = request.resumePositionSeconds

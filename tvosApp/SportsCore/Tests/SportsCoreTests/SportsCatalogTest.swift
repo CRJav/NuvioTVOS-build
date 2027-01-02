@@ -25,6 +25,21 @@ final class SportsCatalogTest: XCTestCase {
         XCTAssertNil(SportsLeague.soccerLeagueKey(forESPNID: "3915"))
     }
 
+    func testEverySoccerLeagueHasALogoOfItsOwn() {
+        let numbers = SportsLeague.soccerLogoNumbers
+        // A league without one would be named here; it shows the ball.
+        let without: Set<String> = []
+        XCTAssertEqual(Set(numbers.keys).union(without), Set(SportsLeague.soccerESPNIDs.keys))
+        XCTAssertTrue(without.isDisjoint(with: numbers.keys))
+        XCTAssertEqual(Set(numbers.values).count, numbers.count)
+        XCTAssertEqual(
+            SportsLeague.soccerLogoURL(forKey: "soccer/ita.1")?.absoluteString,
+            "https://a.espncdn.com/i/leaguelogos/soccer/500/12.png"
+        )
+        XCTAssertNil(SportsLeague.soccerLogoURL(forKey: "soccer/xyz.1"), "the ball")
+        XCTAssertNil(SportsLeague.soccerLogoURL(forKey: "football/nfl"))
+    }
+
     func testStarredSoccerLeaguesFirst() {
         let keys = SportsLeague.soccerLeagues(starred: ["soccer/esp.1", "soccer/usa.1"]).map(\.key)
         XCTAssertEqual(Array(keys.prefix(4)), ["soccer/usa.1", "soccer/esp.1", "soccer/mex.1", "soccer/eng.1"])

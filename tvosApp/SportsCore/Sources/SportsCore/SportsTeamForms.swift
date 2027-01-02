@@ -40,11 +40,13 @@ struct SportsTeamForms {
         var isExplicit = false
         /// Whether the nickname stands beside a word that is, or may be, another team's.
         var isForeign = false
+        /// Whether a word nobody knows follows the nickname: "Giants SF", but also "Giants take on".
+        var hasUnknownFollower = false
     }
 
     private var forms: [(words: [Substring], kind: Kind)] = []
     /// What follows the place in the full name; empty when the name does not begin with it.
-    private var nickname: [Substring] = []
+    private(set) var nickname: [Substring] = []
     private(set) var ownWords: Set<Substring> = []
     /// What stands before the nickname in the full name, without spaces ("newyork"), other names of that city and the
     /// team's abbreviation.
@@ -54,7 +56,7 @@ struct SportsTeamForms {
     private(set) var placeNames: [[Substring]] = []
     /// What short forms of the team add to those of the city: "VGK", "CHW" and "CWS".
     private var nicknameInitials: [String] = []
-    private let isCollege: Bool
+    let isCollege: Bool
     /// What the other teams of the game are called, without their places, and all words of their names.
     private(set) var rivalNames: [[Substring]] = []
     private(set) var rivalWords: Set<Substring> = []
@@ -153,6 +155,12 @@ struct SportsTeamForms {
 // MARK: - Finding the team
 
 extension SportsTeamForms {
+    /// Where the text holds the place without the nickname behind it.
+    func places(in title: SportsTitle) -> [Range<Int>] {
+        forms.filter { $0.kind == .place || $0.kind == .shortPlace }.flatMap { title.places(of: $0.words) }
+            .filter { !title.stands(nickname, at: $0.upperBound) }
+    }
+
     func hits(in title: SportsTitle) -> [Hit] {
         let found = forms.flatMap { form in
             title.places(of: form.words).filter { !isWildCard(form.words, endingAt: $0.upperBound, in: title) }.map { (range: $0, kind: form.kind) }
@@ -181,9 +189,9 @@ extension SportsTeamForms {
             if title.stands(nickname, at: range.upperBound), !isWildCard(nickname, endingAt: range.upperBound + nickname.count, in: title) {
                 return Hit(range: range, strength: .names, isExplicit: true)
             }
-            return placeStrength(at: range, in: title).map { Hit(range: range, strength: $0) }
+            return placeStrength(at: range, in: title).map { Hit(range: range, strength: $0.strength, isForeign: $0.isForeign) }
         case .shortPlace:
-            return placeStrength(at: range, in: title).map { _ in Hit(range: range, strength: .unclear) }
+            return placeStrength(at: range, in: title).map { Hit(range: range, strength: .unclear, isForeign: $0.isForeign) }
         }
     }
 
@@ -195,6 +203,8 @@ extension SportsTeamForms {
     /// Whether a word is a short form of the team's city, also with the first letters of the nickname: "NY", "STL", "Minn",
     /// "Philly", "NYJ", "VGK".
     func isShortCity(_ word: Substring) -> Bool {
+        // "Toledo (H) Rockets", "Class A Falcons".
+        if word.count == 1 { return false }
         if cityNames.contains(word) { return true }
         if word.count >= 4 { return city.hasPrefix(word) }
         // "Ball St. Seahawks": the letters of "st" stand in "seattle" too.
@@ -202,6 +212,13 @@ extension SportsTeamForms {
         return isMadeOfCity(word) || (word.count == 3 && nicknameInitials.contains {
             word.count > $0.count && word.hasSuffix($0) && isMadeOfCity(word.dropLast($0.count))
         })
+    }
+
+    /// Whether a letter stands for the first word of the place and the others follow it: "N. Orleans", "G. Bay".
+    func isInitialOfPlace(at index: Int, in title: SportsTitle) -> Bool {
+        let letter = title.words[index]
+        guard letter.count == 1, index + 1 < title.words.count, !title.hasBreakBeyondDot(before: index + 1) else { return false }
+        return placeNames.contains { $0.count > 1 && $0[0].first == letter.first && title.stands(Array($0.dropFirst()), at: index + 1) }
     }
 
     /// Whether the letters stand in the city's name in this order, the first one at its beginning.
@@ -218,11 +235,34 @@ extension SportsTeamForms {
     /// Whether nothing beside a place makes it the name of another team or school. The team's own words beside it
     /// belong to it, so the word after them counts: "Kansas City" is a place, "Kansas City Chiefs" a team. An unknown word
     /// with a dot can end a sentence or shorten a longer name: "Preview. Dallas at Houston", "Univ. Virginia".
-    private func placeStrength(at range: Range<Int>, in title: SportsTitle) -> SportsMentionStrength? {
-        var (first, end) = (range.lowerBound, range.upperBound)
-        while first > 0, !title.hasBreakBeyondDot(before: first), ownWords.contains(title.words[first - 1]) { first -= 1 }
-        while end < title.words.count, !title.hasBreak(before: end), ownWords.contains(title.words[end]) { end += 1 }
+    private func placeStrength(at range: Range<Int>, in title: SportsTitle) -> (strength: SportsMentionStrength, isForeign: Bool)? {
+        let place = withOwnWords(range, in: title)
+        let (first, end) = (place.lowerBound, place.upperBound)
         guard end == title.words.count || title.hasBreak(before: end) || Self.isNeutral(title.words[end]) else { return nil }
+        switch placeFollower(of: place, in: title) {
+        case .otherTeam: return nil
+        case .otherName: return strength(before: first, in: title).map { (min($0, .unclear), isInOtherPairing(place, in: title)) }
+        case .unclear: return strength(before: first, in: title).map { (min($0, .unclear), false) }
+        case .known: break
+        }
+        if place.count >= Self.maxLook { return (.unclear, false) }
+        if isBehindUnknownWord(place, in: title) { return (.unclear, isInOtherPairing(place, in: title)) }
+        return strength(before: first, in: title).map { ($0, false) }
+    }
+
+    /// A place with the team's own words on both sides.
+    func withOwnWords(_ range: Range<Int>, in title: SportsTitle) -> Range<Int> {
+        var (first, end) = (range.lowerBound, range.upperBound)
+        func goesOn() -> Bool { end - first < Self.maxLook }
+        while first > 0, goesOn(), !title.hasBreakBeyondDot(before: first), ownWords.contains(title.words[first - 1]) { first -= 1 }
+        // "New Orleans No. 4 Pelicans": that is no code of the city.
+        while end < title.words.count, goesOn(), !title.hasBreak(before: end), ownWords.contains(title.words[end]),
+              !isNumberMark(at: end, in: title) { end += 1 }
+        return first..<end
+    }
+
+    /// What the word before a place that begins at `first` leaves of it.
+    private func strength(before first: Int, in title: SportsTitle) -> SportsMentionStrength? {
         if first == 0 || title.hasBreakBeyondDot(before: first) { return .places }
         let (word, start) = title.wholeWord(endingAt: first - 1)
         // "vs. Houston".
@@ -279,7 +319,7 @@ extension SportsTeamForms {
     ]
 
     /// Whether a word beside a place is no part of a team's name. A number may carry its "pm" or "p" ("7pm", "1080p").
-    private static func isNeutral(_ word: Substring) -> Bool {
+    static func isNeutral(_ word: Substring) -> Bool {
         if neutralWords.contains(word) || word.hasPrefix("ncaa") { return true }
         let rest = word.drop(while: \.isASCIIDigit)
         return rest.count < word.count && ["", "am", "pm", "p"].contains(rest)
@@ -336,7 +376,7 @@ extension SportsTeamForms {
 
     /// Words of titles, harmless beside a place, that before a nickname can be another team or its code: "USA Jaguars" are
     /// South Alabama's.
-    private static let teamWords: Set<Substring> = ["et", "sc", "fc", "cf", "usa", "sec", "acc", "big"]
+    static let teamWords: Set<Substring> = ["et", "sc", "fc", "cf", "usa", "sec", "acc", "big"]
 
     /// Words that end the name of a school.
     static let schoolWords: Set<Substring> = ["state", "st", "tech"]

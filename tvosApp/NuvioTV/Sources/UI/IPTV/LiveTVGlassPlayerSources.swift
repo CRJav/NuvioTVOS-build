@@ -297,10 +297,7 @@ extension LiveTVGlassSourcesMatching {
 /// Xtream source's `user_info` active and max connections; nil for any other kind, an incomplete source, a failed
 /// or unauthenticated answer, or no answer within the timeout. Nothing is logged: the URL carries the credentials.
 enum LiveTVGlassConnectionUsage {
-    struct Usage: Equatable, Sendable {
-        let active: Int?
-        let max: Int?
-    }
+    typealias Usage = LiveTVGlassFreeConnection.Count // 2.6.1 T5: was a struct here
 
     static let timeoutNanoseconds: UInt64 = 3_000_000_000
 
@@ -353,6 +350,58 @@ enum LiveTVGlassConnectionUsage {
         if let number = value as? NSNumber { return number.intValue }
         if let string = value as? String { return Int(string.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
+    }
+}
+
+// MARK: - One more stream (2.6.1 T5)
+
+extension LiveTVGlassFreeConnection {
+    /// The provider's count; nil when it is unknown (`LiveTVGlassConnectionUsage.xtream`). To be read beside the
+    /// channel's address.
+    static func count(sourceID: UUID, profileID: String?) async -> Count? {
+        guard let profileID else { return nil }
+        // Off the main actor: the store reads the Keychain.
+        let source = await Task.detached(priority: .userInitiated) { () -> IPTVSource? in
+            let sources = (try? IPTVSourceStore().load(profileID: profileID)) ?? []
+            return sources.first(where: { $0.id == sourceID })
+        }.value
+        guard let source else { return nil }
+        return await LiveTVGlassConnectionUsage.xtream(source)
+    }
+
+    /// May provider `sourceID` open one more stream? Everything that adds or replaces a tile asks this before it stops
+    /// or opens anything, and acts on the answer without another await; a cancelled caller checks that itself.
+    /// `own`: our streams on that provider (`LiveTVGlassMultiviewController.ownStreams`).
+    @MainActor
+    static func mayOpenOneMore(
+        sourceID: UUID,
+        profileID: String?,
+        first: Count?,
+        own: @MainActor () -> OwnStreams
+    ) async -> Bool {
+        await mayOpen(
+            first: first,
+            own: own,
+            readAgain: {
+                await LiveTVGlassStreamSettle.waitRemainder(
+                    since: LiveTVGlassStreamSettle.nowUptime,
+                    minimumSeconds: LiveTVGlassStreamSettle.serverCloseSeconds
+                )
+                guard !Task.isCancelled else { return nil }
+                return await count(sourceID: sourceID, profileID: profileID)
+            },
+            log: { line in
+                LiveTVGlassLiveTrace.start()
+                LiveTVGlassLiveTrace.log(line)
+            }
+        )
+    }
+
+    /// The words of a refusal, as for a stream the provider itself refuses.
+    static func refusal(providerName: String) -> String {
+        LiveTVGlassLiveErrorWords.httpErrorMessage(
+            status: 503, providerName: providerName.isEmpty ? "Live TV" : providerName
+        )
     }
 }
 

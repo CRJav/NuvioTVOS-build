@@ -85,6 +85,25 @@ final class SportsLiveCardRuleTests: XCTestCase {
         )
     }
 
+    // MARK: The star
+
+    func testAFollowedTeamAStarredSportOrAStarredSoccerLeagueEarnsTheStar() {
+        func hasStar(
+            _ game: SportsGame, followed: [FollowedSportsTeam] = [], sports: Set<String> = [], soccer: Set<String> = []
+        ) -> Bool {
+            SportsLiveCardRule.hasStar(game, followed: followed, starredSports: sports, starredSoccer: soccer)
+        }
+        let hockey = game("h", "hockey/nhl", teams: ["4", "5"]), spanish = game("s", "soccer/esp.1", teams: ["6", "7"])
+        XCTAssertFalse(hasStar(hockey))
+        XCTAssertTrue(hasStar(hockey, followed: [team("5", "hockey/nhl")]))
+        XCTAssertTrue(hasStar(hockey, sports: ["nhl"]))
+        XCTAssertFalse(hasStar(hockey, followed: [team("5", "football/nfl")], sports: ["nfl", "futbol"], soccer: ["soccer/esp.1"]))
+        XCTAssertTrue(hasStar(spanish, sports: ["futbol"]))
+        XCTAssertTrue(hasStar(spanish, soccer: ["soccer/esp.1"]))
+        XCTAssertFalse(hasStar(spanish, soccer: ["soccer/eng.1"]))
+        XCTAssertFalse(hasStar(game("x", "invented/stray"), sports: ["nhl"]))
+    }
+
     // MARK: The choice
 
     /// What is chosen of `count` games when those of `sure` have a sure channel, and which were asked.

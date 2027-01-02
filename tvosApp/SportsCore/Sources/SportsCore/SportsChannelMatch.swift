@@ -31,7 +31,7 @@ public enum SportsMatchReason: Hashable, Sendable, CaseIterable {
     /// It is a channel of a network that shows the game.
     case network
     /// It is the first provider's copy of a network with one feed, whose guide says "Live: College Football" or the
-    /// like, and no other copy shows another game.
+    /// like; its name holds no service with many games, and no other copy shows another game.
     case providerNetwork
 }
 
@@ -46,10 +46,12 @@ public struct SportsChannelMatch<Key: Hashable> {
     public let network: String?
     /// Whether guide and name hold nothing better than the places of the teams ("Dallas at Houston").
     public let namesOnlyPlaces: Bool
-    /// Whether this is a professional game on a service that shows many at the same time. There two places do not tell
+    /// Whether this is a professional game on a service that shows many at the same time, or on a channel whose name holds
+    /// such a service beside the network ("ESPN | ESPN+ 041", but not "ESPN UNLTD 307: ABC: ..."). There two places do not tell
     /// which one is meant; for a school the place is its usual name.
     public let isOneOfManyGames: Bool
-    /// Whether guide or name may as well mean another game: "Hilltop Otters at Herons". Such a channel is listed, never sure.
+    /// Whether guide or name may as well mean another game: "Hilltop Otters at Herons". Such a channel is listed
+    /// behind all others, never sure.
     public let isUnclear: Bool
 
     public init(
@@ -75,8 +77,8 @@ public struct SportsChannelMatch<Key: Hashable> {
     }
 
     /// Whether the channel itself names the game: good enough to record. Places alone fit the games of several
-    /// leagues, so they count only on a network of this game, and not for a professional one on a service that
-    /// shows many at once.
+    /// leagues, so they count only on a network of this game, and not for a professional one where
+    /// the name holds a service that shows many at once.
     public var isNamed: Bool {
         guard !isUnclear, reasons.contains(.guide) || reasons.contains(.channelName) else { return false }
         return !namesOnlyPlaces || (network != nil && !isOneOfManyGames)

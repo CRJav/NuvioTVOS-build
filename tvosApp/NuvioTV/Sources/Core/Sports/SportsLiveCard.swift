@@ -6,11 +6,13 @@ import SportsCore
 /// nothing itself. A game it shows stays until it is over, whatever else starts.
 @MainActor @Observable
 final class SportsLiveCard {
-    /// How long the first choice waits for the other posters and the channels.
+    /// How long a choice waits in all: for the other posters and the channels, and then for the poster of its game.
     private static let maxWait: TimeInterval = 4
     private static let waitStep: TimeInterval = 0.5
 
-    private(set) var game: SportsGame?
+    private(set) var game: SportsGame? {
+        didSet { data.largeCardGameID = game?.id }
+    }
     /// The channel a press would start at once; nil when it would show the list, or while it is not known yet.
     private(set) var channel: SportsChannelOption?
 
@@ -85,6 +87,8 @@ extension SportsLiveCard {
         choosing = nil
         lookup?.cancel()
         lookup = nil
+        // A choice that ends here had named its game already.
+        data.largeCardGameID = game?.id
     }
 
     private var candidates: [SportsGame] {
@@ -122,12 +126,8 @@ extension SportsLiveCard {
 
     private func choose(_ run: Int) async {
         let began = now()
-        while !data.hasLandedAllGames || channels.isFirstLoadRunning {
-            let left = min(Self.maxWait, Self.maxWait - now().timeIntervalSince(began))
-            guard left > 0 else { break }
-            try? await sleep(min(Self.waitStep, left))
-            guard isCurrent(run) else { return }
-        }
+        await wait(run, since: began) { !self.data.hasLandedAllGames || self.channels.isFirstLoadRunning }
+        guard isCurrent(run) else { return }
         while true {
             var found: [String: [SportsChannelOption]] = [:]
             let choice = await SportsLiveCardRule.choice(among: candidates) { game in
@@ -138,12 +138,25 @@ extension SportsLiveCard {
             guard isCurrent(run) else { return }
             // The profile's switch can go off without a word.
             guard data.isStartPageRead, let choice else { return stop() }
+            // So that the poster goes from this game to the next one in one step, when the card appears.
+            data.prepareLargeCard(gameID: choice.id)
+            await wait(run, since: began) { self.data.isPreparingLargeCard }
+            guard isCurrent(run) else { return }
             // It can have ended meanwhile.
             guard let game = candidates.first(where: { $0.id == choice.id }) else { continue }
             choosing = nil
             show(game)
             show(channel(for: game, of: found[game.id] ?? []))
             return
+        }
+    }
+
+    /// Until `isLoading` is false, or `maxWait` after `began`, the start of the choice.
+    private func wait(_ run: Int, since began: Date, while isLoading: () -> Bool) async {
+        while isCurrent(run), isLoading() {
+            let left = min(Self.maxWait, Self.maxWait - now().timeIntervalSince(began))
+            guard left > 0 else { return }
+            try? await sleep(min(Self.waitStep, left))
         }
     }
 }

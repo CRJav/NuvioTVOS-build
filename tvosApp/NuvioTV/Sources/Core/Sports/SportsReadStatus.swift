@@ -77,6 +77,12 @@ struct SportsPosterNext: Hashable, Sendable {
     /// Every game read on the way. The live card of the start page is chosen from them.
     var games: [SportsGame] = []
     var marks: [SportsReadMark] = []
+
+    /// Whether it names the game `id` and has read no other one that is on or to come.
+    func hasOnly(gameID id: String?) -> Bool {
+        guard case .game(let game) = next, game.id == id else { return false }
+        return games.filter { $0.id != id }.nextGame == nil
+    }
 }
 
 /// The content of a fight page.

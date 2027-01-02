@@ -761,7 +761,8 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
     }
 
     /// Android `onPickChannel` (`:469-511`) and `onSelectExistingTile`: a marked row selects its tile; another row
-    /// resolves, and a failure keeps the picker open with the red line.
+    /// resolves, and a failure keeps the picker open with the red line. 2.6.1 T5: so does a provider without a free
+    /// connection, asked beside the address and before any tile changes.
     private func pick(_ channel: IPTVBaseChannel) {
         guard !leaving, let picker = pickerModel else { return }
         if let existing = controller.existingTileID(for: channel) {
@@ -771,8 +772,22 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         }
         pickTask?.cancel()
         let pickGeneration = taskGeneration
+        let sourceID = channel.sourceID
+        let profileID = controller.ownerProfileID
+        let replacedTileID = picker.replaceTileID
         pickTask = Task { @MainActor [weak self] in
+            async let count = LiveTVGlassFreeConnection.count(sourceID: sourceID, profileID: profileID)
             let stream = await IPTVLivePlaybackBridge.shared.resolve(channel: channel, backupIndex: 0, addonAttempt: 0)
+            var hasFreeConnection = true
+            if stream != nil {
+                let first = await count
+                hasFreeConnection = await LiveTVGlassFreeConnection.mayOpenOneMore(
+                    sourceID: sourceID, profileID: profileID, first: first,
+                    own: { [weak self] in
+                        self?.controller.ownStreams(sourceID: sourceID, replacing: replacedTileID) ?? .init()
+                    }
+                )
+            }
             guard let self else { return }
             guard !Task.isCancelled, !self.leaving, self.taskGeneration == pickGeneration else {
                 // 2.4 T20 (R3-4): a pick cancelled by Home (no newer pick started) says so; the picker stays open.
@@ -784,6 +799,10 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
             self.pickTask = nil
             guard let stream else {
                 picker.message = L10n.format("multiview_could_not_open", fallback: "Could not open %1$s", channel.name)
+                return
+            }
+            guard hasFreeConnection else {
+                picker.message = LiveTVGlassFreeConnection.refusal(providerName: channel.sourceName)
                 return
             }
             LiveTVGlassMultiviewChannelSource.shared.recordRecent(channel)

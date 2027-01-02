@@ -36,6 +36,22 @@ struct SportsGameFinder {
         var isExplicit = false
     }
 
+    /// What one text says about each team of the game.
+    private struct Reading {
+        /// By the places where the teams play each other.
+        var strengths: [SportsMentionStrength]
+        var isForeign: [Bool]
+        var isExplicit: [Bool]
+        /// Whether the text holds the team at all, if only as another one of this name.
+        var isHit: [Bool]
+        /// In how many places of the text a team stands.
+        var count: Int
+        /// Whether both teams are there and do not play each other: "Eagles at Cowboys, Packers at Cardinals".
+        var isApart = false
+        /// Whether they then are in two games for certain.
+        var isOtherGame = false
+    }
+
     /// How surely a text names the game. A text about another competition never does.
     func strength(in title: SportsTitle) -> SportsMentionStrength {
         mention(in: title).strength
@@ -46,39 +62,150 @@ struct SportsGameFinder {
             guard let session, SportsRaceSession.isFormula1(title) else { return Mention() }
             return Mention(strength: SportsRaceSession(in: title) == session ? .names : .none)
         }
-        guard firstWords.allSatisfy({ words in title.words.contains(where: words.contains) }) else { return Mention() }
+        return mention(in: [title])
+    }
 
+    /// What the fields of one programme, its title and its subtitle, say together about a game of teams. Each is read for
+    /// itself, so that no word of one is taken for a neighbour of the other's.
+    func mention(in fields: [SportsTitle]) -> Mention {
+        guard firstWords.allSatisfy({ words in fields.contains { $0.words.contains(where: words.contains) } }) else { return Mention() }
+        let readings = fields.map(reading)
+        guard fields.count > 1 else { return mention(of: readings, in: fields) }
+
+        let alone = fields.indices.map { mention(of: [readings[$0]], in: [fields[$0]]) }
+        // A field about another game adds nothing to this one.
+        let kept = fields.indices.filter { !namesOtherGame(fields[$0], readings[$0], alone[$0].strength) }
+        var result = mention(of: kept.map { readings[$0] }, in: fields)
+        // "Eagles at Cardinals" over "EMU Eagles at BSU Cardinals".
+        result.isDoubtful = !result.isExplicit && (result.isDoubtful || kept.contains { alone[$0].isDoubtful })
+        // "Eagles - Cowboys" over "Packers - Cardinals", as when a sign stands between them.
+        let isSplit = kept.count > 1 && !kept.contains { !readings[$0].strengths.contains(.none) }
+            && kept.allSatisfy { SportsPairings(fields[$0], teams: teams).hasUnknownWord }
+        if result.isDoubtful || isSplit { result.strength = min(result.strength, .unclear) }
+        // A listing with both teams in two games is still listed.
+        if result.strength == .none, readings.contains(where: \.isApart), !competition.isRuledOut(by: fields) { result.strength = .unclear }
+        return result
+    }
+
+    private func reading(of title: SportsTitle) -> Reading {
         let hits = teams.map { $0.hits(in: title) }
-        let own = hits.indices.map { index in
+        var own = hits.indices.map { index in
             // "Florida" inside "Florida St" is not Florida when both play.
             hits[index].filter { hit in
                 !hits.indices.contains { $0 != index && hits[$0].contains { $0.range.covers(hit.range) } }
             }
         }
+        var reading = Reading(
+            strengths: [], isForeign: own.map { $0.contains(where: \.isForeign) },
+            isExplicit: own.map { $0.contains(where: \.isExplicit) }, isHit: own.map { !$0.isEmpty }, count: 0
+        )
+        if own.count == 2, own.allSatisfy({ $0.contains { $0.strength > .none } }) { keepMeetingHits(&own, in: title, &reading) }
+        reading.strengths = own.map { $0.map(\.strength).max() ?? .none }
+        reading.count = Set(own.joined().map(\.range)).count
+        if reading.isApart {
+            reading.strengths = reading.strengths.map { min($0, .unclear) }
+            reading.isForeign = [true, true]
+            reading.isExplicit = [false, false]
+        }
+        if title.hasLongInitials {
+            reading.strengths = reading.strengths.map { min($0, .unclear) }
+            reading.isForeign = reading.isHit
+            reading.isExplicit = own.map { _ in false }
+        }
+        return reading
+    }
+
+    /// Leaves the hits of each team that meet one of the other: in "Eagles at Cowboys • Packers at Cardinals" none does.
+    private func keepMeetingHits(_ own: inout [[SportsTeamForms.Hit]], in title: SportsTitle, _ reading: inout Reading) {
+        let pairings = SportsPairings(title, teams: teams)
+        let named = own.map { $0.filter { $0.strength > .none } }
+        let places = named.map { $0.map { pairings.place(of: $0.range) } }
+        var meets = named.map { $0.map { _ in false } }
+        var isApart = false, isOtherGame = false
+        for first in named[0].indices {
+            for second in named[1].indices {
+                let hits = [named[0][first], named[1][second]]
+                // Two teams of one city need it twice.
+                if hits.allSatisfy({ $0.strength == .places }), hits[0].range.overlaps(hits[1].range) { continue }
+                switch pairings.meeting(of: places[0][first], and: places[1][second]) {
+                case .joined:
+                    (meets[0][first], meets[1][second]) = (true, true)
+                    // "Giants SF vs Cardinals STL", but not "Giants take on Cardinals".
+                    for team in 0...1 where hits[team].hasUnknownFollower { reading.isForeign[team] = true }
+                case .together:
+                    (meets[0][first], meets[1][second]) = (true, true)
+                case .apart(let isOther):
+                    isApart = true
+                    isOtherGame = isOtherGame || isOther
+                }
+            }
+        }
+        if meets[0].contains(true) {
+            own = own.indices.map { team in zip(named[team], meets[team]).filter(\.1).map(\.0) }
+        } else if isApart {
+            (reading.isApart, reading.isOtherGame) = (true, isOtherGame)
+        }
+    }
+
+    /// - Parameter fields: all texts of the programme, also those whose reading was left out.
+    private func mention(of readings: [Reading], in fields: [SportsTitle]) -> Mention {
+        let isExplicit = teams.indices.map { team in readings.contains { $0.isExplicit[team] } }
         // A team that is another one in one place of the text is no sure one in the rest, unless the text says which it is:
         // "EMU Eagles at BSU Cardinals | Eagles at Cardinals".
-        let isForeign = own.map { hits in hits.contains(where: \.isForeign) && !hits.contains(where: \.isExplicit) }
-        let strengths = own.indices.map { index in
-            let strongest = own[index].map(\.strength).max() ?? .none
-            return isForeign[index] ? min(strongest, .unclear) : strongest
+        let isForeign = teams.indices.map { team in !isExplicit[team] && readings.contains { $0.isForeign[team] } }
+        let strengths = teams.indices.map { team in
+            let strongest = readings.map { $0.strengths[team] }.max() ?? .none
+            return isForeign[team] ? min(strongest, .unclear) : strongest
         }
         return Mention(
-            strength: strength(of: strengths, at: Set(own.joined().map(\.range)).count, in: title),
-            isDoubtful: isForeign.contains(true) && !own.contains(where: \.isEmpty),
-            isExplicit: own.allSatisfy { $0.contains(where: \.isExplicit) }
+            strength: strength(of: strengths, at: readings.reduce(0) { $0 + $1.count }, in: fields),
+            isDoubtful: isForeign.contains(true) && teams.indices.allSatisfy { team in readings.contains { $0.isHit[team] } },
+            isExplicit: isExplicit.allSatisfy { $0 }
         )
     }
 
-    /// - Parameter count: in how many places of the text a team stands.
-    private func strength(of teams: [SportsMentionStrength], at count: Int, in title: SportsTitle) -> SportsMentionStrength {
-        guard !teams.contains(.none), !competition.isRuledOut(by: title) else { return .none }
+    /// - Parameter count: in how many places of the texts a team stands.
+    private func strength(of teams: [SportsMentionStrength], at count: Int, in fields: [SportsTitle]) -> SportsMentionStrength {
+        guard !teams.contains(.none), !competition.isRuledOut(by: fields) else { return .none }
         if teams.contains(.unclear) { return .unclear }
         // Two teams of one city need it twice: "Los Angeles at Dallas" is not Rams at Chargers.
         if teams.allSatisfy({ $0 == .places }), count < teams.count { return .none }
-        let isTagged = competition.isTagged(in: title)
+        let isTagged = fields.contains(where: competition.isTagged)
         let sure = teams.map { $0 == .places && isTagged ? .names : $0 }
         if sure.allSatisfy({ $0 == .names }) { return .names }
         return sure.allSatisfy { $0 == .places } ? .places : .partly
+    }
+
+    // MARK: Other games
+
+    private static let redZone = SportsNetwork("NFL RedZone")
+
+    private func namesOtherGame(_ title: SportsTitle, _ reading: Reading, _ strength: SportsMentionStrength) -> Bool {
+        reading.isOtherGame || (strength == .none && SportsPairings(title, teams: teams).hasUnknownPairing)
+    }
+
+    /// Whether a channel's name that does not name the game shows that the channel has another one, whatever its guide says:
+    /// "Eagles at Cowboys", "NFL 01: Cowboys - Giants", but not "NFL 01: Live".
+    func isOtherGame(_ channelName: SportsTitle) -> Bool {
+        let pairings = SportsPairings(channelName, teams: teams)
+        return pairings.hasUnknownPairing || (channelName.hasLeagueNumber && pairings.hasUnknownBesideDash)
+    }
+
+    /// Whether one text of a channel speaks against the game that another one names: by another pairing, another competition
+    /// or another team of the same nickname. Asked only about channels that name the game.
+    /// - Parameter isExplicitElsewhere: whether the other texts say of every team which one it is.
+    func isDoubted(by title: SportsTitle, isChannelName: Bool = false, isExplicitElsewhere: Bool) -> Bool {
+        if competition.isRuledOut(by: [title], isChannelName: isChannelName) { return true }
+        let reading = reading(of: title)
+        let strength = mention(of: [reading], in: [title]).strength
+        if namesOtherGame(title, reading, strength) { return true }
+        // "NFL 01: Coming Soon", and "NFL 02: REDZONE", which shows all games at once.
+        if isChannelName, strength == .none, title.hasLeagueNumber,
+           SportsPairings(title, teams: teams).hasUnknownWord || !Self.redZone.places(in: title).isEmpty { return true }
+        // "Boston College Eagles" beside "Eagles at Cardinals".
+        let isOneForeign = reading.isHit.count(where: { $0 }) == 1
+            && teams.indices.contains { reading.isForeign[$0] && !reading.isExplicit[$0] }
+        return isOneForeign && !isExplicitElsewhere
     }
 
     /// Whether a channel's name can mean this Grand Prix: it carries no time, and "F1 Qualifying" is on every time.

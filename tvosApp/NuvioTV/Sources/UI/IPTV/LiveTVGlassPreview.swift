@@ -178,6 +178,12 @@ enum LiveTVGlassStreamSettle {
     /// 2.5 T6: a channel plays or is being opened; not one that ended as "No picture" or with an error.
     var isChannelOpen: Bool { channelID != nil && !pictureCleared && errorMessage == nil }
 
+    /// 2.6.1 T5: the provider the preview has a stream open with; nil while it has none.
+    var connectedSourceID: UUID? {
+        guard isChannelOpen, target != nil else { return nil }
+        return opened?.channel.sourceID
+    }
+
     private static var unavailableText: String {
         L10n.string("livetv_preview_unavailable", fallback: "Preview unavailable")
     }

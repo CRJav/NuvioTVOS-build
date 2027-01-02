@@ -1918,6 +1918,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     close()
                     throw AVIOReaderError.httpStatus(refusal)
                 }
+                // 2.6.1 T4.1: with `notFoundIsFinal` a 404 is not asked again in either form below.
+                if !opened, !isLive, sourceOpenPolicy.notFoundIsFinal, refusalOfOpenConnection() == 404 {
+                    EngineLog.emit(
+                        "[AVIOReader] \(label) ranged open refused status=404 at offset 0; "
+                        + "final by the open policy, failing the open typed",
+                        category: .demux)
+                    markClosed()
+                    close()
+                    throw AVIOReaderError.httpStatus(404)
+                }
                 // AE#693: one refusal is the origin's answer to that request, not yet to the
                 // resource. The #378 path below takes a 401/403/404/410 here as final and settles
                 // the session forward-only, which costs it every seek and the resume position. An

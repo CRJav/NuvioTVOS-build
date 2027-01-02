@@ -1,3 +1,4 @@
+import SportsCore
 import XCTest
 @testable import NuvioTV
 
@@ -12,6 +13,11 @@ final class RecordGameWordsTests: XCTestCase {
         XCTAssertEqual(SportsWords.cancel, "Cancel")
     }
 
+    func testADoubtfulChannelSaysSoUnderItsName() {
+        XCTAssertEqual(SportsWords.text(for: .unclear, provider: "Alpha"), "Alpha · May be another game")
+        XCTAssertEqual(SportsWords.text(for: .guide, provider: "Alpha"), "Alpha · Guide lists this game")
+    }
+
     func testTheNoticeNamesTheChannelAsTheListDoesAndBothTimes() throws {
         let day = DateComponents(calendar: .current, year: 2026, month: 11, day: 22, hour: 13)
         let start = try XCTUnwrap(day.date)
@@ -20,8 +26,11 @@ final class RecordGameWordsTests: XCTestCase {
             id: "c", sourceID: UUID(), sourceName: "P", rawChannelID: "8", name: "US: Channel Eight", logoURL: nil, group: "",
             category: "", guideID: nil, brandColorIndex: 0, logoText: "", streamURL: nil
         )
+        let game = SportsGame(
+            id: "1", eventID: "1", leagueKey: "football/nfl", title: "", start: start, state: .scheduled, competitors: []
+        )
         let notice = SportsRecordingNotice(
-            channel: channel, startEpochMs: Int64(start.timeIntervalSince1970) * 1000,
+            game: game, channel: channel, startEpochMs: Int64(start.timeIntervalSince1970) * 1000,
             endEpochMs: Int64(end.timeIntervalSince1970) * 1000
         )
         func words(now: Date) -> String {

@@ -5,7 +5,7 @@ extension SportsGame {
     /// that comes twice counts once.
     ///
     /// Sure channels come first: by kind (see `SportsChannelGroup`), then in the viewer's order of providers, then
-    /// by score. The others follow by score.
+    /// by score. The others follow by score, the unclear ones behind all the rest.
     /// - Parameters:
     ///   - providerOrder: the viewer's order. Only the first provider can earn `.providerNetwork`; one that is not in
     ///     the order comes after all that are.
@@ -74,14 +74,17 @@ private struct SportsChannelRanking {
         let guide = Guide(candidate)
         let nameMention = finder.mention(in: name)
         var nameStrength = nameMention.strength
+        var guideMention = mention(in: guide)
         // A channel named after another pairing shows that one, whatever its guide says.
-        let isOtherGame = !finder.isRace && nameStrength == .none && name.hasMatchupShape
-        let guideMention = isOtherGame ? .init() : mention(in: guide)
+        if !finder.isRace, nameStrength == .none, guideMention.strength > .none || guideMention.isDoubtful, finder.isOtherGame(name) {
+            guideMention = .init()
+        }
         var guideStrength = guideMention.strength
         if finder.isRace, !finder.namesGrandPrix(name) { nameStrength = .none }
         // A name or a guide that may mean another game makes the other one unclear too: both tell of the same programme.
         let isUnclear = nameMention.isDoubtful || (guideMention.isDoubtful && !nameMention.isExplicit)
             || max(guideStrength, nameStrength) == .unclear
+            || (!finder.isRace && max(guideStrength, nameStrength) > .none && isDoubted(nameMention, name, guideMention, guide))
         if isUnclear { (guideStrength, nameStrength) = (min(guideStrength, .unclear), min(nameStrength, .unclear)) }
 
         var reasons: Set<SportsMatchReason> = []
@@ -97,15 +100,17 @@ private struct SportsChannelRanking {
 
         // "UK: ..." is the feed of another country.
         let network = name.words.first == "uk" ? nil : network(of: name)
+        let services = network == nil ? [] : SportsNetwork.servicePlaces(in: name)
         let isNetworkChannel = network != nil || (finder.isRace && SportsRaceSession.isFormula1Channel(name))
         guard !reasons.isEmpty || isNetworkChannel else { return nil }
         let isEventListing = name.isEventListing
         var guessedNetwork: String?
         if isNetworkChannel, !isEventListing {
-            if let network, !finder.isRace {
-                if guideStrength != .unclear, showsOtherGame(guide) {
+            // An unclear copy says nothing about the network.
+            if let network, !finder.isRace, !isUnclear {
+                if showsOtherGame(guide) {
                     networksWithOtherGame.insert(network.normalizedName)
-                } else if reasons.isEmpty, place == 0, network.hasSingleFeed, isGenericLiveSports(guide) {
+                } else if reasons.isEmpty, place == 0, network.hasSingleFeed, services.isEmpty, isGenericLiveSports(guide) {
                     guessedNetwork = network.normalizedName
                 }
             }
@@ -117,14 +122,36 @@ private struct SportsChannelRanking {
         let match = SportsChannelMatch(
             key: candidate.key, providerID: candidate.providerID, channelName: candidate.channelName, reasons: reasons,
             score: score, network: network?.name, namesOnlyPlaces: max(guideStrength, nameStrength) == .places,
-            isOneOfManyGames: !finder.competition.isCollege && network?.showsManyGames == true, isUnclear: isUnclear
+            isOneOfManyGames: !finder.competition.isCollege && network.map { isOneOfManyGames(on: $0, name, services) } == true,
+            isUnclear: isUnclear
         )
         return Entry(match: match, name: name, isEventListing: isEventListing, place: place, guessedNetwork: guessedNetwork)
     }
 
-    /// An unclear mention stands behind a plain channel of the network, which has 40.
+    /// Whether the name or a part of the guide speaks against the game that the channel names elsewhere.
+    private func isDoubted(
+        _ nameMention: SportsGameFinder.Mention, _ name: SportsTitle, _ guideMention: SportsGameFinder.Mention, _ guide: Guide
+    ) -> Bool {
+        finder.isDoubted(by: name, isChannelName: true, isExplicitElsewhere: guideMention.isExplicit)
+            || guide.fields.contains { finder.isDoubted(by: $0, isExplicitElsewhere: nameMention.isExplicit || guideMention.isExplicit) }
+    }
+
+    /// The points of an unclear mention order the unclear channels only: `sorted` puts them behind all others.
     private static func score(_ strength: SportsMentionStrength, names: Int, others: Int, unclear: Int) -> Int {
         strength == .names ? names : strength == .unclear ? unclear : others
+    }
+
+    /// Whether a channel of the network may be a stream with any game: its name holds a service with many. Not so when the
+    /// service is numbered and names the network it carries: "ESPN UNLTD 307: ABC: ...".
+    private func isOneOfManyGames(on network: SportsNetwork, _ name: SportsTitle, _ services: [Range<Int>]) -> Bool {
+        guard !network.showsManyGames else { return true }
+        guard !services.isEmpty else { return false }
+        let places = network.places(in: name)
+        return !services.contains { service in
+            let number = service.upperBound
+            return name.word(at: number)?.allSatisfy(\.isASCIIDigit) == true && name.gap(before: number + 1).contains(.colon)
+                && places.contains { $0.lowerBound == number + 1 }
+        }
     }
 
     /// The network of the game that a channel's name fits best, by the longest pattern, whatever ESPN's order. One with one
@@ -151,38 +178,29 @@ private struct SportsChannelRanking {
 // MARK: - The guide
 
 extension SportsChannelRanking {
-    /// The programme of a channel: title and subtitle alone, and both as one text with a sign between them.
+    /// The programme of a channel.
     private struct Guide {
         let title: String?
-        let parts: [String]
-        let whole: SportsTitle
+        /// The title and the subtitle, those there are.
+        let fields: [SportsTitle]
 
         init<Key>(_ candidate: SportsChannelCandidate<Key>) {
             title = candidate.programmeTitle
-            parts = [candidate.programmeTitle, candidate.programmeSubtitle].compactMap { $0 }
-            whole = SportsTitle(parts.joined(separator: " | "))
+            fields = [candidate.programmeTitle, candidate.programmeSubtitle].compactMap { $0.map(SportsTitle.init) }
         }
     }
 
     private func mention(in guide: Guide) -> SportsGameFinder.Mention {
-        var whole = finder.mention(in: guide.whole)
-        // One part can name the game where both together do not: in a race weekend the subtitle can name another session.
-        guard guide.parts.count > 1, !whole.isExplicit || whole.strength < .names else { return whole }
-        if !finder.isRace, finder.competition.isRuledOut(by: guide.whole) {
-            whole.strength = .none
-            return whole
-        }
-        let parts = guide.parts.map { finder.mention(in: SportsTitle($0)) }
-        whole.strength = parts.map(\.strength).reduce(whole.strength, max)
-        // "Eagles at Cardinals" over "EMU Eagles at BSU Cardinals".
-        whole.isDoubtful = !whole.isExplicit && (whole.isDoubtful || parts.contains(where: \.isDoubtful))
-        if whole.isDoubtful { whole.strength = min(whole.strength, .unclear) }
-        return whole
+        guard finder.isRace else { return finder.mention(in: guide.fields) }
+        // A session is read from both as one text with a sign between them, or from one of them: the subtitle can name another.
+        let whole = finder.mention(in: SportsTitle(guide.fields.map(\.text).joined(separator: " | ")))
+        guard guide.fields.count > 1 else { return whole }
+        return .init(strength: guide.fields.map(finder.strength).reduce(whole.strength, max))
     }
 
     /// Whether the programme is another competition or another pairing.
     private func showsOtherGame(_ guide: Guide) -> Bool {
-        finder.competition.isRuledOut(by: guide.whole) || guide.parts.map { SportsTitle($0) }.contains {
+        finder.competition.isRuledOut(by: guide.fields) || guide.fields.contains {
             $0.hasMatchupShape && finder.strength(in: $0) == .none
         }
     }
@@ -190,10 +208,12 @@ extension SportsChannelRanking {
     /// Whether the programme is live sport of the game's kind without saying which game: "Live: College Football".
     /// Not so a show about it ("College Football Scoreboard", "NFL Live") or a replay.
     private func isGenericLiveSports(_ guide: Guide) -> Bool {
-        let (whole, words) = (guide.whole, guide.whole.words)
+        let words = guide.fields.flatMap(\.words)
         return guide.title?.contains { !$0.isWhitespace } == true
             && words.contains(gameSport) && words.last != "live" && !words.contains(where: Self.showWords.contains)
-            && !whole.isEventListing && !whole.hasTeamSeparator
+            && !guide.fields.contains(where: \.hasTeamSeparator) && guide.fields.first?.isEventListing != true
+            // A number at its beginning is no channel's: "Week 12: ...".
+            && !guide.fields.dropFirst().contains { $0.hasSeparatorWord || $0.hasDateAndTime }
     }
 
     private static let showWords: Set<Substring> = [
@@ -217,7 +237,7 @@ extension SportsChannelRanking {
             if let network = entry.guessedNetwork, !networksWithOtherGame.contains(network) {
                 match = match.adding(.providerNetwork)
             }
-            guard match.isSure else { return (match, [1, 0, 0, 0, -match.score, index]) }
+            guard match.isSure else { return (match, [1, match.isUnclear ? 1 : 0, 0, 0, -match.score, index]) }
             let group = group(of: match, entry)
             let severalGames = group == .espnUnlimited && entry.name.listsSeveralGames ? 1 : 0
             return (match, [0, group.rawValue, severalGames, entry.place ?? lastPlace, -match.score, index])

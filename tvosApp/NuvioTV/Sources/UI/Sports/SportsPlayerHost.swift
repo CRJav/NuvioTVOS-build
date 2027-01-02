@@ -25,6 +25,9 @@ final class SportsPlayerHost: SportsPlaybackHost {
         self.screenModel = screenModel
         self.onPlay = onPlay
         self.onPlayFilm = onPlayFilm
+        SportsPlayFromStartTrace.shared.log = {
+            PlaybackDiagnosticLogStore.shared.append(source: "SportsPlayFromStart", message: $0)
+        }
     }
 
     private var lineup: LiveTVGlassModel? { screenModel?.channels.model ?? playingLineup }
@@ -240,7 +243,13 @@ extension SportsPlayerHost {
         case .playFromStart(let found):
             // The guide's own title of the game can give the score away; only the times are needed.
             let programme = IPTVProgramme(channelID: found.channel.id, title: "", start: found.start, end: found.end)
-            guard let stream = lineup?.catchupStream(channel: found.channel, programme: programme) else { return nil }
+            let stream = lineup?.catchupStream(channel: found.channel, programme: programme)
+            SportsPlayFromStartTrace.shared.made(
+                stream?.url.absoluteString, start: found.start, end: found.end,
+                offsetMinutes: lineup?.displaySettings.catchupOffsetMinutes ?? 0,
+                days: LiveTVGlassCatchup.archiveDays(found.channel)
+            )
+            guard let stream else { return nil }
             return .playFromStart(found, title: title, url: stream.url, headers: stream.headers)
         }
     }
@@ -253,6 +262,7 @@ extension SportsPlayerHost {
         LiveTVGlassPreview.current?.stop(release: true)
         IPTVLivePlaybackBridge.shared.clear()
         LiveTVGlassPlayerSession.shared.clear()
+        SportsPlayFromStartTrace.shared.opened(film.url.absoluteString)
         onPlayFilm(film)
     }
 }

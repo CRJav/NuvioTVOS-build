@@ -119,7 +119,11 @@ extension SportsWords {
     /// "Colorado at Cincinnati"; the title and session of a race.
     static func line(of game: SportsGame) -> String {
         guard let sides = game.sides else { return [game.title, session(of: game)].compactMap { $0 }.joined(separator: " · ") }
-        return L10n.format("tvos_sports_game_line", fallback: "%1$s at %2$s", sides.first.name, sides.second.name)
+        return line(sides.first, sides.second)
+    }
+
+    private static func line(_ first: SportsCompetitor, _ second: SportsCompetitor) -> String {
+        L10n.format("tvos_sports_game_line", fallback: "%1$s at %2$s", first.name, second.name)
     }
 
     /// Nil for a game, and for a session ESPN has a new code for.
@@ -311,6 +315,29 @@ extension SportsWords {
 
 // MARK: - The start page
 
+/// All that a poster shows below its head.
+struct SportsPosterFace: Hashable {
+    struct Teams: Hashable {
+        let first: SportsCompetitor
+        let second: SportsCompetitor
+    }
+
+    var teams: Teams?
+    /// A race, fight card or show: what has no two sides.
+    var event: String?
+    /// Of the game; the badge of Fútbol shows its logo.
+    var leagueKey: String?
+    /// Of soccer only.
+    var competition: String?
+    var isLive = false
+    /// Nil while it must not be seen.
+    var score: String?
+    /// The start, or that there is no game.
+    var when: String?
+    /// Nil without a game: then the poster has its own.
+    var colors: SportsCardColors?
+}
+
 extension SportsWords {
     static var starHint: String { L10n.string("sports_start_hint", fallback: "Hold OK to star it") }
     static var starred: String { L10n.string("sports_starred", fallback: "Starred") }
@@ -322,7 +349,7 @@ extension SportsWords {
         L10n.string("sports_poster_title_" + poster.key, fallback: poster.title)
     }
 
-    /// The small word above the logo.
+    /// The small word beside the title of a sport's page.
     static func group(of poster: SportsPoster) -> String {
         let english: String
         switch poster.key {
@@ -340,34 +367,53 @@ extension SportsWords {
         return L10n.string("sports_poster_group_" + poster.key, fallback: english)
     }
 
-    /// Nil when there is nothing to say yet.
-    static func text(for line: SportsPosterLine, now: Date) -> String? {
+    /// `visibility` is asked here and nowhere else: what is drawn and spoken of a poster comes from its face.
+    static func face(of line: SportsPosterLine, visibility: SportsScoreVisibility, now: Date) -> SportsPosterFace {
         switch line {
         case .empty:
-            return nil
+            return SportsPosterFace()
         case .noGames:
-            return L10n.string("sports_next_none", fallback: "No games this week")
+            return SportsPosterFace(when: L10n.string("sports_next_none", fallback: "No games this week"))
         case .live(let game):
-            return L10n.format("sports_next_live", fallback: "Live now: %1$s", shortLine(of: game))
+            var shown = face(of: game)
+            shown.isLive = true
+            shown.score = score(of: game, visibility: visibility)
+            return shown
         case .game(let game):
-            return next(shortLine(of: game), start: game.start, isTimeKnown: game.isTimeConfirmed, now: now)
+            var shown = face(of: game)
+            shown.when = game.isTimeConfirmed ? nearDayAndTime(game.start, now: now) : start(of: game, now: now)
+            return shown
         case .event(let title, let start, let isTimeKnown):
-            guard let start else { return title }
-            return next(title, start: isTimeKnown ? start : localDay(ofUnknownTime: start), isTimeKnown: isTimeKnown, now: now)
+            let when = start.map { isTimeKnown ? nearDayAndTime($0, now: now) : day(localDay(ofUnknownTime: $0), now: now) }
+            return SportsPosterFace(event: title, when: when)
         }
     }
 
-    private static func next(_ text: String, start: Date, isTimeKnown: Bool, now: Date) -> String {
-        let at = isTimeKnown ? dayAndTime(start) : day(start, now: now)
-        return L10n.format("sports_next_at", fallback: "%1$s, %2$s", text, at)
+    /// What does not depend on its state.
+    private static func face(of game: SportsGame) -> SportsPosterFace {
+        let competition = game.leagueKey.hasPrefix("soccer/") ? league(of: game) : ""
+        return SportsPosterFace(
+            teams: game.sides.map { SportsPosterFace.Teams(first: $0.first, second: $0.second) },
+            event: game.sides == nil ? game.title : nil,
+            leagueKey: game.leagueKey,
+            competition: competition.isEmpty ? nil : competition,
+            colors: SportsCardColors(game: game)
+        )
     }
 
-    /// The short names, as a poster is narrow.
-    private static func shortLine(of game: SportsGame) -> String {
-        guard let sides = game.sides else { return game.title }
-        return L10n.format(
-            "tvos_sports_game_line", fallback: "%1$s at %2$s", sides.first.shortName, sides.second.shortName
-        )
+    /// "Today 3:30 PM", "Tomorrow 3:30 PM"; any other day with its date.
+    private static func nearDayAndTime(_ date: Date, now: Date) -> String {
+        let calendar = Calendar.current
+        let day: String
+        if calendar.isDate(date, inSameDayAs: now) {
+            day = today
+        } else if let next = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: next) {
+            day = tomorrow
+        } else {
+            return dayAndTime(date)
+        }
+        // `now: date` leaves the weekday out.
+        return L10n.format("tvos_sports_day_time", fallback: "%1$s %2$s", day, time(date, now: date))
     }
 
     /// Always with the date, as on Android: a fight can be weeks away.
@@ -383,9 +429,13 @@ extension SportsWords {
         game.competitionName ?? SportsLeague.league(forKey: game.leagueKey)?.displayName ?? ""
     }
 
-    /// What VoiceOver says of a poster.
-    static func spoken(_ poster: SportsPoster, line: SportsPosterLine, isStarred: Bool, now: Date) -> String {
-        [title(of: poster), text(for: line, now: now), isStarred ? starred : nil].compactMap { $0 }.joined(separator: ", ")
+    /// What VoiceOver says of a poster: all that it shows, and no more, with the full names of the teams.
+    static func spoken(_ poster: SportsPoster, face: SportsPosterFace, isStarred: Bool) -> String {
+        let parts = [
+            title(of: poster), face.isLive ? liveMark : nil, face.teams.map { line($0.first, $0.second) } ?? face.event,
+            face.score, face.competition, face.when, isStarred ? starred : nil,
+        ]
+        return parts.compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -612,6 +662,8 @@ extension SportsWords {
 
     private static func text(for reason: SportsChannelReason) -> String {
         switch reason {
+        case .unclear:
+            return L10n.string("tvos_sports_reason_unclear", fallback: "May be another game")
         case .guide:
             return L10n.string("sports_reason_guide", fallback: "Guide lists this game")
         case .channelName:

@@ -1,7 +1,7 @@
 import Foundation
 import SportsCore
 
-/// The line under a poster's title.
+/// What a poster of the start page says of its sport.
 enum SportsPosterLine: Hashable, Sendable {
     /// Nothing can be said: it was not read, or a read of it failed.
     case empty
@@ -10,9 +10,18 @@ enum SportsPosterLine: Hashable, Sendable {
     case game(SportsGame)
     case event(title: String, start: Date?, isTimeKnown: Bool)
 
-    /// `next`: what the poster's reads brought; nil while none has landed.
-    init(_ next: SportsPosterNext?) {
+    /// `next`: what the poster's reads brought; nil while none has landed. The game with `liveCardGameID` stands on the large
+    /// card only: the poster shows the next other one it has read, `starredSoccer` leagues first.
+    init(_ next: SportsPosterNext?, without liveCardGameID: String? = nil, starredSoccer: Set<String> = []) {
         switch next?.next {
+        case .game(let game) where game.id == liveCardGameID:
+            let others = (next?.games ?? []).filter { $0.id != game.id }
+            // The same choice as `SportsFeedReader.posterNext`.
+            let other = game.leagueKey.hasPrefix("soccer/")
+                ? others.groupedBySoccerLeague(starred: starredSoccer).lazy.compactMap(\.games.nextGame).first
+                : others.nextGame
+            // Not `noGames`: there is one, on the large card.
+            self = other.map { $0.state == .live ? .live($0) : .game($0) } ?? .empty
         case .game(let game):
             self = game.state == .live ? .live(game) : .game(game)
         case .event(let title, let start, let isTimeKnown):
@@ -22,11 +31,6 @@ enum SportsPosterLine: Hashable, Sendable {
             self = SportsReadStatus(marks: next?.marks ?? []).isComplete ? .noGames : .empty
         }
     }
-
-    var isLive: Bool {
-        if case .live = self { return true }
-        return false
-    }
 }
 
 /// The logo of a poster at ESPN. The app brings none along.
@@ -35,17 +39,16 @@ struct SportsPosterPicture: Hashable, Sendable {
     /// Drawn on a white circle, as its colours do not stand out from the poster's.
     let hasPlate: Bool
 
-    /// Nil for the sports ESPN has no logo of: they show a symbol.
+    /// Nil for the sports that show a symbol: ESPN has no logo of them, and of Fútbol only that of the World Cup.
     init?(posterKey: String) {
         let path: String
         switch posterKey {
-        case "futbol": path = "/i/leaguelogos/soccer/500/4.png"
         case "cfb": path = "/redesign/assets/img/icons/NCAASports_Football.png"
         case "nfl", "nba", "mlb", "nhl", "f1": path = "/i/teamlogos/leagues/500/\(posterKey).png"
         default: return nil
         }
         guard let url = URL(string: "https://a.espncdn.com" + path) else { return nil }
         self.url = url
-        hasPlate = posterKey == "futbol" || posterKey == "f1"
+        hasPlate = posterKey == "f1"
     }
 }

@@ -41,6 +41,9 @@ final class SportsData {
     /// Called while the start page is open: after each poster, after the whole load and after a change of the settings.
     @ObservationIgnored var startPageChanged: @MainActor () -> Void = {}
 
+    /// The game on the large card, or the one it is about to show. Its sport's poster does not repeat it.
+    @ObservationIgnored var largeCardGameID: String?
+
     @ObservationIgnored private let reader: SportsFeedReader
     @ObservationIgnored private let fightReplays: FightReplaySource
     @ObservationIgnored private let memory: SportsSessionMemory
@@ -53,6 +56,8 @@ final class SportsData {
     @ObservationIgnored private var isPlayerUp = false
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var load: Task<Void, Never>?
+    /// Looks for the game after that of the large card.
+    @ObservationIgnored private var laterGame: Task<Void, Never>?
     @ObservationIgnored private var teamPicker: Task<SportsRead<[SportsTeam]>, Never>?
     /// Goes up with every load and every stop, so that a late result is known as one.
     @ObservationIgnored private var loadNumber = 0
@@ -103,6 +108,7 @@ final class SportsData {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         loop?.cancel()
         load?.cancel()
+        laterGame?.cancel()
         teamPicker?.cancel()
     }
 }
@@ -169,6 +175,25 @@ extension SportsData {
         SportsPoster.all.allSatisfy { $0.page == .fight || landedPosters.contains($0.key) }
     }
 
+    /// The large card is about to show the game `id`. When its poster has no other one, later days are read for it now; the
+    /// loads after this one do it by themselves.
+    func prepareLargeCard(gameID id: String) {
+        largeCardGameID = id
+        guard isStartPageRead, let poster = SportsPoster.all.first(where: {
+            $0.page == .teamLeague && posters[$0.key]?.hasOnly(gameID: id) == true
+        }) else { return }
+        let number = loadNumber
+        laterGame?.cancel()
+        laterGame = Task { [weak self, reader, settings, zone = zone()] in
+            let next = await reader.posterNext(poster, starredSoccer: settings.starredSoccerLeagues, zone: zone) { id }
+            guard !Task.isCancelled, let self else { return }
+            self.laterGame = nil
+            self.land(next, posterKey: poster.key, load: number)
+        }
+    }
+
+    var isPreparingLargeCard: Bool { laterGame != nil }
+
     private var mayRead: Bool {
         page != nil && isInFront && !isPlayerUp && isSwitchOn()
     }
@@ -178,6 +203,8 @@ extension SportsData {
         loop = nil
         load?.cancel()
         load = nil
+        laterGame?.cancel()
+        laterGame = nil
         teamPicker?.cancel()
         teamPicker = nil
         loadNumber += 1
@@ -250,6 +277,7 @@ extension SportsData {
             let content = await Self.content(
                 of: page, settings: settings, last: posters, reader: reader, fightReplays: fightReplays, now: now, zone: zone,
                 force: force,
+                largeCardGameID: { self?.largeCardGameID },
                 onPoster: { key, next in self?.land(next, posterKey: key, load: number) },
                 onCards: { self?.land(cards: $0, load: number) }
             )
@@ -273,6 +301,7 @@ extension SportsData {
     private nonisolated static func content(
         of page: SportsDataPage, settings: SportsSettings, last: [String: SportsPosterNext], reader: SportsFeedReader,
         fightReplays: @escaping FightReplaySource, now: @Sendable () -> Date, zone: TimeZone, force: Bool,
+        largeCardGameID: @escaping @MainActor @Sendable () -> String?,
         onPoster: @escaping @MainActor @Sendable (String, SportsPosterNext) -> Void,
         onCards: @escaping @MainActor @Sendable (SportsFightPage) -> Void
     ) async -> Content {
@@ -283,7 +312,7 @@ extension SportsData {
                     group.addTask {
                         let next = await reader.posterNext(
                             poster, starredSoccer: settings.starredSoccerLeagues, lastGames: last[poster.key]?.games ?? [],
-                            zone: zone, force: force
+                            zone: zone, force: force, largeCardGameID: { await largeCardGameID() }
                         )
                         await onPoster(poster.key, next)
                     }

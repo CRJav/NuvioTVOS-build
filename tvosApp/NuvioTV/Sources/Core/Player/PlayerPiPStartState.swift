@@ -45,10 +45,16 @@ enum PlayerPiPStartRefusal {
         return isInProgress ? "already starting or active" : nil
     }
 
+    /// The sentence a refused press shows.
+    enum Message: Equatable { case recording, replay }
+
     /// 2.4 T83: words for a glass recording on the software path, where tvOS never offers Picture in Picture.
-    /// Every other reason may pass by itself, so it stays silent, as do films, live channels and the switch off.
-    static func showsRecordingMessage(reason: String?, contentID: String?, glassSwitchOn: Bool) -> Bool {
-        glassSwitchOn && reason == softwarePathReason
-            && (contentID?.lowercased().hasPrefix("dvr:recording:") ?? false)
+    /// 2.6.1 T1: also for what Sports plays of a finished game, a replay or a play from start (ids of `SportsFilm`).
+    /// Every other reason may pass by itself, so it stays silent, as do films, live channels, the guide's own
+    /// play from start and the switch off.
+    static func message(reason: String?, contentID: String?, glassSwitchOn: Bool) -> Message? {
+        guard glassSwitchOn, reason == softwarePathReason, let id = contentID?.lowercased() else { return nil }
+        if id.hasPrefix("dvr:recording:") { return .recording }
+        return id.hasPrefix("sports:replay:") || id.hasPrefix("catchup:sports:") ? .replay : nil
     }
 }

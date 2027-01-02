@@ -51,7 +51,7 @@ struct SportsMyTeamsPage: View {
                 game: game, visibility: model.data.visibility, isFinding: model.opener.findingGameID == game.id, form: .list
             )
         }
-        .buttonStyle(SportsGameCardStyle())
+        .buttonStyle(SportsGameCardStyle(edge: SportsCardLook.edge))
         .focused(focus, equals: .item(game.id))
     }
 

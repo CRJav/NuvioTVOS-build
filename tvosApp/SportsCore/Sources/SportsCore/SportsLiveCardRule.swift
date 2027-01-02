@@ -23,7 +23,7 @@ public enum SportsLiveCardRule {
         var entries: [Entry] = []
         for (place, poster) in SportsPoster.ordered(starred: starredSports).enumerated() where poster.page != .fight {
             for game in games[poster.key] ?? [] where game.state == .live && seen.insert(game.id).inserted {
-                let isStarred = starredSports.contains(poster.key) || starredSoccer.contains(game.leagueKey)
+                let isStarred = isStarred(game, posterKey: poster.key, starredSports: starredSports, starredSoccer: starredSoccer)
                 entries.append(Entry(game: game, ranks: [game.isFollowed(in: followed) ? 0 : 1, isStarred ? 0 : 1, place]))
             }
         }
@@ -32,6 +32,21 @@ public enum SportsLiveCardRule {
             return (lhs.game.start, lhs.game.id) < (rhs.game.start, rhs.game.id)
         }
         .map(\.game)
+    }
+
+    /// Whether the card shows a star: a followed team plays in the game, or its sport or its soccer league is starred.
+    public static func hasStar(
+        _ game: SportsGame, followed: [FollowedSportsTeam], starredSports: Set<String>, starredSoccer: Set<String>
+    ) -> Bool {
+        let posterKey = SportsPoster.poster(forLeagueKey: game.leagueKey)?.key
+        return game.isFollowed(in: followed)
+            || isStarred(game, posterKey: posterKey, starredSports: starredSports, starredSoccer: starredSoccer)
+    }
+
+    private static func isStarred(
+        _ game: SportsGame, posterKey: String?, starredSports: Set<String>, starredSoccer: Set<String>
+    ) -> Bool {
+        posterKey.map(starredSports.contains) == true || starredSoccer.contains(game.leagueKey)
     }
 
     /// The first of `candidates` with a sure channel, asked one at a time; the games after it are not asked. When none of the

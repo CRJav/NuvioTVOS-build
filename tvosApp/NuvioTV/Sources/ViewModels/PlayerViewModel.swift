@@ -1486,6 +1486,7 @@ class PlayerViewModel: ObservableObject {
 
     /// Reads the engine's error while it is still there. A later path of the same failure may find none: the first stays.
     private func noteProviderFilmFailure() {
+        noteSportsPlayFromStartFailure() // 2.6.1 T4.1: the guard below leaves every film from Sports out
         guard let url = activeStreamURL, let copy = activeProviderFilmCopy,
               ![.library, .game].contains(IPTVFilmStart.shared.kind(of: url)) else { return }
         let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
@@ -1493,6 +1494,48 @@ class PlayerViewModel: ObservableObject {
         guard sentence != nil || providerFilmFailure?.url != url else { return }
         let httpStatus = info.flatMap { LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode) }
         providerFilmFailure = (url, sentence, httpStatus)
+    }
+
+    // MARK: A play from start of Sports (2.6.1 T4.1)
+
+    /// Its address, nil for every other stream.
+    private var sportsPlayFromStartURL: String? {
+        guard isGameFilm, let url = activeStreamURL,
+              SportsPlayFromStartTrace.shared.isPlayFromStart(url) else { return nil }
+        return url
+    }
+
+    /// Its outcome line, and the words for a programme the provider does not have. Every other status keeps its error.
+    private func noteSportsPlayFromStartFailure() {
+        guard let url = sportsPlayFromStartURL else { return }
+        let info = activeEngineKind == .aether ? aetherController?.engine.errorInfo : nil
+        let httpStatus = info.flatMap { LiveTVGlassOpenFailureKind.httpStatus(kind: $0.kind, underlyingCode: $0.underlyingCode) }
+        let trace = SportsPlayFromStartTrace.shared
+        trace.failed(url, httpStatus: httpStatus, kind: info?.kind.rawValue ?? (activeEngineKind == .mpv ? "mpv" : "unknown"))
+        guard let sentence = trace.notFoundSentence(url, httpStatus: httpStatus) else { return }
+        providerFilmFailure = (url, sentence, httpStatus)
+    }
+
+    /// The engine's own clock beside the shown one, as it is.
+    private func sportsPlayFromStartPosition() -> SportsPlayFromStartTrace.Position {
+        var position = SportsPlayFromStartTrace.Position(
+            shown: clock.position, length: clock.duration,
+            controllerMs: engine.positionMs, controllerLengthMs: engine.durationMs,
+            isCoherent: engine.hasCoherentTimeSample, backend: activeEngineKind == .aether ? "aether" : "mpv"
+        )
+        if activeEngineKind == .aether, let controller = aetherController {
+            let aether = controller.engine
+            position.engine = aether.clock.currentTime
+            position.source = aether.clock.sourceTime
+            position.engineLength = aether.duration
+            position.item = aether.currentAVPlayer.map { CMTimeGetSeconds($0.currentTime()) }
+            position.shift = aether.playlistShiftSeconds
+            position.isSequential = aether.isSequentialOrigin
+            position.didRecover = controller.didRecoverWithSequentialOrigin
+            position.route = aether.videoRoute.rawValue
+            position.decode = aether.playbackBackend.rawValue
+        }
+        return position
     }
 
     private static let providerFilmLooks = 10
@@ -1598,6 +1641,11 @@ class PlayerViewModel: ObservableObject {
             didApplyResume = resume > 5
         }
         retryPlaybackStartup(resumePosition: resume)
+        // 2.6.1 T4.1: after it, for it reports the failure before once more while it changes the controller.
+        if let url = sportsPlayFromStartURL {
+            SportsPlayFromStartTrace.shared.opened(url)
+            if sessionCoordinator.lastLoadError != nil { noteSportsPlayFromStartFailure() }
+        }
     }
 
     /// `resumePosition` nil: where the failed request started.
@@ -5461,6 +5509,12 @@ class PlayerViewModel: ObservableObject {
             && (c.hasFirstFrameReadyForDisplay || (c.isPlayerPlaying && !c.isPlayerLoading && positionAdvanced
                 && (c.videoFrameSize != .zero || c.durationMs > 0)))
         if isPresentingFrames {
+            // 2.6.1 T4.1: not by `hasRenderedFirstFrame`, which a pause before the picture sets too.
+            if let url = sportsPlayFromStartURL {
+                let trace = SportsPlayFromStartTrace.shared
+                trace.pictureShown(url)
+                if trace.takesPosition(url) { trace.note(sportsPlayFromStartPosition()) }
+            }
             if !hasRenderedFirstFrame {
                 hasRenderedFirstFrame = true
                 if let meta = activeMeta {
@@ -5548,6 +5602,7 @@ class PlayerViewModel: ObservableObject {
         } else {
             engineStatus = .paused
         }
+        if case .error = engineStatus { noteSportsPlayFromStartFailure() } // 2.6.1 T4.1: an error no load reported
         // First real frames/audio — disarm the load watchdog. Keyed off the raw
         // engine status so the mapping below can't hide the start.
         // A frame or a moving position only: "playing" and a resume's start position both
@@ -6482,6 +6537,10 @@ class PlayerViewModel: ObservableObject {
 
     private func shutdown(preservingPictureInPicture: Bool) {
         guard !didShutdown else { return }
+        // 2.6.1 T4.1: while the engine still has its clock.
+        if let url = sportsPlayFromStartURL, SportsPlayFromStartTrace.shared.left(url) {
+            SportsPlayFromStartTrace.shared.note(sportsPlayFromStartPosition())
+        }
         if preservingPictureInPicture && PictureInPictureManager.shared.isPictureInPictureActive {
             // Keep playback and session alive for PiP
             pollTimer?.invalidate()
@@ -14720,15 +14779,23 @@ class PlayerViewModel: ObservableObject {
             return
         }
         let refusal = PictureInPictureManager.shared.startPictureInPicture()
-        if PlayerPiPStartRefusal.showsRecordingMessage(
+        switch PlayerPiPStartRefusal.message(
             reason: refusal,
             contentID: activeMeta?.id,
             glassSwitchOn: LiveTVGlassSwitch.isOn(profileID: ProfileSettings.activeProfileID)
         ) {
+        case .recording?:
             showPlayerToast(L10n.string(
                 "player_pip_unavailable_recording",
                 fallback: "Picture in Picture isn't available for this recording"
             ))
+        case .replay?:
+            showPlayerToast(L10n.string(
+                "player_pip_unavailable_replay",
+                fallback: "Picture in Picture isn't available for this replay"
+            ))
+        case nil:
+            break
         }
     }
 

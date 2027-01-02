@@ -188,6 +188,20 @@ final class LiveTVGlassMultiviewController: ObservableObject {
         }
     }
 
+    /// 2.6.1 T5: our tiles on provider `sourceID` for `LiveTVGlassFreeConnection`. `id`, the tile a Replace ends, gives a
+    /// connection back only while it has one: not when it failed, was released or has not opened yet.
+    func ownStreams(sourceID: UUID, replacing id: Int? = nil) -> LiveTVGlassFreeConnection.OwnStreams {
+        var own = LiveTVGlassFreeConnection.OwnStreams()
+        for tile in tiles.values where tile.channel.sourceID == sourceID {
+            if tile.id != id {
+                own.staying += 1
+            } else if activePanes.contains(tile.id), tile.status == .playing || tile.status == .loading {
+                own.ending += 1
+            }
+        }
+        return own
+    }
+
     /// The pane's own view, for the screen to host.
     func playerView(for id: Int) -> AetherPlayerView? {
         panes[id]?.playerView

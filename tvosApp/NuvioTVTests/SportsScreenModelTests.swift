@@ -173,6 +173,92 @@ final class SportsScreenModelTests: XCTestCase {
         XCTAssertNil(memory.noteReachable(true), "the viewer left afterwards")
     }
 
+    // MARK: The second after the page is back
+
+    private typealias Places = [SportsFocusReturn.Place]
+
+    /// One place per look, until the watch says stop. The steps, and the line of the export.
+    private func watch(
+        _ places: Places, wanted: SportsFocusKey? = .item("7"), viewer: SportsFocusReturn.ViewerMove? = nil, from: Int = 0,
+        coveredFrom: Int = .max
+    ) -> (steps: [SportsFocusReturn.Step], line: String) {
+        var watch = SportsFocusReturn(wanted: wanted)
+        var steps: [SportsFocusReturn.Step] = []
+        for (index, place) in places.enumerated() {
+            steps.append(watch.look(
+                at: SportsFocusReturn.lookTimes[index], place: place, viewerMove: index >= from ? viewer : nil,
+                isReachable: index < coveredFrom
+            ))
+            if steps.last == .stop { break }
+        }
+        return (steps, watch.line(wasCut: false))
+    }
+
+    func testAHighlightThatStaysIsLeftAlone() {
+        let (steps, line) = watch(Places(repeating: .wanted, count: 7))
+        XCTAssertEqual(steps, Array(repeating: .wait, count: 7))
+        XCTAssertEqual(line, "return wanted=item looks=0.10:wanted,0.25:wanted,0.40:wanted,0.55:wanted,0.70:wanted,0.85:wanted,"
+            + "1.00:wanted again=0 viewer=no end=stayed")
+    }
+
+    func testAHighlightTakenAwayIsClaimedAgainAtMostTwice() {
+        let fixtures = SportsFocusReturn.Place.page(.tab(.fixtures))
+        let once = watch([.wanted, .wanted, fixtures, .wanted, .wanted, .wanted, .wanted])
+        XCTAssertEqual(once.steps, [.wait, .wait, .claimAgain, .wait, .wait, .wait, .wait])
+        XCTAssertTrue(once.line.hasSuffix("again=1 viewer=no end=stayed"), once.line)
+
+        XCTAssertEqual(watch([.wanted, fixtures, .wanted, .nothing, .wanted, fixtures, fixtures]).steps,
+                       [.wait, .claimAgain, .wait, .claimAgain, .wait, .wait, .wait], "the third time it stays there")
+        XCTAssertEqual(watch([.wanted, .wanted, .wanted, .wanted, .wanted, .wanted, fixtures, fixtures]).steps,
+                       [.wait, .wait, .wait, .wait, .wait, .wait, .claimAgain, .wait], "nothing is claimed after the second")
+    }
+
+    func testAClaimThatNeverLandsHasTimeAndEnds() {
+        for place in [SportsFocusReturn.Place.page(.tab(.fixtures)), .bar, .outside] {
+            let (steps, line) = watch(Places(repeating: place, count: 7))
+            XCTAssertEqual(steps, [.wait, .claimAgain, .wait, .claimAgain, .wait, .wait, .wait])
+            XCTAssertTrue(line.hasSuffix("again=2 viewer=no end=elsewhere"), line)
+        }
+    }
+
+    func testACardThatIsGoneIsGivenUp() {
+        let (steps, line) = watch(Places(repeating: .nothing, count: 7), wanted: .liveCard)
+        XCTAssertEqual(steps.filter { $0 == .claimAgain }.count, 2)
+        XCTAssertEqual(steps.last, .wait, "the screen then gives the highlight its first place")
+        XCTAssertTrue(line.hasPrefix("return wanted=liveCard looks=0.10:nothing,"), line)
+    }
+
+    func testTheViewerAlwaysWins() {
+        for move in [SportsFocusReturn.ViewerMove.direction, .key, .ok] {
+            let (steps, line) = watch([.wanted, .page(.item("8"))], viewer: move, from: 1)
+            XCTAssertEqual(steps, [.wait, .stop])
+            XCTAssertEqual(line, "return wanted=item looks=0.10:wanted,0.25:item again=0 viewer=\(move.rawValue) end=viewer")
+            XCTAssertEqual(watch([.nothing, .nothing], viewer: move).steps, [.stop], "before the claim landed")
+            XCTAssertEqual(watch([.wanted, .page(.allSports), .page(.allSports)], viewer: move, from: 2).steps,
+                           [.wait, .claimAgain, .stop], "after it was claimed again")
+        }
+    }
+
+    func testNobodyIsPulledOutOfTheBarOrTheSidebar() {
+        for place in [SportsFocusReturn.Place.bar, .outside] {
+            XCTAssertEqual(watch([.wanted, place, place, place, place, place, place]).steps, Array(repeating: .wait, count: 7))
+        }
+    }
+
+    func testAPageCoveredAgainEndsTheWatch() {
+        let (steps, line) = watch([.wanted, .nothing], coveredFrom: 1)
+        XCTAssertEqual(steps, [.wait, .stop])
+        XCTAssertTrue(line.hasSuffix("end=covered"), line)
+        XCTAssertTrue(SportsFocusReturn(wanted: nil).line(wasCut: true).hasSuffix("end=cut"))
+    }
+
+    func testWithoutACardItOnlyLooks() {
+        let (steps, line) = watch(Places(repeating: .page(.team("football/nfl/12")), count: 7), wanted: nil)
+        XCTAssertEqual(steps, Array(repeating: .wait, count: 7))
+        XCTAssertTrue(line.hasPrefix("return wanted=none looks=0.10:team,0.25:team,"), line)
+        XCTAssertFalse(line.contains("nfl"))
+    }
+
     func testWhatHoldsTheHighlight() {
         var memory = SportsFocusMemory()
         _ = memory.noteReachable(true)
@@ -431,5 +517,21 @@ final class SportsScreenModelTests: XCTestCase {
         XCTAssertFalse(first === model("a"))
         models.keepOnly(nil)
         XCTAssertFalse(second === model("b"))
+    }
+
+    func testTheRowAboveAPill() {
+        XCTAssertEqual(SportsFocusKey.tab(.fixtures).entryRowAbove(isSoccer: false), .sports)
+        XCTAssertEqual(SportsFocusKey.tab(.teams).entryRowAbove(isSoccer: false), .sports)
+        XCTAssertEqual(SportsFocusKey.fightCategory(nil).entryRowAbove(isSoccer: false), .sports)
+        XCTAssertEqual(SportsFocusKey.tab(.teams).entryRowAbove(isSoccer: true), .leagues)
+        for filter in SportsFixtureFilter.allCases {
+            XCTAssertEqual(SportsFocusKey.filter(filter).entryRowAbove(isSoccer: false), .sports)
+            XCTAssertEqual(SportsFocusKey.filter(filter).entryRowAbove(isSoccer: true), .leagues)
+        }
+        XCTAssertEqual(SportsFocusKey.soccerLeague("any").entryRowAbove(isSoccer: true), .sports)
+        // Up from the row of sports is the sidebar's, and a card has the tabs above it.
+        XCTAssertNil(SportsFocusKey.sport("nfl").entryRowAbove(isSoccer: false))
+        XCTAssertNil(SportsFocusKey.allSports.entryRowAbove(isSoccer: true))
+        XCTAssertNil(SportsFocusKey.item("game").entryRowAbove(isSoccer: false))
     }
 }

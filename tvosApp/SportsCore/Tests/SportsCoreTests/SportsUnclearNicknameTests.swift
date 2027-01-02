@@ -145,8 +145,8 @@ final class SportsUnclearNicknameTests: XCTestCase {
             "World Series Game Seven Yankees at Red Sox", "AL East Yankees at Red Sox", "7:05 p.m. N.Y. Yankees at Bosworth Red Sox",
         ], listed: ["World Series Game One Yankees at Red Sox", "MLB DH Yankees at Red Sox", "AVC Yankees at Red Sox"])
         check(Places.game(Places.nba, "Lakers", "Celtics"), sure: [
-            "8:30 p.m. L.A. Lakers vs. Bosworth Celtics", "7:30 p.m. L.A. Lakers at Bosworth", "Christmas Day Lakers at Celtics", "[L] Lakers at Celtics",
-        ], listed: ["NBA Playoffs 1st Rd. Lakers vs Celtics", "NBA LP Lakers vs Celtics"])
+            "8:30 p.m. L.A. Lakers vs. Bosworth Celtics", "7:30 p.m. L.A. Lakers at Bosworth", "Christmas Day Lakers at Celtics",
+        ], listed: ["NBA Playoffs 1st Rd. Lakers vs Celtics", "NBA LP Lakers vs Celtics", "[L] Lakers at Celtics"])
         check(Places.game(Places.nhl, "Bruins", "Rangers"), sure: [
             "7:00 p.m. N.Y. Rangers vs. Bosworth Bruins", "7 p.m.: N.Y. Rangers at Bruins",
         ], listed: ["NHL 1st Rd. Bruins at Rangers", "NHL Center Ice Bruins at Rangers", "SNW Bruins at Rangers"])
@@ -206,11 +206,11 @@ final class SportsUnclearNicknameTests: XCTestCase {
         XCTAssertEqual(guessed.sureKeys, ["guessed"])
         XCTAssertEqual(press(guessed), .play("guessed"))
 
-        // Behind a plain channel of the network.
+        // Behind a plain channel of the network, whatever the points.
         XCTAssertEqual(ranked(game, [
             Samples.channel("unclear", "Hilltop Eagles at Cardinals", "Hilltop Eagles at Cardinals"), Samples.channel("guide", "Channel A", "Hilltop Eagles at Cardinals"),
             Samples.channel("network", "ESPN", "SportsCenter"),
-        ]).map(\.score), [50, 40, 30])
+        ]).map(\.score), [40, 50, 30])
     }
 
     func testNameAndGuideAreJudgedTogether() {
@@ -263,14 +263,15 @@ final class SportsUnclearNicknameTests: XCTestCase {
     // MARK: Networks
 
     func testANetworkWithOneGameCountsBeforeTheServiceNamedBesideIt() {
-        for (linear, service, name) in [
-            ("ABC", "ESPN UNLTD", "ESPN UNLTD 307: ABC: Dallas at Florida"), ("CBS", "Paramount+", "CBS (Paramount+) Houston"),
-            ("NBC", "Peacock", "NBC (Peacock)"),
+        // Two bare places are sure only where the numbered service names the network it carries.
+        for (linear, service, name, isSure) in [
+            ("ABC", "ESPN UNLTD", "ESPN UNLTD 307: ABC: Dallas at Florida", true),
+            ("CBS", "Paramount+", "CBS (Paramount+) Houston", false), ("NBC", "Peacock", "NBC (Peacock)", false),
         ] {
             for broadcasts in [[linear, service], [service, linear]] {
                 let match = ranked(Places.game(Places.nhl, "Stars", "Panthers", on: broadcasts), [Samples.channel("x", name, "Dallas at Florida")]).first
                 XCTAssertEqual(match?.network, linear, "\(name) \(broadcasts)")
-                XCTAssertEqual(match?.isSure, true, "\(name) \(broadcasts)")
+                XCTAssertEqual(match?.isSure, isSure, "\(name) \(broadcasts)")
             }
         }
     }

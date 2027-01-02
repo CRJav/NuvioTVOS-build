@@ -13,6 +13,24 @@ extension SportsLeague {
         "soccer/conmebol.sudamericana": "5454",
     ]
 
+    /// The number of each league's logo at ESPN, which is not its id: from `leagues[0].logos` of its scoreboard. Each picture was
+    /// looked at on 2027-01-02. By hand: no answer the app reads holds them.
+    public static let soccerLogoNumbers: [String: Int] = [
+        "soccer/usa.1": 19, "soccer/mex.1": 22, "soccer/eng.1": 23, "soccer/eng.2": 24,
+        "soccer/esp.1": 15, "soccer/ita.1": 12, "soccer/ger.1": 10, "soccer/fra.1": 9,
+        "soccer/por.1": 14, "soccer/ned.1": 11, "soccer/sco.1": 45, "soccer/bel.1": 6,
+        "soccer/tur.1": 18, "soccer/uefa.champions": 2, "soccer/uefa.europa": 2310,
+        "soccer/uefa.europa.conf": 20296, "soccer/bra.1": 85, "soccer/arg.1": 1,
+        "soccer/col.1": 1543, "soccer/chi.1": 86, "soccer/uru.1": 1592, "soccer/per.1": 1813,
+        "soccer/ecu.1": 1944, "soccer/par.1": 1892, "soccer/conmebol.libertadores": 58,
+        "soccer/conmebol.sudamericana": 1208,
+    ]
+
+    /// The logo of a soccer league; nil for a league not in the table, which shows a ball.
+    public static func soccerLogoURL(forKey key: String) -> URL? {
+        soccerLogoNumbers[key].flatMap { URL(string: "https://a.espncdn.com/i/leaguelogos/soccer/500/\($0).png") }
+    }
+
     private static let soccerKeysByESPNID = Dictionary(
         soccerESPNIDs.map { ($0.value, $0.key) },
         uniquingKeysWith: { first, _ in first }

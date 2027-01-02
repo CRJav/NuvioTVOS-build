@@ -29,6 +29,10 @@ struct SportsPillRow: View {
     var shownID: String?
     /// The pill to enter on, from the visible ones in the order of the row; nil enables all.
     let entryID: ([String]) -> String?
+    /// Behind the row, for a highlight that comes from the row straight below.
+    var isEntranceOpen = false
+    /// Moves the highlight to the pill to enter on.
+    var onEntrance: (SportsFocusKey) -> Void = { _ in }
     let onPress: (SportsPill) -> Void
 
     private typealias T = LiveTVGlassTokens
@@ -68,6 +72,11 @@ struct SportsPillRow: View {
             .scrollTargetLayout()
         }
         .scrollClipDisabled()
+        .background {
+            SportsRowEntrance(isOpen: isEntranceOpen && entry != nil) {
+                if let pill = pills.first(where: { $0.id == entry }) { onEntrance(pill.key) }
+            }
+        }
         .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
             let ids = Set(ids)
             if visibleIDs != ids { visibleIDs = ids }
@@ -96,6 +105,28 @@ struct SportsPillRow: View {
     private func show(_ id: String?, in proxy: ScrollViewProxy, anchor: UnitPoint?) {
         guard let id else { return }
         withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: anchor) }
+    }
+}
+
+/// An unseen place for the highlight, as wide as the page, from which the page moves it on to the pill of the row above.
+///
+/// In the sidebar shell Up did not find that pill: it can stand far to the side, and the sidebar took the highlight. This
+/// place is straight above every pill of the row below, for a press and for a swipe. To be open only while the highlight is
+/// in that row: otherwise Down would stop here, and tvOS could put a highlight here that it has to place by itself.
+struct SportsRowEntrance: View {
+    let isOpen: Bool
+    let onEnter: () -> Void
+
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        Color.clear
+            // Stays open while it has the highlight, or tvOS would move that elsewhere before the page does.
+            .focusable(isOpen || isFocused)
+            .focused($isFocused)
+            .onChange(of: isFocused) { _, isFocused in
+                if isFocused { onEnter() }
+            }
     }
 }
 

@@ -8360,7 +8360,7 @@ private struct TVMainTabView: View {
         }
     }
 
-    /// Streaming Home top bar: Search (icon only), Home, Shows, Movies, My List, Live TV, Sports and Settings (icon only),
+    /// Streaming Home top bar: Search and Home (icon only), Shows, Movies, My List, Live TV, Sports and Settings (icon only),
     /// folders and collections; Watch Party and Downloads last, each only while it is the selected tab. Tags as in `standardTabs`.
     private var streamingTabs: some View {
         TabView(selection: activeTabBinding) {
@@ -8373,7 +8373,12 @@ private struct TVMainTabView: View {
                 }
                 .tag(TVTab.search)
             homeTabContent
-                .tabItem { Label(TVTab.home.title, systemImage: TVTab.home.symbol) }
+                .tabItem {
+                    // 2.6.1 T1: icon only, as Search, so the bar fits with Sports shown.
+                    Label(TVTab.home.title, systemImage: TVTab.home.symbol)
+                        .labelStyle(.iconOnly)
+                        .accessibilityLabel(TVTab.home.title)
+                }
                 .tag(TVTab.home)
             homeTabView(for: .shows, sectionFilter: .shows)
                 .tabItem { Label(TVTab.shows.title, systemImage: TVTab.shows.symbol) }

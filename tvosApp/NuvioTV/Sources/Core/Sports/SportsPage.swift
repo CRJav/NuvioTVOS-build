@@ -51,6 +51,24 @@ enum SportsFocusKey: Hashable, Sendable {
     case fightCategory(FightCategory?)
 }
 
+/// The rows of pills of a sport's page that the highlight enters on one chosen pill.
+enum SportsEntryRow {
+    case sports
+    /// Only on the soccer page.
+    case leagues
+}
+
+extension SportsFocusKey {
+    /// The row straight above the pill with this key on the page of a sport; nil where none is, and for what is no pill.
+    func entryRowAbove(isSoccer: Bool) -> SportsEntryRow? {
+        switch self {
+        case .tab, .filter: return isSoccer ? .leagues : .sports
+        case .soccerLeague, .fightCategory: return .sports
+        default: return nil
+        }
+    }
+}
+
 /// The items of a fight page. Their prefixes keep them apart from each other and from the id of any game.
 extension SportsFocusKey {
     static func fightCard(_ card: FightCard) -> SportsFocusKey {

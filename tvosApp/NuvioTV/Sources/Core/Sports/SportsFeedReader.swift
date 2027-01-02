@@ -160,13 +160,16 @@ extension SportsFeedReader {
 
     /// What a poster of the start page shows next. `starredSoccer` leagues come before the others. `lastGames` are those of the
     /// poster's last answer: the day of a soccer game that was still on is read too, as after midnight it is no longer today's.
+    /// `largeCardGameID` is the game on the large card, which a team league's poster does not repeat; it is asked for once the
+    /// league's first day with a game is there, as the card may choose meanwhile.
     nonisolated func posterNext(
-        _ poster: SportsPoster, starredSoccer: Set<String>, lastGames: [SportsGame] = [], zone: TimeZone, force: Bool = false
+        _ poster: SportsPoster, starredSoccer: Set<String>, lastGames: [SportsGame] = [], zone: TimeZone, force: Bool = false,
+        largeCardGameID: @Sendable () async -> String? = { nil }
     ) async -> SportsPosterNext {
         switch poster.page {
         case .teamLeague:
             guard let key = poster.leagueKeys.first else { return SportsPosterNext() }
-            return await teamLeagueNext(key, zone: zone, force: force)
+            return await teamLeagueNext(key, zone: zone, force: force, largeCardGameID: largeCardGameID)
         case .racing:
             let load = await gameDays(poster.leagueKeys.prefix(1).compactMap { Self.currentDay(leagueKey: $0) }, force: force)
             return SportsPosterNext(next: load.value.nextGame.map { .game($0) }, games: load.value, marks: load.marks)
@@ -236,8 +239,11 @@ extension SportsFeedReader {
     // MARK: Parts of the loads
 
     /// Day after day until one has a game on or to come: the scoreboard without a day holds nothing to come once its games
-    /// have ended, so it is only the last resort.
-    private nonisolated func teamLeagueNext(_ leagueKey: String, zone: TimeZone, force: Bool) async -> SportsPosterNext {
+    /// have ended, so it is only the last resort. When the large card has the only game, it goes on through the same days until
+    /// there is another.
+    private nonisolated func teamLeagueNext(
+        _ leagueKey: String, zone: TimeZone, force: Bool, largeCardGameID: @Sendable () async -> String?
+    ) async -> SportsPosterNext {
         var result = SportsPosterNext()
         func nextGame(_ request: Request?) async -> SportsGame? {
             guard let request else { return nil }
@@ -250,6 +256,14 @@ extension SportsFeedReader {
         var next = await SportsFixtureFilter.firstAnswer(over: days) { await nextGame(Self.day($0, leagueKey: leagueKey)) }
         if next == nil { next = await nextGame(Self.currentDay(leagueKey: leagueKey)) }
         result.next = next.map { .game($0) }
+
+        let cardGameID = await largeCardGameID()
+        // Each day read so far left one mark.
+        for day in days.dropFirst(result.marks.count) where result.hasOnly(gameID: cardGameID) {
+            _ = await nextGame(Self.day(day, leagueKey: leagueKey))
+            // The next game may be on the day that is missing, so none after it is named.
+            if result.marks.last?.failed == true { break }
+        }
         return result
     }
 

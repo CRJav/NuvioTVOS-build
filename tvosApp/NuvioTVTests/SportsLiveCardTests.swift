@@ -142,11 +142,11 @@ final class SportsLiveCardTests: XCTestCase {
 
     // MARK: What is asked
 
-    /// Every league as on a Saturday afternoon: American football is on, baseball starts in ten minutes, hockey plays on Monday,
+    /// Every league as on a Saturday afternoon: American football is on and has another game in the evening, baseball starts in ten minutes, hockey plays on Monday,
     /// basketball not this week.
     private func fillFeeds(_ feed: SportsFeedFake) {
         let none = SportsFeedText.games()
-        feed[nfl] = SportsFeedText.games(text("a"))
+        feed[nfl] = SportsFeedText.games(text("a"), SportsFeedText.game("evening", .scheduled, "2026-11-22T01:00Z"))
         feed["football/college-football/scoreboard?dates=20261121"] =
             SportsFeedText.games(SportsFeedText.game("c1", .finished, "2026-11-21T17:00Z"))
         feed["football/college-football/scoreboard?dates=20261122"] =
@@ -219,7 +219,7 @@ final class SportsLiveCardTests: XCTestCase {
         guard case .game(let on) = stage.model.data.posters["nfl"]?.next else { return XCTFail("no game") }
         XCTAssertEqual(on.state, .live)
 
-        // It ends; another one is played in the evening.
+        // It ends; the evening's is next.
         stage.feed[nfl] = SportsFeedText.games(
             text("a", .finished), SportsFeedText.game("evening", .scheduled, "2026-11-22T01:00Z")
         )
@@ -270,6 +270,105 @@ final class SportsLiveCardTests: XCTestCase {
         stage.model.setShown(true)
         await stage.loaded()
         XCTAssertEqual(stage.feed.asked.filter { $0.hasPrefix("soccer/") }, [soccerNextDay])
+        stage.model.setShown(false)
+    }
+
+    // MARK: The poster of the card's game
+
+    private let nflNextDay = "football/nfl/scoreboard?dates=20261122", nhlNextDay = "hockey/nhl/scoreboard?dates=20261122"
+
+    /// The game the poster shows beside the card.
+    private func posterGame(_ key: String, _ stage: Stage) -> String? {
+        switch SportsPosterLine(stage.model.data.posters[key], without: stage.card.game?.id) {
+        case .live(let game), .game(let game): game.id
+        default: nil
+        }
+    }
+
+    /// Game `a` is the only one today, the next day has `later`. Waits until only the next day is still held.
+    private func openWithALaterGame(_ stage: Stage) async {
+        stage.feed[nfl] = SportsFeedText.games(text("a"))
+        stage.feed[nflNextDay] = SportsFeedText.games(SportsFeedText.game("later", .scheduled, "2026-11-22T18:00Z"))
+        stage.feed.holdsRequests = true
+        stage.model.setShown(true)
+        await land(allBut: nflNextDay, poster: "none", stage)
+    }
+
+    func testThePosterAndTheCardChangeInOneStep() async {
+        let stage = makeStage()
+        await openWithALaterGame(stage)
+        await settle()
+        XCTAssertNil(stage.card.game, "the later day is not there yet")
+        XCTAssertEqual(posterGame("nfl", stage), "a")
+        stage.feed.release(nflNextDay)
+        await stage.shows("a")
+        XCTAssertEqual(posterGame("nfl", stage), "later")
+
+        // A minute later it is read again, and stays while it is.
+        stage.feed.takeAsked()
+        stage.feed.now += 60
+        stage.model.data.readIfDue()
+        await waitUntil("the day") { stage.feed.held.contains(nfl) }
+        XCTAssertEqual(posterGame("nfl", stage), "later")
+        stage.feed.holdsRequests = false
+        stage.feed.release()
+        await stage.loaded()
+        XCTAssertEqual(posterGame("nfl", stage), "later")
+        XCTAssertEqual(stage.feed.count(nflNextDay), 0)
+        stage.model.setShown(false)
+    }
+
+    func testASlowLaterDayHoldsTheCardFourSecondsAtMost() async {
+        let stage = makeStage()
+        stage.waits.pass = true
+        await openWithALaterGame(stage)
+        await stage.shows("a")
+        XCTAssertNil(posterGame("nfl", stage), "the sport alone, never the card's game")
+        stage.feed.release(nflNextDay)
+        await waitUntil("the later game") { posterGame("nfl", stage) == "later" }
+        stage.model.setShown(false)
+    }
+
+    func testAFailedLaterDayLeavesTheSportAlone() async {
+        let stage = makeStage()
+        await showA(stage)
+        XCTAssertNil(posterGame("nfl", stage))
+        XCTAssertEqual(stage.feed.count(nflNextDay), 1)
+        stage.model.setShown(false)
+    }
+
+    func testThePostersFollowTheCardToItsNextGame() async {
+        let stage = makeStage()
+        stage.feed[nflNextDay] = SportsFeedText.games(SportsFeedText.game("later", .scheduled, "2026-11-22T18:00Z"))
+        stage.feed[nhlNextDay] = SportsFeedText.games(SportsFeedText.game("hockey", .scheduled, "2026-11-22T18:00Z"))
+        stage.feed[nhl] = SportsFeedText.games(text("c"))
+        await showA(stage)
+        XCTAssertEqual(posterGame("nfl", stage), "later")
+        XCTAssertEqual(posterGame("nhl", stage), "c")
+        XCTAssertEqual(stage.feed.count(nhlNextDay), 0, "its game is not on the card")
+
+        stage.feed[nfl] = SportsFeedText.games(text("a", .finished))
+        await stage.nextMinute()
+        await stage.shows("c")
+        XCTAssertEqual(posterGame("nfl", stage), "later")
+        XCTAssertEqual(posterGame("nhl", stage), "hockey")
+
+        stage.feed[nhl] = SportsFeedText.games(text("c", .finished))
+        await stage.nextMinute()
+        XCTAssertNil(stage.card.game)
+        XCTAssertNil(stage.model.data.largeCardGameID)
+        XCTAssertEqual(posterGame("nhl", stage), "hockey")
+        stage.model.setShown(false)
+    }
+
+    func testAChoiceThatIsCutOffLeavesNoGameBehind() async {
+        let stage = makeStage()
+        await openWithALaterGame(stage)
+        XCTAssertEqual(stage.model.data.largeCardGameID, "a")
+        stage.model.setCovered(true)
+        await settle()
+        XCTAssertNil(stage.model.data.largeCardGameID)
+        XCTAssertNil(stage.card.game)
         stage.model.setShown(false)
     }
 

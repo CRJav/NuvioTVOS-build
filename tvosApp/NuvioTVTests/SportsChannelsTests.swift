@@ -330,9 +330,9 @@ final class SportsChannelsTests: XCTestCase {
     }
 
     func testTheChooserGivesTheSurestReason() {
-        func reason(_ reasons: Set<SportsMatchReason>, _ network: String? = nil) -> SportsChannelReason {
+        func reason(_ reasons: Set<SportsMatchReason>, _ network: String? = nil, isUnclear: Bool = false) -> SportsChannelReason {
             SportsChannelReason(SportsChannelMatch(
-                key: "a", providerID: "1", channelName: "A", reasons: reasons, score: 1, network: network
+                key: "a", providerID: "1", channelName: "A", reasons: reasons, score: 1, network: network, isUnclear: isUnclear
             ))
         }
         XCTAssertEqual(reason([.network, .providerNetwork, .channelName, .guide], "ESPN"), .guide)
@@ -341,6 +341,10 @@ final class SportsChannelsTests: XCTestCase {
         XCTAssertEqual(reason([.providerNetwork]), .providerNetwork(nil))
         XCTAssertEqual(reason([.network], "ESPN"), .network("ESPN"))
         XCTAssertEqual(reason([]), .network(nil))
+        // Doubt comes before all of them.
+        for reasons: Set<SportsMatchReason> in [[.guide], [.channelName], [.network], [.network, .channelName, .guide]] {
+            XCTAssertEqual(reason(reasons, "ESPN", isUnclear: true), .unclear)
+        }
     }
 
     // MARK: A kept answer

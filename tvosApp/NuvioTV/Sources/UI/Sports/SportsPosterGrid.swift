@@ -14,23 +14,32 @@ struct SportsPosterGrid: View {
 
     private typealias T = LiveTVGlassTokens
 
+    @Environment(\.sportsNow) private var now
+
     /// One container and no rows of their own: a starred poster that changes its row stays the same view and keeps the
     /// highlight. Not lazy: a poster must be there when the highlight is claimed for it.
     var body: some View {
-        let starred = model.data.settings.starredSports
+        let settings = model.data.settings
         SportsPosterLayout(perRow: 5, spacing: T.spacingMD) {
             ForEach(model.posters, id: \.key) { poster in
                 Button { onOpen(poster) } label: {
                     SportsPosterTile(
-                        poster: poster, line: SportsPosterLine(model.data.posters[poster.key]),
-                        isStarred: starred.contains(poster.key)
+                        poster: poster, face: face(of: poster), isStarred: settings.starredSports.contains(poster.key)
                     )
                 }
-                .buttonStyle(SportsGameCardStyle())
+                .buttonStyle(SportsGameCardStyle(edge: SportsCardLook.edge))
                 .focused(focus, equals: .poster(poster.key))
             }
         }
         .focusSection()
+    }
+
+    private func face(of poster: SportsPoster) -> SportsPosterFace {
+        let line = SportsPosterLine(
+            model.data.posters[poster.key], without: model.liveCard.game?.id,
+            starredSoccer: model.data.settings.starredSoccerLeagues
+        )
+        return SportsWords.face(of: line, visibility: model.data.visibility, now: now)
     }
 }
 
@@ -56,141 +65,144 @@ private struct SportsPosterLayout: Layout {
     }
 }
 
-/// One poster, as Android's compact tile (SportsBrowseScreens.kt:888-958; points = dp x 2): the label of a button.
+/// One poster: its sport and star, below them only what `face` holds. The label of a button. The numbers are those of
+/// docs/reviews/phase2.6.1-card-look.html, for a tile 246 high.
 private struct SportsPosterTile: View {
     let poster: SportsPoster
-    let line: SportsPosterLine
+    let face: SportsPosterFace
     let isStarred: Bool
 
     private typealias T = LiveTVGlassTokens
 
-    private static let inset: CGFloat = 20
-    private static let topRowHeight: CGFloat = 32
-
-    @Environment(\.sportsNow) private var now
-
-    var body: some View {
-        VStack(spacing: 0) {
-            topRow
-                .frame(height: Self.topRowHeight)
-                .padding(.top, T.spacingSM)
-            // It gives way when the tile is low, the texts never do.
-            SportsPosterLogoArea(poster: poster)
-                .padding(.top, T.spacingXS)
-                .padding(.bottom, T.spacingXXS)
-            texts
-                .padding(.bottom, T.spacingSM)
-        }
-        .padding(.horizontal, Self.inset)
-        .foregroundColor(T.content)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(SportsPosterBackdrop(posterKey: poster.key))
-        .clipShape(RoundedRectangle(cornerRadius: T.cellCornerRadius, style: .continuous))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(SportsWords.spoken(poster, line: line, isStarred: isStarred, now: now))
-    }
-
-    private var topRow: some View {
-        HStack(spacing: 12) {
-            Text(SportsWords.group(of: poster))
-                .font(.system(size: T.labelSmallSize, weight: .semibold))
-                .opacity(0.75)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if line.isLive { liveMark }
-            if isStarred {
-                Image(systemName: "star.fill")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 32, height: 32)
-                    .foregroundColor(Color.sportsYellow)
-            }
-        }
-    }
-
-    private var liveMark: some View {
-        HStack(spacing: T.spacingXS) {
-            Circle()
-                .fill(Color.white)
-                .frame(width: 10, height: 10)
-            Text(SportsWords.liveMark)
-                .font(.system(size: T.labelSmallSize, weight: .bold))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, T.spacingSM)
-        .frame(height: Self.topRowHeight)
-        .background(Capsule().fill(SportsGameCard.liveFill))
-        .fixedSize()
-    }
-
-    private var texts: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(SportsWords.title(of: poster))
-                .font(.system(size: 32, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-            // Two lines high in every state, so that the title and logo never move.
-            Text(SportsWords.text(for: line, now: now) ?? " ")
-                .font(T.labelSmall)
-                .opacity(0.85)
-                .lineLimit(2, reservesSpace: true)
-                .multilineTextAlignment(.leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-// MARK: - Logo
-
-/// The logo as large as the room allows. A symbol until it is there, when it cannot be loaded, and for the sports without one.
-private struct SportsPosterLogoArea: View {
-    let poster: SportsPoster
-
+    private static let headTop: CGFloat = 12
+    private static let headHeight: CGFloat = 36
+    /// What a tile of 246 has below the head.
+    private static let restHeight: CGFloat = 246 - headTop - headHeight
     private static let plateShare: CGFloat = 0.72
+    /// That of the badge, as the cache keeps one picture per address.
     private static let maxPixelSize: CGFloat = 260
 
     var body: some View {
-        GeometryReader { geo in
-            content(height: min(geo.size.height, geo.size.width))
-                .frame(width: geo.size.width, height: geo.size.height)
-        }
-    }
-
-    @ViewBuilder
-    private func content(height: CGFloat) -> some View {
-        if let picture = SportsPosterPicture(posterKey: poster.key) {
-            if picture.hasPlate {
-                ZStack {
-                    Circle()
-                        .fill(Color.white)
-                        .shadow(color: .black.opacity(0.3), radius: 6, y: 3)
-                    logo(picture.url)
-                        .foregroundColor(.black)
-                        .frame(width: height * Self.plateShare, height: height * Self.plateShare)
-                }
-                .frame(width: height, height: height)
-            } else {
-                logo(picture.url)
-                    .frame(height: height)
-                    .shadow(color: .black.opacity(0.4), radius: 2, y: 4)
+        VStack(spacing: 0) {
+            head
+                .frame(height: Self.headHeight)
+                .padding(.top, Self.headTop)
+            GeometryReader { geo in
+                let extra = geo.size.height - Self.restHeight
+                // The picture gives way when the tile is low, the texts never do.
+                rest(missing: max(0, -extra))
+                    .padding(.top, max(0, extra / 2))
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
             }
-        } else {
-            symbol
-                .frame(height: height)
-                .shadow(color: .black.opacity(0.4), radius: 2, y: 4)
+        }
+        .padding(.horizontal, 16)
+        .foregroundColor(T.content)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if let colors = face.colors ?? SportsCardColors.fixed(posterKey: poster.key) { SportsCardBackground(colors: colors) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: T.cellCornerRadius, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(SportsWords.spoken(poster, face: face, isStarred: isStarred))
+    }
+
+    private var head: some View {
+        HStack(spacing: 10) {
+            SportsLeagueBadge(poster: poster, leagueKey: face.leagueKey, size: 36)
+            text(SportsWords.title(of: poster), size: 28, weight: .bold)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if isStarred { SportsCardStar() }
         }
     }
 
-    private func logo(_ url: URL) -> some View {
-        IPTVChannelLogoImage(url: url, maxPixelSize: Self.maxPixelSize) { symbol }
+    // MARK: - Below the head
+
+    /// Every line keeps its place while it is empty. `missing`: what the tile is lower than 246.
+    private func rest(missing: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if let teams = face.teams {
+                HStack(spacing: 12) {
+                    side(teams.first, circle: max(0, 94 - missing))
+                    side(teams.second, circle: max(0, 94 - missing))
+                }
+                .padding(.top, 4)
+                text(face.competition ?? "", size: 20, weight: .medium)
+                    .frame(height: 24)
+                    .padding(.top, 1)
+                line
+                    .padding(.top, 2)
+            } else if let event = face.event {
+                SportsPosterSymbol(icon: poster.icon, size: max(0, 64 - missing))
+                    .padding(.top, 4)
+                text(event, size: 22, weight: .semibold, lines: 2)
+                    .frame(height: 54, alignment: .top)
+                    .padding(.top, 10)
+                line
+                    .padding(.top, 25)
+            } else {
+                // From the head down to the line.
+                sportAlone(missing: missing)
+                    .frame(height: max(0, 157 - missing), alignment: .top)
+                line
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
-    private var symbol: some View {
-        Image(systemName: poster.icon.symbolName)
-            .resizable()
-            .scaledToFit()
+    private func side(_ team: SportsCompetitor, circle: CGFloat) -> some View {
+        VStack(spacing: 3) {
+            SportsTeamCircle(team: team, size: circle)
+            text(team.shortName, size: 25, weight: .semibold)
+                .frame(height: 29)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var line: some View {
+        HStack(spacing: 14) {
+            if face.isLive {
+                SportsCardPill(text: SportsWords.liveMark, isLive: true)
+                if let score = face.score { text(score, size: 26, weight: .bold) }
+            } else if let when = face.when {
+                text(when, size: 22, weight: .semibold)
+            }
+        }
+        .frame(height: 30)
+    }
+
+    private func text(_ text: String, size: CGFloat, weight: Font.Weight, lines: Int = 1) -> some View {
+        Text(text)
+            .font(.system(size: size, weight: weight))
+            .lineLimit(lines)
+            .minimumScaleFactor(SportsCardLook.minScale(size))
+            .multilineTextAlignment(.center)
+    }
+
+    // MARK: - The sport alone
+
+    /// The logo of its league, a symbol until it is there and for the sports without one.
+    @ViewBuilder
+    private func sportAlone(missing: CGFloat) -> some View {
+        if let picture = SportsPosterPicture(posterKey: poster.key) {
+            let size = max(0, 100 - missing)
+            logo(picture, size: picture.hasPlate ? size * Self.plateShare : size)
+                .frame(width: size, height: size)
+                .background(Circle().fill(picture.hasPlate ? Color.white : Color.clear))
+                .padding(.top, 20)
+        } else {
+            SportsPosterSymbol(icon: poster.icon, size: max(0, 80 - missing))
+                .padding(.top, 28)
+        }
+    }
+
+    private func logo(_ picture: SportsPosterPicture, size: CGFloat) -> some View {
+        IPTVChannelLogoImage(url: picture.url, maxPixelSize: Self.maxPixelSize) {
+            SportsPosterSymbol(icon: poster.icon, size: size)
+                .foregroundColor(picture.hasPlate ? .black : .white)
+        }
+        // It keeps its picture when the address changes.
+        .id(picture.url)
+        .frame(width: size, height: size)
     }
 }
 
@@ -212,30 +224,7 @@ extension SportsPosterIcon {
 
 // MARK: - Background
 
-/// The colour or gradient of a poster, a soft white glow behind its logo, and the glass wash (SportsBrowseScreens.kt:166-177,
-/// :737-756; SportsGlass.kt:109-113).
-private struct SportsPosterBackdrop: View {
-    let posterKey: String
-
-    /// Half the diagonal of Android's box of 160 dp.
-    private static let glowRadius: CGFloat = 226
-
-    var body: some View {
-        ZStack {
-            SportsPosterFill(posterKey: posterKey)
-            RadialGradient(
-                stops: [
-                    .init(color: Color.white.opacity(0.16), location: 0),
-                    .init(color: Color.white.opacity(0), location: 0.68),
-                ],
-                center: UnitPoint(x: 0.5, y: 0.44), startRadius: 0, endRadius: Self.glowRadius
-            )
-            LiveTVGlassTokens.fill
-        }
-    }
-}
-
-/// The colour or gradient alone; also of the sport's pill.
+/// The colour or gradient of a sport, behind its pill.
 struct SportsPosterFill: View {
     let posterKey: String
 

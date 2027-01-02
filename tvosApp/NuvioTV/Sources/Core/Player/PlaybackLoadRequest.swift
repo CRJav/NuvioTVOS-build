@@ -97,6 +97,9 @@ struct PlaybackLoadRequest: Equatable {
     var startupBenchmarkToken: UUID?
     /// Force sequential origin without byte range seeking (used to recover from origins that fabricate ranges).
     var forceSequentialOrigin: Bool = false
+    /// 2.6.1 T18: the length the first open found, for the open after it that reads from byte 0 and can't find one.
+    /// Only `reopenedFromByteZero` sets it.
+    private(set) var knownDurationSeconds: Double? = nil
     /// Glass Live TV (2.3 T1; Android P/LiveEnginePolicy.kt:15-29): AetherEngine only, no MPV fallback.
     var liveTVGlassAetherOnly: Bool = false
     /// Glass Library > Recordings (2.4 T59): a recording still being written plays an open-ended playlist, so
@@ -175,6 +178,19 @@ struct PlaybackLoadRequest: Equatable {
         self.forceSequentialOrigin = forceSequentialOrigin
         self.liveTVGlassAetherOnly = liveTVGlassAetherOnly
         self.opensGrowingRecording = opensGrowingRecording
+    }
+
+    /// The same stream read from byte 0, after its origin answered a range with other bytes. Without the length the
+    /// engine has none, and the player then doesn't follow its clock (2.6.1 T18). `lengthMs` 0: unknown.
+    func reopenedFromByteZero(positionMs: Int64, lengthMs: Int64) -> PlaybackLoadRequest {
+        var request = self
+        if positionMs > 0 { request.resumePositionSeconds = Double(positionMs) / 1000 }
+        request.forceSequentialOrigin = true
+        // A live stream and a recording still being written have no fixed length.
+        if !isLiveStream, !opensGrowingRecording, lengthMs > 0 {
+            request.knownDurationSeconds = Double(lengthMs) / 1000
+        }
+        return request
     }
 }
 
