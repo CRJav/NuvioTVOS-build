@@ -53,9 +53,9 @@ struct SportsPairings {
     /// The segment of each word; nil for a mark.
     private var segmentOfWord: [Int?]
     private var pairings: [Pairing] = []
-    /// Whether a mark has words on both sides, be they of a title only: "Sky vs. Liberty", "MIN @ SD", "Live at Lambeau", but
-    /// not "Football at 8 PM".
-    private(set) var joinsTwoSides = false
+    /// Whether the text may name a game, wherever its mark stands: "Sky vs. Liberty", "Suns: at Lakers", "NFL | vs Packers",
+    /// "Live at Lambeau", but not "Football at 8 PM" or "DAZN x NFL".
+    private(set) var mayNameGame = false
     /// How many unknown words, and how many of each sign, stand before a word.
     private var unknownBefore: [Int] = [0]
     private var listSignsBefore: [Int] = [0]
@@ -206,12 +206,25 @@ struct SportsPairings {
             }
             segmentOfWord[index] = current
         }
-        joinsTwoSides = pairings.contains { nearest(to: $0) != nil }
+        mayNameGame = (title.hasGameMark && !hasOnlyTimeBehindMark(in: title)) || pairings.contains { pairing in
+            let start = segments[pairing.right].range.lowerBound
+            guard start > 0, title.words[start - 1] == "x", let right = nearest(to: pairing)?.right else { return false }
+            return right != .title
+        }
         pairings = pairings.filter { isPairing($0, in: title) }
         for (index, pairing) in pairings.enumerated() {
             segments[pairing.left].leftOf = index
             segments[pairing.right].rightOf = index
         }
+    }
+
+    /// Whether the last mark has only a time behind it and no unknown word stands in the text: "Football at 8 PM", but not
+    /// "Cowboys at 8 PM".
+    private func hasOnlyTimeBehindMark(in title: SportsTitle) -> Bool {
+        guard !hasUnknownWord, let mark = kinds.indices.last(where: { kinds[$0] == .mark || title.gap(before: $0).contains(.at) })
+        else { return false }
+        let behind = kinds[mark...].drop { $0 == .mark }
+        return !behind.isEmpty && behind.allSatisfy { $0 == .passed }
     }
 
     /// Whether a mark stands between two teams, or what may be one: not in "Football at 8 PM", "Live at Lambeau" or "Eagles

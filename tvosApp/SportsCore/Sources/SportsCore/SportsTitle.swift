@@ -140,6 +140,19 @@ extension SportsTitle {
         text.split(whereSeparator: \.isWhitespace).contains { Self.separators.contains($0.lowercased()) }
     }
 
+    /// Whether a mark of a game stands in the text, also with a sign at it: "|vs|", "(at Packers)", "@Packers", "PHI@ARI".
+    /// Not a part of another word ("AT&T", "DE-AT"), the country "AT:", a picture rate ("@60fps") or a time ("@8PM").
+    var hasGameMark: Bool {
+        if hasSeparatorWord || words.contains("vs") || words.contains("versus") { return true }
+        return text.split(whereSeparator: \.isWhitespace).contains { part in
+            guard let sign = part.lastIndex(of: "@") else {
+                return part.drop { !$0.isLetter && !$0.isNumber }.lowercased() == "at"
+            }
+            let letters = part[sign...].filter(\.isLetter).lowercased()
+            return !part[sign...].contains(where: \.isNumber) || (letters.count > 2 && letters != "fps")
+        }
+    }
+
     /// Whether the text begins with a league and a number: "NCAAB 016:".
     var hasLeagueNumber: Bool {
         text.contains(":") && text.contains(Self.leagueNumber)

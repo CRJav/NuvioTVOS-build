@@ -171,6 +171,49 @@ final class SportsFieldTests: XCTestCase {
         }
     }
 
+    /// A sign beside the mark, or one team only, hid the other game (code review 2, C1).
+    func testAMarkAnywhereInTheNameOfAnotherGameIsNeverSure() {
+        let pressed = [
+            (Places.nfl, "Eagles", "Cardinals"), (Places.nba, "Heat", "Knicks"), (Places.mlb, "Cubs", "Royals"),
+            (Places.nhl, "Wild", "Penguins"),
+        ]
+        for (league, away, home) in pressed {
+            let game = Places.game(league, away, home)
+            let teams = Places.teams.filter { $0.league == league }
+            func full(_ nickname: String) -> String { teams.first { $0.nickname == nickname }.map { "\($0.place) \($0.nickname)" } ?? "" }
+            let title = "\(full(away)) at \(full(home))"
+            var sure: [String] = []
+            for index in teams.indices {
+                let (one, other) = (teams[index], teams[(index + 1) % teams.count])
+                // Names with both teams of the game name it.
+                if Set([one.nickname, other.nickname]) == Set([away, home]) { continue }
+                let sides = [
+                    ("\(one.place) \(one.nickname)", "\(other.place) \(other.nickname)"), (one.nickname, other.nickname),
+                    (one.place, other.place), (one.abbreviation, other.abbreviation),
+                ]
+                for (left, right) in sides {
+                    for name in [
+                        "\(left): at \(right)", "\(left) | vs. | \(right)", "\(left)|vs|\(right)", "\(left) - 7:30 PM @ \(right)",
+                        "\(left), 8-3 @ \(right), 6-5", "NFL 05 | \(left) | vs \(right)", "\(left) / @ \(right)", "\(left) • at • \(right)",
+                        "\(left) (at \(right))", "\(left) | @\(right)", "NFL | vs. \(right)", "@ \(right)", "vs. \(right)",
+                    ] where !list(game, name, title, nil).sureKeys.isEmpty || !list(game, name, "Live", title).sureKeys.isEmpty {
+                        sure.append(name)
+                    }
+                }
+            }
+            XCTAssertEqual(sure, [], title)
+        }
+        checkListed(eaglesAtCardinals, "Dallas Cowboys @ 7 PM", "Philadelphia Eagles at Arizona Cardinals")
+    }
+
+    /// "AT&T" and "@60fps" are no marks of a game (code review 2, C3).
+    func testAChannelWithAMarkInAnotherWordStaysSure() {
+        for name in [
+            "US AT&T SportsNet Hilltop", "NFL AT&T SportsNet Hilltop", "US ESPN HD @60fps", "ESPN FHD@50fps", "ABC 7 HD @60 FPS",
+            "DAZN x NFL", "Prime Video x NFL", "ESPN X HD", "DE-AT DAZN 1 HD", "AT: DAZN 1", "ESPN @8PM", "Live from AT&T Stadium",
+        ] { checkSure(eaglesAtCardinals, name, "Philadelphia Eagles at Arizona Cardinals") }
+    }
+
     /// "Los" began no side of a pairing, so two games in one listing looked like one.
     func testTwoGamesAgainstTeamsOfLosAngeles() {
         checkListed(eaglesAtCardinals, "Channel A", "Cardinals at Los Angeles Rams, Eagles at Los Angeles Chargers")
