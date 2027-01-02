@@ -53,6 +53,9 @@ struct SportsPairings {
     /// The segment of each word; nil for a mark.
     private var segmentOfWord: [Int?]
     private var pairings: [Pairing] = []
+    /// Whether a mark has words on both sides, be they of a title only: "Sky vs. Liberty", "MIN @ SD", "Live at Lambeau", but
+    /// not "Football at 8 PM".
+    private(set) var joinsTwoSides = false
     /// How many unknown words, and how many of each sign, stand before a word.
     private var unknownBefore: [Int] = [0]
     private var listSignsBefore: [Int] = [0]
@@ -117,6 +120,8 @@ struct SportsPairings {
         if SportsTeamForms.isPartOfTime(word, after: before) { return .passed }
         // "Saint Joseph's at Hilltop".
         if word == "s", start > 0, title.gap(before: start) == [.sign, .parting] { return .passed }
+        // "los" stands in titles too, but "Los Angeles" is a city.
+        if SportsTeamForms.longCityNames.contains(where: { title.stands($0, at: start) }) { return .unknown }
         // Before the letters of a city, as "nhl" stands in "nashville".
         if !title.isNumber(at: start), SportsTeamForms.isTitleWord(word, after: before) { return .title }
         if teams.contains(where: { $0.isShortCity(word) || $0.isInitialOfPlace(at: start, in: title) }) { return .ours }
@@ -201,6 +206,7 @@ struct SportsPairings {
             }
             segmentOfWord[index] = current
         }
+        joinsTwoSides = pairings.contains { nearest(to: $0) != nil }
         pairings = pairings.filter { isPairing($0, in: title) }
         for (index, pairing) in pairings.enumerated() {
             segments[pairing.left].leftOf = index

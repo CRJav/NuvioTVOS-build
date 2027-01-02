@@ -906,9 +906,12 @@ final class LiveTVGlassMultiviewViewController: UIViewController, UIGestureRecog
         closePanel()
     }
 
-    /// Closes the open panel; focus goes back to the grid.
+    /// Closes the open panel; focus goes back to the grid. 2.6.1 T13: a pick that still waits for the address or the
+    /// provider's count ends with its picker, else it would add or replace a tile after Menu.
     private func closePanel() {
         guard panelHost != nil else { return }
+        pickTask?.cancel()
+        pickTask = nil
         removePanel()
         focusGrid()
     }

@@ -96,9 +96,16 @@ final class SportsWordsBesideTests: XCTestCase {
         }
         XCTAssertEqual(sure(Self.giantsAtCowboys, "Jets (New York) at Dallas Cowboys", beside: "Giants at Cowboys"), [false, false, false, false])
         // No pairing, no doubt.
-        for name in ["FOX 5 New York WNYW", "FOX 5 New York (WNYW)", "WNYW (New York)", "YES New York Alt", "FOX 5 New York (WNYW) at 8 PM", "Live at New York (Hilltop Stadium)"] {
+        for name in ["FOX 5 New York WNYW", "FOX 5 New York (WNYW)", "WNYW (New York)", "YES New York Alt", "FOX 5 New York (WNYW) at 8 PM"] {
             XCTAssertEqual(sure(Self.giantsAtCowboys, name, beside: "Giants at Cowboys"), [true, true, true, true], name)
         }
+        // As a channel's own name two sides that are not the game's are only listed: "Live" could be a team, as in "NO at New York"
+        // (2.6.1 T13; was sure, and missing before 2.6.1).
+        for name in ["Live at New York (Hilltop Stadium)", "NO at New York"] {
+            XCTAssertEqual(sure(Self.giantsAtCowboys, name, beside: "Giants at Cowboys")[2], false, name)
+            XCTAssertEqual(matches(Self.giantsAtCowboys, name, "Giants at Cowboys").keys, ["x"], name)
+        }
+        XCTAssertEqual(sure(Self.giantsAtCowboys, "Live at New York (Hilltop Stadium)", beside: "Giants at Cowboys"), [true, true, false, true])
         // Full names win, but not over the channel's own name.
         let broncosAtLions = Places.game(Places.nfl, "Broncos", "Lions")
         XCTAssertEqual(sure(broncosAtLions, "Broncos at Detling (Ford Field)", beside: "Denholm Broncos at Detling Lions"), [true, true, false, true])

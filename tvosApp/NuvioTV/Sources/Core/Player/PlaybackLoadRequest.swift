@@ -192,6 +192,11 @@ struct PlaybackLoadRequest: Equatable {
         }
         return request
     }
+
+    /// Whether anything may read this source beside playback. Not after such a second open with its length: the origin
+    /// answers a part with other bytes, so a second reader gets no picture and may cost the provider's one connection
+    /// (2.6.1 T13). Without the length nothing of that kind started there.
+    var allowsReaderBesidePlayback: Bool { knownDurationSeconds == nil }
 }
 
 enum PlaybackCacheProfile: String, Equatable {

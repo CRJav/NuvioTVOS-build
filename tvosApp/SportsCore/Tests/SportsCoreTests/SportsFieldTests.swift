@@ -129,6 +129,54 @@ final class SportsFieldTests: XCTestCase {
         for name in ["NFL 02: REDZONE", "NFL 01: Coming Soon"] { checkListed(eaglesAtCardinals, name, guide) }
     }
 
+    /// Code review 1 of 2.6.1, B1: words that stand in titles too hid the other game, and the guide made the channel sure.
+    func testAChannelNamedAfterAnotherGameIsNeverSureByItsGuide() {
+        let title = "Philadelphia Eagles at Arizona Cardinals"
+        for name in [
+            "NFL Sunday Ticket 705: Dallas Cowboys at Los Angeles Chargers", "ESPN+ 041: Phoenix Suns vs. Los Angeles Lakers",
+            "Dallas Cowboys vs Los Angeles Rams", "Phoenix Suns vs. LA Lakers", "Dallas Cowboys at New York Giants",
+        ] {
+            checkAbsent(eaglesAtCardinals, name, title)
+            checkAbsent(eaglesAtCardinals, name, "NFL Football", title)
+        }
+        for name in ["LAC at NO", "NO vs NYG", "MIN @ SD", "SD @ NO", "Hilltop Sky at New York Liberty", "Sky vs. Liberty"] {
+            XCTAssertEqual(list(eaglesAtCardinals, name, title, nil).sureKeys, [], name)
+            XCTAssertEqual(list(eaglesAtCardinals, name, "NFL Football", title).sureKeys, [], name)
+        }
+        checkListed(eaglesAtCardinals, "LAC at NO", title)
+        checkListed(giantsAtCardinals, "New York vs New Orleans", "New York Giants at Arizona Cardinals")
+        // A time behind the mark is no side.
+        checkSure(eaglesAtCardinals, "Football at 8 PM", title)
+        checkSure(Places.game(Places.nfl, "Cowboys", "Rams"), "Dallas Cowboys at Los Angeles Rams", "Dallas Cowboys at Los Angeles Rams")
+    }
+
+    /// Every other game of the four leagues as a channel's name, by full names, nicknames, places and codes.
+    func testNoOtherGameInTheNameIsSure() {
+        let pressed = [(Places.nfl, "Eagles", "Cardinals"), (Places.nba, "Lakers", "Celtics"), (Places.mlb, "Cubs", "Royals"), (Places.nhl, "Wild", "Penguins")]
+        for (league, away, home) in pressed {
+            let game = Places.game(league, away, home)
+            let teams = Places.teams.filter { $0.league == league }
+            let own = teams.filter { [away, home].contains($0.nickname) }
+            let title = own.sorted { $0.nickname == away && $1.nickname != away }.map { "\($0.place) \($0.nickname)" }.joined(separator: " at ")
+            var sure: [String] = []
+            for one in teams {
+                for other in teams where one.nickname != other.nickname && Set([one.place, other.place]) != Set(own.map(\.place)) {
+                    for name in [
+                        "\(one.place) \(one.nickname) at \(other.place) \(other.nickname)", "\(one.nickname) vs. \(other.nickname)",
+                        "\(one.place) vs \(other.place)", "\(one.abbreviation) @ \(other.abbreviation)",
+                    ] where !list(game, name, title, nil).sureKeys.isEmpty { sure.append(name) }
+                }
+            }
+            XCTAssertEqual(sure, [], title)
+        }
+    }
+
+    /// "Los" began no side of a pairing, so two games in one listing looked like one.
+    func testTwoGamesAgainstTeamsOfLosAngeles() {
+        checkListed(eaglesAtCardinals, "Channel A", "Cardinals at Los Angeles Rams, Eagles at Los Angeles Chargers")
+        checkListed(eaglesAtCardinals, "Channel A", "Philadelphia Eagles at Arizona Cardinals", "Cowboys at Los Angeles Rams")
+    }
+
     func testTheNetworkOfALeagueShowsOtherSports() {
         for name in ["NBA TV", "NHL Network", "MLB Network"] { checkSure(eaglesAtCardinals, name, "Eagles at Cardinals") }
         checkListed(eaglesAtCardinals, "NBA 03", "Eagles at Cardinals")

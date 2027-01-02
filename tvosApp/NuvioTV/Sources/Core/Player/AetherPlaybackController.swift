@@ -3993,6 +3993,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
 
     private func seekPreviewNetworkDecision(for purpose: SeekPreviewLane.Purpose) -> SeekPreviewNetworkPolicy.Decision {
         guard !isAwaitingEngineLoad else { return .busy }
+        guard allowsReaderBesidePlayback else { return .playing } // 2.6.1 T13
         // 2.5 T9: a provider film's chapter stills wait for the pause, like its seek previews.
         if purpose == .chapter, thumbnailSourceContext?.isProviderFilmCopy != true {
             return SeekPreviewNetworkPolicy.chapterThumbnails()
@@ -4006,6 +4007,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         duringPlayback: Bool, linkMbps: Double = 0, forwardBufferSeconds: Double?
     ) -> SeekPreviewNetworkPolicy.Decision {
         guard !isAwaitingEngineLoad else { return .busy }
+        guard allowsReaderBesidePlayback else { return .playing } // 2.6.1 T13
         let telemetry = engine.liveTelemetry
         let phase = engine.playbackPhase
         let containerBitrate = engine.sourceVideoBitrate > 0 ? Double(engine.sourceVideoBitrate) / 1_000_000 : nil
@@ -8422,12 +8424,15 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         !engine.isConfirmedVODPlaylist && (engine.isLive || activePlaybackRequest?.isLiveStream == true)
     }
 
+    private var allowsReaderBesidePlayback: Bool { activePlaybackRequest?.allowsReaderBesidePlayback != false }
+
     private func startPictureAreaScanIfNeeded() {
         guard currentAspectMode == .autoCrop,
               !isAwaitingEngineLoad,
               !isLivePlayback,
               engine.hasFirstFrameReadyForDisplay,
               engine.duration > 0,
+              allowsReaderBesidePlayback, // 2.6.1 T13: the scan opens the source itself
               pictureAreaScanner == nil,
               pictureAreaTask == nil,
               !pictureAreaScanAttempted else { return }

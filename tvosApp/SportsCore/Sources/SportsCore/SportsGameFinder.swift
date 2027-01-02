@@ -199,6 +199,8 @@ struct SportsGameFinder {
         let reading = reading(of: title)
         let strength = mention(of: [reading], in: [title]).strength
         if namesOtherGame(title, reading, strength) { return true }
+        // "LAC at NO", "Sky vs. Liberty": two sides, and not those of the game. Whether they are teams the rules can't tell.
+        if isChannelName, strength == .none, SportsPairings(title, teams: teams).joinsTwoSides { return true }
         // "NFL 01: Coming Soon", and "NFL 02: REDZONE", which shows all games at once.
         if isChannelName, strength == .none, title.hasLeagueNumber,
            SportsPairings(title, teams: teams).hasUnknownWord || !Self.redZone.places(in: title).isEmpty { return true }
